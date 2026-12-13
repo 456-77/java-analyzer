@@ -1242,6 +1242,120 @@ fn target_location(
     }))
 }
 
+fn spring_config_metadata(
+    metadata: Option<ide::ConfigMetadataInfo>,
+) -> Option<lsp_ext::SpringConfigMetadata> {
+    metadata.map(|metadata| lsp_ext::SpringConfigMetadata {
+        ty: metadata.ty,
+        default: metadata.default,
+        description: metadata.description,
+        deprecated: metadata.deprecated,
+    })
+}
+
+fn spring_config_declarations(
+    snap: &Snapshot,
+    docs: &mut TargetDocs,
+    declarations: Vec<ide::ConfigDeclaration>,
+) -> anyhow::Result<Vec<lsp_ext::SpringConfigDeclaration>> {
+    let mut out = Vec::with_capacity(declarations.len());
+    for declaration in declarations {
+        let location = match declaration.location {
+            Some((file_id, range)) => target_location(snap, docs, file_id, range)?,
+            None => None,
+        };
+        out.push(lsp_ext::SpringConfigDeclaration {
+            location,
+            kind: match declaration.kind {
+                ide::ConfigDeclarationKind::ConfigurationProperties => {
+                    lsp_ext::SpringConfigDeclarationKind::ConfigurationProperties
+                }
+                ide::ConfigDeclarationKind::Metadata => {
+                    lsp_ext::SpringConfigDeclarationKind::Metadata
+                }
+            },
+            label: declaration.label,
+        });
+    }
+    Ok(out)
+}
+
+fn spring_config_use_kind(kind: ide::ConfigUseKind) -> lsp_ext::SpringConfigUseKind {
+    match kind {
+        ide::ConfigUseKind::Value => lsp_ext::SpringConfigUseKind::Value,
+        ide::ConfigUseKind::Environment => lsp_ext::SpringConfigUseKind::Environment,
+        ide::ConfigUseKind::ConditionalOnProperty => {
+            lsp_ext::SpringConfigUseKind::ConditionalOnProperty
+        }
+    }
+}
+
+pub fn spring_config_associations(
+    snap: Snapshot,
+    params: lsp_ext::SpringConfigAssociationsParams,
+) -> anyhow::Result<lsp_ext::SpringConfigAssociationsResult> {
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_config_associations(file_id)?;
+    let mut docs: TargetDocs = Default::default();
+    let mut keys = Vec::with_capacity(found.keys.len());
+    for key in found.keys {
+        let mut uses = Vec::with_capacity(key.uses.len());
+        for site in key.uses {
+            let Some(location) =
+                target_location(&snap, &mut docs, site.file_id, site.range)?
+            else {
+                continue;
+            };
+            uses.push(lsp_ext::SpringConfigUseSite {
+                location,
+                kind: spring_config_use_kind(site.kind),
+                label: site.label,
+            });
+        }
+        keys.push(lsp_ext::SpringConfigKey {
+            key: key.key,
+            range: doc.range(key.range),
+            value: key.value,
+            profile: key.profile,
+            metadata: spring_config_metadata(key.metadata),
+            declarations: spring_config_declarations(&snap, &mut docs, key.declarations)?,
+            uses,
+        });
+    }
+    let mut uses = Vec::with_capacity(found.uses.len());
+    for usage in found.uses {
+        let mut definitions = Vec::with_capacity(usage.definitions.len());
+        for definition in usage.definitions {
+            let Some(location) =
+                target_location(&snap, &mut docs, definition.file_id, definition.range)?
+            else {
+                continue;
+            };
+            definitions.push(lsp_ext::SpringConfigDefinition {
+                location,
+                value: definition.value,
+                profile: definition.profile,
+            });
+        }
+        uses.push(lsp_ext::SpringConfigUse {
+            key: usage.key,
+            range: doc.range(usage.range),
+            kind: spring_config_use_kind(usage.kind),
+            metadata: spring_config_metadata(usage.metadata),
+            declarations: spring_config_declarations(&snap, &mut docs, usage.declarations)?,
+            definitions,
+        });
+    }
+    Ok(lsp_ext::SpringConfigAssociationsResult {
+        keys,
+        uses,
+        complete: found.complete,
+    })
+}
+
+/// AOP 目标常在别的文件：每个文件只取一次文本和行索引。
+type AopTargetDocs = std::collections::HashMap<FileId, Option<(Url, Doc)>>;
 /// 把分析层的 AOP 目标转成 LSP 位置，按 order / URI / 范围排序后去重。
 /// `springAopMarkers`（`toAdvice`）和 `springAopAdvised` 共用。
 fn aop_targets(

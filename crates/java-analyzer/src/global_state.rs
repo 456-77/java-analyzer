@@ -127,6 +127,7 @@ type FileChanges = (
 );
 
 /// 合并 `java-analyzer/springBeanMarkersChanged`、`java-analyzer/springAopMarkersChanged`、
+/// `java-analyzer/springEventMarkersChanged`、`java-analyzer/springConfigAssociationsChanged`、
 /// `workspace/diagnostic/refresh` 和类路径重建的时间窗口。测试里放宽，免得负载高时测试连发的几次修改被拆到两个窗口里。
 pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(1)
@@ -188,6 +189,8 @@ pub struct GlobalState {
     aop_markers_changed_at: Option<Instant>,
     /// 什么时候发 `java-analyzer/springEventMarkersChanged`：这之前的修改合并成一次通知
     event_markers_changed_at: Option<Instant>,
+    /// 什么时候发 `java-analyzer/springConfigAssociationsChanged`：这之前的修改合并成一次通知
+    config_associations_changed_at: Option<Instant>,
     /// 什么时候发 `workspace/diagnostic/refresh`：自带的监听器每个文件一个事件，合并成一次请求
     diagnostic_refresh_at: Option<Instant>,
     /// 什么时候重建类路径：构建工具一次会覆盖很多依赖包，合并成一次重建
@@ -236,6 +239,7 @@ impl GlobalState {
             bean_markers_changed_at: None,
             aop_markers_changed_at: None,
             event_markers_changed_at: None,
+            config_associations_changed_at: None,
             diagnostic_refresh_at: None,
             class_path_refresh_at: None,
             watcher: None,
@@ -273,6 +277,10 @@ impl GlobalState {
                 None => crossbeam_channel::never(),
             };
             let event_markers_timer = match self.event_markers_changed_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
+            let config_associations_timer = match self.config_associations_changed_at {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
@@ -314,6 +322,10 @@ impl GlobalState {
                 recv(event_markers_timer) -> _ => {
                     self.event_markers_changed_at = None;
                     self.notify::<lsp_ext::SpringEventMarkersChanged>(serde_json::json!({}));
+                }
+                recv(config_associations_timer) -> _ => {
+                    self.config_associations_changed_at = None;
+                    self.notify::<lsp_ext::SpringConfigAssociationsChanged>(serde_json::json!({}));
                 }
                 recv(diagnostic_refresh_timer) -> _ => {
                     self.diagnostic_refresh_at = None;
@@ -503,6 +515,7 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
                 || request.method == lsp_ext::SpringEventMarkers::METHOD
+                || request.method == lsp_ext::SpringConfigAssociations::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
                 || request.method == lsp_ext::ChangeSignatureInfo::METHOD
@@ -584,6 +597,10 @@ impl GlobalState {
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
             .on::<lsp_ext::SpringEventMarkers>(Tier::Background, handlers::spring_event_markers)
+            .on::<lsp_ext::SpringConfigAssociations>(
+                Tier::Background,
+                handlers::spring_config_associations,
+            )
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
@@ -1159,6 +1176,11 @@ impl GlobalState {
         }
         if self.config.spring_event_markers_changed && self.event_markers_changed_at.is_none() {
             self.event_markers_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
+        }
+        if self.config.spring_config_associations_changed
+            && self.config_associations_changed_at.is_none()
+        {
+            self.config_associations_changed_at = Some(Instant::now() + BEAN_MARKERS_CHANGED_DELAY);
         }
     }
 

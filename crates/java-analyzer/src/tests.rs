@@ -119,6 +119,7 @@ impl Client {
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
             "java-analyzer/springEventMarkers",
+            "java-analyzer/springConfigAssociations",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
@@ -5906,6 +5907,119 @@ fn files_changed_on_disk_refresh_pulled_diagnostics() {
 }
 
 #[test]
+fn spring_config_associations_cover_both_directions() {
+    let properties = "app.timeout=60\napp.enabled=true\n";
+    let service = "package app;\n\nimport org.springframework.beans.factory.annotation.Value;\n\nclass SmsService {\n    @Value(\"${app.timeout:30}\")\n    private int timeout;\n\n    @Value(\"${app.enabled}\")\n    private boolean enabled;\n\n    @Value(\"${app.missing}\")\n    private String missing;\n}\n";
+    let value_annotation = "package org.springframework.beans.factory.annotation;\npublic @interface Value { String value(); }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/AppProperties.java", APP_PROPERTIES),
+        (
+            "src/org/springframework/boot/context/properties/ConfigurationProperties.java",
+            CONFIGURATION_PROPERTIES,
+        ),
+        (
+            "src/org/springframework/beans/factory/annotation/Value.java",
+            value_annotation,
+        ),
+        ("src/app/SmsService.java", service),
+        ("src/main/resources/application.properties", properties),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let properties_url = project.url("src/main/resources/application.properties");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": properties_url, "languageId": "jproperties", "version": 1, "text": properties } }),
+    );
+    let service_url = project.url("src/app/SmsService.java");
+    client.open(&service_url, service);
+
+    let associations = |client: &mut Client, url: &Url| {
+        client.request_raw(
+            "java-analyzer/springConfigAssociations",
+            json!({ "textDocument": { "uri": url } }),
+        )
+    };
+    // 工程导入是异步的：等到键和绑定成员都解析出来
+    let mut result = Value::Null;
+    for () in polling() {
+        result = associations(&mut client, &properties_url);
+        let bound = result["keys"].as_array().is_some_and(|keys| {
+            keys.iter().any(|key| {
+                key["key"] == "app.timeout" && !key["declarations"].as_array().unwrap().is_empty()
+            })
+        });
+        if bound {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let keys = result["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{result}");
+    let timeout = keys.iter().find(|key| key["key"] == "app.timeout").unwrap();
+    assert_eq!(timeout["value"], "60", "{timeout}");
+    assert_eq!(timeout["metadata"]["ty"], "int", "{timeout}");
+    assert_eq!(
+        timeout["declarations"][0]["kind"], "configurationProperties",
+        "{timeout}"
+    );
+    assert!(
+        timeout["declarations"][0]["location"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("AppProperties.java"),
+        "{timeout}"
+    );
+    let uses = timeout["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 1, "{timeout}");
+    assert_eq!(uses[0]["kind"], "value", "{timeout}");
+    assert_eq!(uses[0]["label"], "SmsService.timeout", "{timeout}");
+    assert!(
+        uses[0]["location"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("SmsService.java"),
+        "{timeout}"
+    );
+    assert_eq!(result["complete"], true, "{result}");
+
+    let result = associations(&mut client, &service_url);
+    let uses = result["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 3, "{result}");
+    let timeout = uses
+        .iter()
+        .find(|use_| use_["key"] == "app.timeout")
+        .unwrap();
+    assert_eq!(timeout["kind"], "value", "{timeout}");
+    assert_eq!(timeout["metadata"]["ty"], "int", "{timeout}");
+    let definitions = timeout["definitions"].as_array().unwrap();
+    assert_eq!(definitions.len(), 1, "{timeout}");
+    assert_eq!(definitions[0]["value"], "60", "{timeout}");
+    assert_eq!(
+        definitions[0]["location"]["uri"],
+        json!(properties_url),
+        "{timeout}"
+    );
+    assert_eq!(
+        timeout["declarations"][0]["kind"], "configurationProperties",
+        "{timeout}"
+    );
+
+    let missing = uses
+        .iter()
+        .find(|use_| use_["key"] == "app.missing")
+        .unwrap();
+    assert!(missing["metadata"].is_null(), "{missing}");
+    assert!(
+        missing["definitions"].as_array().unwrap().is_empty(),
+        "{missing}"
+    );
+
+    client.shutdown();
+}
+
+#[test]
 fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
     let project = TempProject::new(&[
         ("java-analyzer.toml", MANUAL_CONFIG),
@@ -5931,5 +6045,157 @@ fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
     );
     client.wait_server_request("workspace/diagnostic/refresh");
     wait_pulled_unresolved(&mut client, &caller, 1);
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_include_conditions_and_environment_lookups() {
+    let properties = "feature.enabled=true\napp.timeout=60\n";
+    let conditional = "package app;\n\nimport org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n\n@ConditionalOnProperty(name = \"feature.enabled\")\nclass FeatureConfig {}\n";
+    let environment = "package org.springframework.core.env;\n\npublic class Environment {\n    public String getProperty(String key) { return null; }\n    public <T> T getProperty(String key, Class<T> targetType, T defaultValue) { return defaultValue; }\n}\n";
+    let settings = "package app;\n\nimport org.springframework.core.env.Environment;\n\nclass Settings {\n    private final Environment environment;\n\n    Settings(Environment environment) {\n        this.environment = environment;\n    }\n\n    int timeout() {\n        return environment.getProperty(\"app.timeout\", Integer.class, 30);\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/org/springframework/boot/autoconfigure/condition/ConditionalOnProperty.java",
+            "package org.springframework.boot.autoconfigure.condition;\npublic @interface ConditionalOnProperty { String[] name() default {}; String[] value() default {}; String prefix() default \"\"; }\n",
+        ),
+        ("src/org/springframework/core/env/Environment.java", environment),
+        ("src/app/FeatureConfig.java", conditional),
+        ("src/app/Settings.java", settings),
+        ("src/main/resources/application.properties", properties),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let properties_url = project.url("src/main/resources/application.properties");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": properties_url, "languageId": "jproperties", "version": 1, "text": properties } }),
+    );
+    let settings_url = project.url("src/app/Settings.java");
+    client.open(&settings_url, settings);
+    let conditional_url = project.url("src/app/FeatureConfig.java");
+    client.open(&conditional_url, conditional);
+
+    let associations = |client: &mut Client, url: &Url| {
+        client.request_raw(
+            "java-analyzer/springConfigAssociations",
+            json!({ "textDocument": { "uri": url } }),
+        )
+    };
+    let mut result = Value::Null;
+    for () in polling() {
+        result = associations(&mut client, &settings_url);
+        if result["uses"]
+            .as_array()
+            .is_some_and(|uses| !uses.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let uses = result["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 1, "{result}");
+    let timeout = uses
+        .iter()
+        .find(|use_| use_["key"] == "app.timeout")
+        .unwrap();
+    assert_eq!(timeout["kind"], "environment", "{timeout}");
+    assert_eq!(timeout["definitions"][0]["value"], "60", "{timeout}");
+
+    let result = associations(&mut client, &conditional_url);
+    let uses = result["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 1, "{result}");
+    assert_eq!(uses[0]["key"], "feature.enabled", "{result}");
+    assert_eq!(uses[0]["kind"], "conditionalOnProperty", "{result}");
+    assert_eq!(
+        uses[0]["definitions"][0]["location"]["uri"],
+        json!(properties_url),
+        "{result}"
+    );
+
+    // 配置文件一侧也列出这两处读取
+    let result = associations(&mut client, &properties_url);
+    let keys = result["keys"].as_array().unwrap();
+    let enabled = keys
+        .iter()
+        .find(|key| key["key"] == "feature.enabled")
+        .unwrap();
+    assert_eq!(
+        enabled["uses"][0]["kind"], "conditionalOnProperty",
+        "{enabled}"
+    );
+    assert_eq!(enabled["uses"][0]["label"], "FeatureConfig", "{enabled}");
+    let timeout = keys.iter().find(|key| key["key"] == "app.timeout").unwrap();
+    assert_eq!(timeout["uses"][0]["kind"], "environment", "{timeout}");
+    assert_eq!(timeout["uses"][0]["label"], "Settings.timeout", "{timeout}");
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_changed_needs_the_client_capability() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springConfigAssociationsChanged"),
+        "{:?}",
+        client.notifications
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_changed_is_coalesced() {
+    let project = manual_project();
+    let capabilities = json!({
+        "experimental": { "java-analyzer/springConfigAssociationsChanged": true },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let main = project.url("src/app/Main.java");
+    client.open(&main, MAIN);
+    wait_until_loaded(&mut client, &project);
+    // 等导入完成的那次通知发出去再开始计数
+    let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    std::thread::sleep(settle);
+    client.notifications.clear();
+
+    // 连续输入：接连几次修改只通知一次
+    for version in 2..7 {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": main, "version": version },
+                "contentChanges": [{ "text": format!("{MAIN}// {version}\n") }],
+            }),
+        );
+    }
+    client.wait_notification("java-analyzer/springConfigAssociationsChanged", |_| true);
+    std::thread::sleep(settle);
+    let count = |client: &Client| {
+        client
+            .notifications
+            .iter()
+            .filter(|n| n.method == "java-analyzer/springConfigAssociationsChanged")
+            .count()
+    };
+    assert_eq!(count(&client), 0, "{:?}", client.notifications);
+
+    // 之后单独的一次修改仍然通知一次
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main, "version": 7 },
+            "contentChanges": [{ "text": MAIN }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springConfigAssociationsChanged", |_| true);
     client.shutdown();
 }

@@ -37,6 +37,20 @@ pub fn is_config_name(name: &str) -> bool {
         .any(|ext| name.ends_with(ext))
 }
 
+/// Spring Boot 的配置文件：`application*.properties` / `.yml` / `.yaml`（`bootstrap*` 同理）。
+pub fn is_spring_config_name(name: &str) -> bool {
+    (name.starts_with("application") || name.starts_with("bootstrap")) && is_config_name(name)
+}
+
+/// 工作区里有没有 Spring 配置：Spring Boot 的配置文件或配置元数据。
+/// 预热元数据要扫描全部 Java 源码，只在确实是 Spring 工作区时做。
+pub fn workspace_has_spring_config(db: &dyn Db) -> bool {
+    workspace(db).resources(db).iter().any(|resource| {
+        is_spring_config_name(&resource.name)
+            || crate::spring_metadata::is_metadata_name(&resource.name)
+    })
+}
+
 /// 一个模块能看到的配置文件：它自己的、它依赖的模块的，以及不属于任何模块的。
 /// `module` 为 `None` 时全部可见。
 pub fn visible_resources(db: &dyn Db, module: Option<ModuleId>) -> Vec<ResourceFile> {

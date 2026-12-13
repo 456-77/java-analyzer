@@ -175,6 +175,8 @@ pub struct Config {
     pub spring_aop_markers_changed: bool,
     /// 客户端在 `experimental` 里声明了 `java-analyzer/springEventMarkersChanged`
     pub spring_event_markers_changed: bool,
+    /// 客户端在 `experimental` 里声明了 `java-analyzer/springConfigAssociationsChanged`
+    pub spring_config_associations_changed: bool,
     /// `initialize` 里客户端报的名字
     pub client_name: Option<String>,
     /// 客户端支持 `workspace/applyEdit`
@@ -273,6 +275,10 @@ impl Config {
                 == Some(true),
             spring_event_markers_changed: raw_caps["experimental"]
                 ["java-analyzer/springEventMarkersChanged"]
+                .as_bool()
+                == Some(true),
+            spring_config_associations_changed: raw_caps["experimental"]
+                ["java-analyzer/springConfigAssociationsChanged"]
                 .as_bool()
                 == Some(true),
             client_name: None,

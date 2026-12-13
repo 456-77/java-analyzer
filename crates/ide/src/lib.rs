@@ -38,6 +38,7 @@ mod references;
 mod rename;
 mod signature_help;
 mod signature_tracker;
+mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
@@ -98,6 +99,10 @@ pub use crate::{
     rename::SourceChange,
     signature_help::{SignatureHelp, SignatureInfo},
     signature_tracker::{SignatureTracker, TrackedSignature},
+    spring_config::{
+        ConfigDeclaration, ConfigDeclarationKind, ConfigDefinition, ConfigKey, ConfigMetadataInfo,
+        ConfigUse, ConfigUseKind, ConfigUseSite, SpringConfigAssociations,
+    },
     structure::{Fold, FoldKind, StructureNode},
 };
 
@@ -466,6 +471,11 @@ impl Analysis {
             let symbols = ide_db::symbol_index::source_symbol_index(db).len();
             ide_db::symbol_index::source_type_index(db);
             ide_db::symbol_index::binary_class_index(db);
+            // Spring 的元数据要扫全部 Java 源码找 `@ConfigurationProperties`：有 Spring 配置的
+            // 工作区在这里先加载，第一个 `springConfigAssociations` 请求就不用再等
+            if ide_db::spring::workspace_has_spring_config(db) {
+                let _ = ide_db::spring_metadata::MetadataSet::load(db);
+            }
             (files.len(), symbols)
         })
     }
@@ -1042,6 +1052,15 @@ impl Analysis {
                 .map(|file| event_markers::event_markers(db, file).as_ref().clone())
                 .unwrap_or_default()
         })
+    }
+
+    /// 文件里的 Spring 配置关联：配置文件里的键到绑定成员和读取位置，Java 文件里的引用到
+    /// 定义它的配置文件（`java-analyzer/springConfigAssociations` 用）。
+    pub fn spring_config_associations(
+        &self,
+        file_id: FileId,
+    ) -> Cancellable<SpringConfigAssociations> {
+        self.with_db(|db| spring_config::associations(db, file_id))
     }
 
     /// 文件里所有可以挂 code lens 的声明（不含数量）。

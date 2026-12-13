@@ -652,6 +652,18 @@ impl lsp_types::request::Request for FindUsages {
     const METHOD: &'static str = "java-analyzer/findUsages";
 }
 
+/// `java-analyzer/springConfigAssociations`：一个已打开文件的 Spring 配置关联，两个方向一次给出。
+/// 配置文件返回 `keys`（每个键绑定到哪个 `@ConfigurationProperties` 成员、被哪些 Java 代码读取），
+/// Java 文件返回 `uses`（每个 `@Value` / `getProperty` / `@ConditionalOnProperty` 引用定义在哪些
+/// 配置文件里、绑定到哪个成员）。
+pub enum SpringConfigAssociations {}
+
+impl lsp_types::request::Request for SpringConfigAssociations {
+    type Params = SpringConfigAssociationsParams;
+    type Result = SpringConfigAssociationsResult;
+    const METHOD: &'static str = "java-analyzer/springConfigAssociations";
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FindUsagesParams {
@@ -674,11 +686,30 @@ pub enum UsagesScope {
     All,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigAssociationsParams {
+    pub text_document: TextDocumentIdentifier,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FindUsagesResult {
     pub usages: Vec<Usage>,
     /// `false`：还有没打开、因而没搜到的库源码，结果可能不完整。
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigAssociationsResult {
+    /// 配置文件里的键
+    #[serde(default)]
+    pub keys: Vec<SpringConfigKey>,
+    /// Java 文件里的引用
+    #[serde(default)]
+    pub uses: Vec<SpringConfigUse>,
+    /// 结果是否完整：依赖库里没打开的源码或元数据可能还有更多
     pub complete: bool,
 }
 
@@ -692,6 +723,43 @@ pub struct Usage {
     pub declaration: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigKey {
+    pub key: String,
+    /// 键在配置文件里的范围
+    pub range: lsp_types::Range,
+    /// 标量值；YAML 里的映射和列表没有
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// `application-dev.yml` 的 `dev`；默认文件为空
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<SpringConfigMetadata>,
+    #[serde(default)]
+    pub declarations: Vec<SpringConfigDeclaration>,
+    /// 读取这个键的 Java 代码
+    #[serde(default)]
+    pub uses: Vec<SpringConfigUseSite>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigUse {
+    pub key: String,
+    /// 键在 Java 文件里的范围
+    pub range: lsp_types::Range,
+    pub kind: SpringConfigUseKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<SpringConfigMetadata>,
+    #[serde(default)]
+    pub declarations: Vec<SpringConfigDeclaration>,
+    /// 定义这个键的配置文件（宽松绑定）
+    #[serde(default)]
+    pub definitions: Vec<SpringConfigDefinition>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UsageAccess {
@@ -699,6 +767,39 @@ pub enum UsageAccess {
     Write,
     ReadWrite,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpringConfigUseKind {
+    /// `@Value("${key}")`
+    Value,
+    /// `environment.getProperty("key")`
+    Environment,
+    /// `@ConditionalOnProperty(name = "key")`
+    ConditionalOnProperty,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub deprecated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigDeclaration {
+    /// 源码里的声明位置；只有元数据时为空
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<Location>,
+    pub kind: SpringConfigDeclarationKind,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -711,4 +812,42 @@ pub enum UsageKind {
     Method,
     Type,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpringConfigDeclarationKind {
+    /// `@ConfigurationProperties` 类里的字段或 setter
+    ConfigurationProperties,
+    /// 只来自 `spring-configuration-metadata.json`
+    Metadata,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigUseSite {
+    pub location: Location,
+    pub kind: SpringConfigUseKind,
+    /// `SmsService.apiKey` 这样的类名 + 成员名
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpringConfigDefinition {
+    pub location: Location,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// `java-analyzer/springConfigAssociationsChanged`：服务器应用了 Java、构建或配置文件的修改、
+/// 或导入完成后发出，客户端重新请求可见文件的关联，免得行侧标记过期。只发给在
+/// `capabilities.experimental` 里声明了它的客户端。
+pub enum SpringConfigAssociationsChanged {}
+
+impl lsp_types::notification::Notification for SpringConfigAssociationsChanged {
+    type Params = serde_json::Value;
+    const METHOD: &'static str = "java-analyzer/springConfigAssociationsChanged";
 }

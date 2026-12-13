@@ -656,6 +656,72 @@ For refreshes, declare `"java-analyzer/springEventMarkersChanged": true` in the 
 changes or project import. Updates within about 300 milliseconds are batched into one
 notification.
 
+### `java-analyzer/springConfigAssociations`
+
+Return the Spring configuration associations of one open file in both directions. A
+configuration file (`application*.properties` / `.yml`) returns `keys`: each key with
+the `@ConfigurationProperties` member or metadata that declares it and the Java code
+that reads it. A Java file returns `uses`: each `@Value`, `Environment` lookup or
+`@ConditionalOnProperty` name with the configuration files that define it.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///.../application.properties" } }
+// Result for a configuration file
+{
+  "keys": [
+    {
+      "key": "server.port",
+      "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 11 } },
+      "value": "8080",
+      "profile": null,
+      "metadata": { "type": "java.lang.Integer", "default": "8080", "description": "Server HTTP port.", "deprecated": false },
+      "declarations": [
+        {
+          "location": { "uri": "file:///.../ServerProperties.java", "range": { /* name range */ } },
+          "kind": "configurationProperties",   // or "metadata"
+          "label": "ServerProperties.port"
+        }
+      ],
+      "uses": [
+        {
+          "location": { "uri": "file:///.../SmsService.java", "range": { /* key range */ } },
+          "kind": "value",                     // "value" | "environment" | "conditionalOnProperty"
+          "label": "SmsService.apiKey"
+        }
+      ]
+    }
+  ],
+  "uses": [],
+  "complete": true
+}
+```
+
+- Keys use Spring's relaxed binding: `app.max-size`, `app.maxSize` and
+  `APP_MAX_SIZE` are the same key. A placeholder default (`${app.port:8080}`) is not
+  part of the key. `profile` is the `dev` of `application-dev.yml`; the default file
+  has `null`.
+- `metadata` is `null` for keys no metadata or `@ConfigurationProperties` class
+  describes. `declarations` entries without a `location` come from
+  `spring-configuration-metadata.json` only.
+- For a Java file the shape is `uses`: `key`, `range`, `kind`, `metadata`, the
+  binding `declarations`, and `definitions` (configuration files that set the key,
+  with `value` and `profile`). The arrays that do not apply are empty.
+- `complete` is `false` when the answer depends on dependency metadata or library
+  sources that are not attached. Workspace sources are always complete.
+- Results are in document order. Targets are deduplicated by location and sorted by
+  URI and range. Requests wait for project import, support `$/cancelRequest` and
+  produce `ContentModified` when a workspace change interrupts them.
+- There is no warmup request: after project import the server loads the Spring
+  metadata in the background when the workspace has Spring configuration, so the
+  first request finds warm caches.
+
+To refresh visible files after a Java, build or configuration file edit or after
+project import, declare `"java-analyzer/springConfigAssociationsChanged": true` in the
+client's `initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springConfigAssociationsChanged` with an empty object. Updates within
+about 300 milliseconds are batched into one notification.
+
 ### `java-analyzer/extractInterfaceInfo` and `java-analyzer/extractInterface`
 
 Clients with refactoring dialogs can use these requests to inspect candidates and compute
