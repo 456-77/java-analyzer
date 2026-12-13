@@ -6860,6 +6860,14 @@ impl InferCtx<'_> {
         }
     }
 
+    /// 形状检查（`check_method_ref_shape`）已经在这个方法引用上报过错时不再重复报。
+    fn method_ref_already_reported(&self, method_ref: &ast::MethodRef) -> bool {
+        let range = method_ref.syntax().text_range();
+        self.result.diagnostics.iter().any(|diag| {
+            diag.range == range && matches!(diag.kind, InferDiagnosticKind::InvalidMethodRef { .. })
+        })
+    }
+
     /// 解析方法引用，返回被引用方法的返回类型（构造器引用返回被构造的类型）。
     fn infer_method_ref(&mut self, method_ref: &ast::MethodRef, target: Option<&Ty>) -> Ty {
         let db = self.db;
@@ -7241,6 +7249,8 @@ impl InferCtx<'_> {
                     && target_certain
                     && receiver_certain
                     && !self.in_local_class_with_this(&receiver)
+                    && !self.method_ref_already_reported(method_ref)
+                    && !method_ref_types_versioned(db, &receiver, target)
                 {
                     self.diagnostic(
                         method_ref.syntax().text_range(),
@@ -7775,4 +7785,13 @@ fn is_local_class(db: &dyn base_db::Db, class: hir_def::ClassId) -> bool {
             .skip(1)
             .any(|segment| segment.starts_with(|ch: char| ch.is_ascii_digit()))
     })
+}
+
+/// 接收者的父类型或目标函数类型里有被多版本 jar 换掉的类：这里只看得到基础版本，
+/// 候选不全，不对方法引用的适用性下结论。
+fn method_ref_types_versioned(db: &dyn base_db::Db, receiver: &Ty, target: Option<&Ty>) -> bool {
+    crate::subtype::all_super_tys(db, receiver)
+        .into_iter()
+        .chain(target.cloned())
+        .any(|ty| matches!(ty, Ty::Class(c, _) if hir_def::has_versioned_copy(db, c)))
 }
