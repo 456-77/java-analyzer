@@ -801,6 +801,39 @@ fn binary_inner_instance_class(db: &dyn base_db::Db, class: ClassId) -> bool {
 }
 
 impl InferCtx<'_> {
+    /// 未限定的 `new Inner<>(..)`：从当前的 `this` 链上找继承到 `Inner` 的那一层类，
+    /// 外层实参就是把它看成声明 `Inner` 的类得到的（`Sub extends Base<String>` 上是 `[String]`）。
+    /// `Inner` 就在外层类自己里面时返回 `None`，保持原来的类型变量。
+    fn inherited_inner_outer_args(&self, inner: ClassId, name: &str) -> Option<Vec<Ty>> {
+        let db = self.db;
+        let declaring = hir_def::outer_class(db, inner)?;
+        for frame in self.frames.iter().rev() {
+            let Ty::Class(frame_class, _) = &frame.this_ty else {
+                continue;
+            };
+            let mut current = Some(*frame_class);
+            // 最内层用帧里实际的类型：菱形匿名类的 `this` 是推断出的父类型
+            // （`new Generic<>("x")` 上是 `Generic<String>`，不是 `Generic<V>`）。
+            // 再往外是词法外层类，只能按声明类型（自己的类型参数）算。
+            let mut site_ty = frame.this_ty.clone();
+            while let Some(site) = current {
+                if crate::subtype::same_class(db, site, declaring) {
+                    return None;
+                }
+                if member_type(db, site, name) == Some(inner) {
+                    if let Some(args) = crate::lower::outer_args_via(db, inner, &site_ty) {
+                        return Some(args);
+                    }
+                }
+                current = hir_def::outer_class(db, site);
+                if let Some(outer) = current {
+                    site_ty = this_ty(db, outer);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn infer_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> Ty {
         match self.infer_value(expr, expected) {
             Value::Ty(ty) => ty,
@@ -865,13 +898,50 @@ impl InferCtx<'_> {
             (Some(_), _) => Some(Ty::Unknown),
             _ => None,
         };
+        let no_missing_member = missing_member.is_none();
         if let Some((name, range, outer)) = missing_member {
             self.diagnostic(
                 range,
                 InferDiagnosticKind::MissingMemberType { name, outer },
             );
         }
-        let ty = inner_of_qualifier.unwrap_or_else(|| self.lower_ty(ty_node));
+        let mut ty = inner_of_qualifier.unwrap_or_else(|| self.lower_ty(ty_node));
+        // 菱形只看得到 `Inner<>` 的空实参：`lower_ty` 既补不出自己的类型参数，经由子类拿到
+        // 内部类时也丢掉了外层实参。这里把外层实参补上，自己的位置留给构造器决议
+        // （`infer_constructor_call` 从 `type_args()[n..]` 取外层的）。带实例限定符的已经由
+        // `member_class_ty` 处理；这里只管简单名和写在外面的类型限定符。
+        if qualifier_ty.is_none() && no_missing_member {
+            if let ast::Type::ClassType(class_ty) = ty_node {
+                let diamond = class_ty
+                    .type_arg_list()
+                    .is_some_and(|list| list.args().next().is_none());
+                if let (true, Some(name), Ty::Class(inner, _)) = (diamond, class_ty.name_ref(), &ty)
+                {
+                    let outer = match class_ty.qualifier() {
+                        // `Sub.Inner<>`、`GenSub<Integer>.Inner<>`：外层实参来自限定符的类型
+                        Some(qualifier) => {
+                            let site_ty = self.lower_ty(&ast::Type::ClassType(qualifier));
+                            crate::lower::outer_args_via(db, *inner, &site_ty)
+                        }
+                        // `new Inner<>()`：外层实参来自 this 链上继承到它的那一层
+                        None => self.inherited_inner_outer_args(*inner, name.text().as_str()),
+                    };
+                    if let Some(outer) = outer {
+                        let n = class_header(db, *inner).map_or(0, |data| data.type_params.len());
+                        let mut args: Vec<Ty> = (0..n)
+                            .map(|idx| {
+                                Ty::TypeParam(TypeParamId {
+                                    owner: GenericOwner::Class(*inner),
+                                    idx: idx as u32,
+                                })
+                            })
+                            .collect();
+                        args.extend(outer);
+                        ty = Ty::Class(*inner, args.into());
+                    }
+                }
+            }
+        }
         if let Ty::TypeParam(param) = &ty {
             if !self.suppress_unresolved {
                 self.diagnostic(
@@ -2889,8 +2959,10 @@ impl InferCtx<'_> {
             return;
         };
         let n_class = class_data(self.db, method.class).map_or(0, |d| d.type_params.len());
+        // 内部类实例的类型实参是自己的在前、外层类的在后：自己的都在（长度不小于自己的
+        // 类型参数个数）就够做替换，多出来的是外层实参。原始的（实参缺失）和没定全的仍然不要。
         if *actual_class != method.class
-            || actual_args.len() != n_class
+            || actual_args.len() < n_class
             || actual_args.iter().any(|arg| arg.contains_unknown())
         {
             return;

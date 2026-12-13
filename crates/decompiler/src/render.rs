@@ -601,7 +601,7 @@ impl<'p, 'a> Printer<'p, 'a> {
             // 声明类型带类型实参、右边是同一个类的 new：写成 `<>`
             match (&ty, e) {
                 (
-                    JType::Class { name, args },
+                    JType::Class { name, args, .. },
                     Expr::New {
                         class, args: cargs, ..
                     },

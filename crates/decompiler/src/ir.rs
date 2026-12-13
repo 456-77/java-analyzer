@@ -11,6 +11,7 @@ pub fn class_ty(name: &str) -> JType {
     JType::Class {
         name: name.to_owned(),
         args: Vec::new(),
+        outer_args: Vec::new(),
     }
 }
 

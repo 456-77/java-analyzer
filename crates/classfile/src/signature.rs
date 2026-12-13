@@ -15,10 +15,12 @@ pub enum BaseType {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JType {
     Base(BaseType),
-    /// 类类型。`name` 是二进制名（嵌套类用 `$` 连接），`args` 是最内层那一段的类型实参。
+    /// 类类型。`name` 是二进制名（嵌套类用 `$` 连接），`args` 是最内层那一段的类型实参，
+    /// `outer_args` 是外层各段（由内到外）的类型实参。
     Class {
         name: String,
         args: Vec<TypeArg>,
+        outer_args: Vec<Vec<TypeArg>>,
     },
     TypeVar(String),
     Array(Box<JType>),
@@ -155,18 +157,26 @@ impl<'a> Cursor<'a> {
     /// 已经吃掉了 `L`。
     fn class_type_rest(&mut self) -> Option<JType> {
         let mut name = self.ident(b"<;.")?;
-        let mut args = self.type_args()?;
+        // 每一段自己的类型实参，从最外层到最内层
+        let mut segments = vec![self.type_args()?];
         // 内部类段：`Lpkg/Outer<TA;>.Inner<TB;>;`
         while self.eat(b'.') {
             let segment = self.ident(b"<;.")?;
             name.push('$');
             name.push_str(&segment);
-            args = self.type_args()?;
+            segments.push(self.type_args()?);
         }
         if !self.eat(b';') {
             return None;
         }
-        Some(JType::Class { name, args })
+        let args = segments.pop()?;
+        // 外层实参由内到外保存，和内层自己的实参一起组成 `Ty::Class` 的实参顺序
+        segments.reverse();
+        Some(JType::Class {
+            name,
+            args,
+            outer_args: segments,
+        })
     }
 
     fn type_args(&mut self) -> Option<Vec<TypeArg>> {
@@ -259,6 +269,7 @@ mod tests {
         JType::Class {
             name: name.into(),
             args: vec![],
+            outer_args: vec![],
         }
     }
 
@@ -292,6 +303,7 @@ mod tests {
             JType::Class {
                 name: "java/util/List".into(),
                 args: vec![TypeArg::Extends(JType::TypeVar("T".into()))],
+                outer_args: vec![],
             }
         );
         assert_eq!(m.ret, Some(JType::TypeVar("T".into())));
@@ -315,6 +327,25 @@ mod tests {
                 args: vec![
                     TypeArg::Exact(JType::TypeVar("K".into())),
                     TypeArg::Unbounded
+                ],
+                outer_args: vec![vec![
+                    TypeArg::Exact(JType::TypeVar("K".into())),
+                    TypeArg::Exact(JType::TypeVar("V".into())),
+                ]],
+            })
+        );
+    }
+
+    #[test]
+    fn nested_outer_args_are_kept_innermost_first() {
+        assert_eq!(
+            parse_field_type("Lp/A<TT;>.B<TU;>.C<TV;>;"),
+            Some(JType::Class {
+                name: "p/A$B$C".into(),
+                args: vec![TypeArg::Exact(JType::TypeVar("V".into()))],
+                outer_args: vec![
+                    vec![TypeArg::Exact(JType::TypeVar("U".into()))],
+                    vec![TypeArg::Exact(JType::TypeVar("T".into()))],
                 ],
             })
         );

@@ -53,7 +53,7 @@ pub fn type_params(names: &mut NameTable, env: &dyn ClassEnv, params: &[TypePara
         let bounds: Vec<&JType> = p
             .bounds
             .iter()
-            .filter(|b| !matches!(b, JType::Class { name, args } if name == "java/lang/Object" && args.is_empty()))
+            .filter(|b| !matches!(b, JType::Class { name, args, .. } if name == "java/lang/Object" && args.is_empty()))
             .collect();
         for (j, b) in bounds.iter().enumerate() {
             out.push_str(if j == 0 { " extends " } else { " & " });

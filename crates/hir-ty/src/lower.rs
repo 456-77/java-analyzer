@@ -30,11 +30,16 @@ pub fn lower_type_ref(db: &dyn Db, scope: &TypeScope, ty: &TypeRef) -> Ty {
                 None => Ty::Unknown,
             }
         }
+        // 二进制签名里的内部类只写了本类自己的实参（`Outer$Inner`），外层实参同样要补上，
+        // 否则从 `Outer<String>` 上拿到的 `Inner` 里的方法返回类型仍是声明处的 `T`。
         TypeRef::Class { name, args } => match lookup_class_in_scope(db, scope, name) {
-            Some(class) => Ty::Class(
-                class,
-                args.iter().map(|a| lower_type_ref(db, scope, a)).collect(),
-            ),
+            Some(class) => {
+                let mut args: Vec<Ty> = args.iter().map(|a| lower_type_ref(db, scope, a)).collect();
+                if let Some(outer) = inherited_outer_args_from_scope(db, scope, class, &args) {
+                    args.extend(outer);
+                }
+                Ty::Class(class, args.into())
+            }
             None => Ty::Unknown,
         },
         TypeRef::TypeVar(name) => {
@@ -130,15 +135,14 @@ fn inherited_outer_args(
     segments: &[hir_def::PathSegment],
     args: &[Ty],
 ) -> Option<Vec<Ty>> {
-    let n = class_header(db, class).map_or(0, |data| data.type_params.len());
-    // 本类自己是原始类型，或者已经写了外层实参
-    if args.len() != n || !is_inner_member(db, class) || !outer_chain_is_generic(db, class) {
-        return None;
-    }
-    let outer = hir_def::outer_class(db, class)?;
     match segments.split_last() {
         // `Sub.Inner`：限定的类型看成外层类
         Some((_, qualifier)) if !qualifier.is_empty() => {
+            let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+            if args.len() != n || !is_inner_member(db, class) || !outer_chain_is_generic(db, class)
+            {
+                return None;
+            }
             let names: Vec<&str> = qualifier.iter().map(|s| s.name.as_str()).collect();
             let Some(TypeNs::Class(site)) = resolve_type_path(db, scope, &names) else {
                 return None;
@@ -147,24 +151,57 @@ fn inherited_outer_args(
             outer_args_via(db, class, &site_ty)
         }
         // 简单名：从使用处往外找第一个是外层类（或它的子类）的类
-        _ => {
-            let mut current = if scope.in_class_header {
-                scope.class.and_then(|c| hir_def::outer_class(db, c))
-            } else {
-                scope.class
-            };
-            while let Some(site) = current {
-                if crate::subtype::same_class(db, site, outer) {
-                    return None;
-                }
-                if let Some(found) = outer_args_via(db, class, &this_ty(db, site)) {
-                    return Some(found);
-                }
-                current = hir_def::outer_class(db, site);
-            }
-            None
-        }
+        _ => inherited_outer_args_from_scope(db, scope, class, args),
     }
+}
+
+/// 只写了自己实参的内部类，从声明它的作用域链上补外层实参。二进制签名（[`TypeRef::Class`]）
+/// 只有类的名字，也走这里。
+fn inherited_outer_args_from_scope(
+    db: &dyn Db,
+    scope: &TypeScope,
+    class: ClassId,
+    args: &[Ty],
+) -> Option<Vec<Ty>> {
+    let n = class_header(db, class).map_or(0, |data| data.type_params.len());
+    // 本类自己是原始类型，或者已经写了外层实参
+    if args.len() != n || !is_inner_member(db, class) || !outer_chain_is_generic(db, class) {
+        return None;
+    }
+    let outer = hir_def::outer_class(db, class)?;
+    let mut current = if scope.in_class_header {
+        scope.class.and_then(|c| hir_def::outer_class(db, c))
+    } else {
+        scope.class
+    };
+    while let Some(site) = current {
+        if crate::subtype::same_class(db, site, outer) {
+            // 外层类自己里面（方法的返回类型、字段类型等）：外层实参就是声明处
+            // 这一层的类型参数（`Outer<T>` 里的 `Inner` 是 `Outer<T>.Inner`），
+            // 这样经由 `Outer<String>` 访问时才能把 `T` 代换成 `String`。
+            return Some(enclosing_this_args(db, outer));
+        }
+        if let Some(found) = outer_args_via(db, class, &this_ty(db, site)) {
+            return Some(found);
+        }
+        current = hir_def::outer_class(db, site);
+    }
+    None
+}
+
+/// 从 `class` 开始往上，逐层取声明处的类型实参（自己的在前、外层类的在后）。静态嵌套类
+/// 里看不到更外层类的类型参数，到它为止。
+fn enclosing_this_args(db: &dyn Db, class: ClassId) -> Vec<Ty> {
+    let mut args = Vec::new();
+    let mut current = Some(class);
+    while let Some(site) = current {
+        args.extend(this_ty(db, site).type_args().iter().cloned());
+        if !is_inner_member(db, site) {
+            break;
+        }
+        current = hir_def::outer_class(db, site);
+    }
+    args
 }
 
 /// 非静态的成员类：外层类的类型参数在它里面可见，类型里带外层实参（见 [`Ty::Class`]）。

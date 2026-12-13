@@ -870,6 +870,50 @@ class Main {
     assert_eq!(help.signatures[0].label, "Box(String t)");
 }
 
+/// #581 审查：继承来的内部类用菱形创建时，构造器签名也要代入自己的类型实参
+/// （`Sub extends Base<String>` 里 `new Inner<>(1)` 的 `U` 是 `Integer`），
+/// 不能因为类型实参列表里还跟着外层实参就放弃。
+#[test]
+fn hover_substitutes_inherited_inner_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+    }
+}
+class Sub extends Base<String> {
+    void f() {
+        new In$0ner<>(1);
+    }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.signature, "Inner(Integer u)");
+}
+
+#[test]
+fn signature_help_substitutes_inherited_inner_diamond_constructor_type_arguments() {
+    let fx = fixture(
+        r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+    }
+}
+class Sub extends Base<String> {
+    void f() {
+        new Inner<>(1$0);
+    }
+}
+"#,
+    );
+    let help = signature_help::signature_help(&fx.db, position(&fx)).unwrap();
+    assert_eq!(help.signatures.len(), 1);
+    assert_eq!(help.signatures[0].label, "Inner(Integer u)");
+}
+
 #[test]
 fn signature_help_tracks_active_parameter() {
     let fx = fixture(

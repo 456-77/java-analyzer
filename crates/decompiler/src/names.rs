@@ -140,7 +140,7 @@ impl NameTable {
             JType::Base(b) => base_name(*b).to_owned(),
             JType::TypeVar(n) => n.clone(),
             JType::Array(e) => format!("{}[]", self.ty(e, env)),
-            JType::Class { name, args } => {
+            JType::Class { name, args, .. } => {
                 let mut out = self.class_name(name, env);
                 if !args.is_empty() {
                     out.push('<');

@@ -13412,6 +13412,192 @@ class Use extends Sub {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    /// #581：继承来的泛型内部类用菱形创建时，外层的类型实参要按使用处的父类代换。
+    #[test]
+    fn inherited_inner_diamond_uses_enclosing_type_args() {
+        let text = r#"
+import java.util.List;
+
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+        T get() { return null; }
+        U own() { return null; }
+    }
+}
+class Sub extends Base<String> {}
+class Mid extends Sub {}
+class GenSub<V> extends Base<List<V>> {}
+
+class Use extends Mid {
+    void f() {
+        String a = new Inner<>(1).get()/*@diamond*/;
+        Integer b = new Inner<>(1).own()/*@diamondOwn*/;
+        String c = new Inner<Integer>(1).get()/*@explicitOwn*/;
+        String d = this.new Inner<>(1).get()/*@this*/;
+        String e = new Sub().new Inner<>(1).get()/*@qualified*/;
+        String f = new Mid().new Inner<>(1).get()/*@deeper*/;
+        List<Integer> g = new GenSub<Integer>().new Inner<>(1).get()/*@generic*/;
+        String h = new Base<String>.Inner<>(1).get()/*@explicitOuter*/;
+        String i = new Inner<>(1) {}.get()/*@anonymous*/;
+        String j = new Sub.Inner<>(1).get()/*@subName*/;
+        List<Integer> k = new GenSub<Integer>.Inner<>(1).get()/*@genericName*/;
+        class Local {
+            String l = new Inner<>(1).get()/*@local*/;
+        }
+    }
+    class Deep {
+        String m = new Inner<>(1).get()/*@nested*/;
+    }
+    Object anon = new Sub() {
+        String n = new Inner<>(1).get()/*@anonSub*/;
+    };
+}
+
+class GenUse<V> extends Base<V> {
+    V v = new Inner<>(1).get()/*@typeVariable*/;
+}
+class InBase<T> {
+    T t = new Inner<>(1).get()/*@inBase*/;
+    class Inner<U> { Inner(U u) {} T get() { return null; } }
+}
+"#;
+        let types = marked_types(text);
+        for key in [
+            "diamond",
+            "explicitOwn",
+            "this",
+            "qualified",
+            "deeper",
+            "explicitOuter",
+            "anonymous",
+            "subName",
+            "local",
+            "nested",
+            "anonSub",
+        ] {
+            assert_eq!(types[key], "String", "{key}: {types:?}");
+        }
+        assert_eq!(types["diamondOwn"], "Integer", "{types:?}");
+        assert_eq!(types["generic"], "List<Integer>", "{types:?}");
+        assert_eq!(types["genericName"], "List<Integer>", "{types:?}");
+        assert_eq!(types["typeVariable"], "V", "{types:?}");
+        assert_eq!(types["inBase"], "T", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
+    /// #581：泛型外层类的实例方法返回的内部类要带上外层实参（`Outer<String>` 上 `make()`
+    /// 是 `Outer<String>.Inner`），链式调用里的方法 / 字段才能把 `T` 代换成 `String`。
+    #[test]
+    fn method_returned_inner_class_uses_enclosing_type_args() {
+        let text = r#"
+class Outer<T> {
+    private final T t;
+    Outer(T t) { this.t = t; }
+    class Inner {
+        T field;
+        T outer() { return t; }
+    }
+    Inner make() { return new Inner(); }
+    Inner direct() { return null; }
+}
+
+class Main {
+    void m() {
+        Outer<String> o = new Outer<>("x");
+        Outer<String>.Inner in = o.new Inner();
+        String s = in.outer()/*@directCall*/;
+        String s2 = o.make().outer()/*@chained*/;
+        String s3 = o.direct().outer()/*@nullBody*/;
+        String f = o.make().field/*@field*/;
+        var v = o.make()/*@makeType*/;
+    }
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["directCall"], "String", "{types:?}");
+        assert_eq!(types["chained"], "String", "{types:?}");
+        assert_eq!(types["nullBody"], "String", "{types:?}");
+        assert_eq!(types["field"], "String", "{types:?}");
+        assert_eq!(types["makeType"], "Outer<String>.Inner", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
+    /// #581：同一个形状跨文件（别的源文件里的外层类）也要代换。
+    #[test]
+    fn method_returned_inner_class_uses_enclosing_type_args_across_files() {
+        let text = r#"
+//- /app/Main.java
+package app;
+
+import api.Outer;
+
+class Main {
+    void m() {
+        Outer<String> o = new Outer<>("x");
+        String s = o.make().outer()/*@chained*/;
+    }
+}
+//- /api/Outer.java
+package api;
+
+public class Outer<T> {
+    private final T t;
+    public Outer(T t) { this.t = t; }
+    public class Inner {
+        public T outer() { return t; }
+    }
+    public Inner make() { return new Inner(); }
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["chained"], "String", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
+    /// #581 审查：菱形匿名类的类体里 `this` 是推断出的父类型（`Generic<String>`），
+    /// 继承来的内部类要用它的实参，不能退回声明里的 `Generic<V>`。
+    #[test]
+    fn inherited_inner_diamond_anonymous_body_keeps_inferred_args() {
+        let text = r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+        T get() { return null; }
+    }
+}
+class Generic<V> extends Base<V> {
+    Generic(V v) {}
+}
+class Use {
+    Object o = new Generic<>("x") {
+        String s = new Inner<>(1).get()/*@diamondBody*/;
+        String t = this.new Inner<>(1).get()/*@thisBody*/;
+    };
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["diamondBody"], "String", "{types:?}");
+        assert_eq!(types["thisBody"], "String", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
     /// #474：`new C<Explicit>(..)` 按实例化后的类的构造器决议，不认成类型实参的类。
     #[test]
     fn explicit_new_type_args_choose_the_constructor() {
