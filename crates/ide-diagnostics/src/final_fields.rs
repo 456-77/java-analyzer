@@ -191,7 +191,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
     // 先找出要检查的字段：具名类里没有初值的 final 字段
     let mut fields: FxHashMap<FieldId, FieldUses> = FxHashMap::default();
     let mut classes = Vec::new();
-    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+    for decl in view.nodes().filter_map(ast::TypeDecl::cast) {
         let Some(class) = sema.class_of_decl(file, &decl) else {
             continue;
         };

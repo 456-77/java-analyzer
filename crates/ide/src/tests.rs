@@ -324,6 +324,34 @@ class User {
 }
 
 #[test]
+fn references_keep_repeated_doc_links_separate_from_code() {
+    let fx = fixture(
+        r#"
+class Counter {
+    private int val$0ue;
+    private int value$extra;
+    /** {@link #value} and {@link #value}, not {@link #value$extra}. */
+    int get() { return value + value$extra; }
+}
+"#,
+    );
+    let pos = position(&fx);
+    let refs = references::find_all_refs(&fx.db, pos, false).unwrap();
+    assert_eq!(refs.len(), 3, "{refs:?}");
+    let file = fx.file().source;
+    let text = file.text(&fx.db);
+    let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
+    let code = ide_db::search::find_references(&fx.db, &def);
+    assert_eq!(code.len(), 1);
+    assert_eq!(
+        code[0].range.start(),
+        syntax::TextSize::from(text.find("value +").unwrap() as u32)
+    );
+    assert!(refs.iter().all(|r| &text[r.range] == "value"));
+    assert_eq!(references::highlight_related(&fx.db, pos).unwrap().len(), 4);
+}
+
+#[test]
 fn references_classify_field_access() {
     let fx = fixture(
         r#"
@@ -1229,6 +1257,29 @@ fn folding_and_matching_brace() {
         structure::matching_brace(&root, close.into()),
         Some(open.into())
     );
+}
+
+#[test]
+fn range_highlight_matches_full_highlight_at_token_boundaries() {
+    let fx =
+        fixture("class Foo { void before() {} void run(int α) { var next = α; } void after() {} }");
+    let file = fx.file().source;
+    let full = highlight::highlight(&fx.db, file, None);
+    assert!(full.len() >= 7);
+    for token in &full {
+        for range in [
+            token.range,
+            TextRange::empty(token.range.start()),
+            TextRange::empty(token.range.end()),
+        ] {
+            let expected: Vec<_> = full
+                .iter()
+                .copied()
+                .filter(|hl| range.intersect(hl.range).is_some())
+                .collect();
+            assert_eq!(highlight::highlight(&fx.db, file, Some(range)), expected);
+        }
+    }
 }
 
 #[test]

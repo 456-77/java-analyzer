@@ -11,8 +11,6 @@ use syntax::{
     SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
 };
 
-use crate::search::{refers_to, Reference, ReferenceKind};
-
 /// 文档注释里一个名字指向的东西。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocTarget {
@@ -455,54 +453,6 @@ pub fn in_doc_comment(root: &SyntaxNode, offset: TextSize) -> bool {
         let range = t.text_range();
         t.kind() == SyntaxKind::DOC_COMMENT && range.start() < offset && offset < range.end()
     })
-}
-
-/// 文件的文档注释里对 `def` 的引用。
-pub fn doc_references_in_file(
-    db: &dyn Db,
-    file: SourceFile,
-    def: &Definition,
-    name: &str,
-) -> Vec<Reference> {
-    let text = file.text(db);
-    if name.is_empty() || !text.contains(name) || !text.contains("/**") {
-        return Vec::new();
-    }
-    let root = base_db::parse(db, file).syntax_node();
-    let file_id = file.file_id(db);
-    let mut res = Vec::new();
-    let mut current: Option<(SyntaxToken, Vec<DocSegment>)> = None;
-    for (offset, _) in text.match_indices(name) {
-        let offset = TextSize::from(offset as u32);
-        let Some(token) = root
-            .token_at_offset(offset)
-            .find(|t| t.kind() == SyntaxKind::DOC_COMMENT)
-        else {
-            continue;
-        };
-        if current.as_ref().is_none_or(|(t, _)| *t != token) {
-            let segments = doc_segments(&token);
-            current = Some((token.clone(), segments));
-        }
-        let Some((_, segments)) = &current else {
-            continue;
-        };
-        let range = TextRange::at(offset, TextSize::from(name.len() as u32));
-        let Some(segment) = segments.iter().find(|s| s.range == range) else {
-            continue;
-        };
-        let Some(found) = resolve_segment(db, file, &token, &segment.target) else {
-            continue;
-        };
-        if refers_to(db, &found, def) {
-            res.push(Reference {
-                file_id,
-                range,
-                kind: ReferenceKind::Read,
-            });
-        }
-    }
-    res
 }
 
 #[cfg(test)]

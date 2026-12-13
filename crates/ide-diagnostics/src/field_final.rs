@@ -112,10 +112,9 @@ fn has_lombok_setters(class: &SyntaxNode) -> bool {
 /// 要看整个文件（`view` 是整个文件）。
 pub(crate) fn field_may_be_final(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
-    let root = &view.root;
     // 先找候选字段，没有就不用分析各个体
     let mut candidates: Vec<(FieldId, ast::VariableDeclarator, SyntaxNode)> = Vec::new();
-    for field_decl in root.descendants().filter_map(ast::FieldDecl::cast) {
+    for field_decl in view.nodes().filter_map(ast::FieldDecl::cast) {
         let declarators: Vec<_> = field_decl.declarators().collect();
         let [declarator] = declarators.as_slice() else {
             continue;

@@ -36,7 +36,7 @@ fn outermost(db: &dyn hir::Db, class: ClassId) -> SmolStr {
 /// 受保护的嵌套类还可以在外层类的子类里用。
 fn class_accessible(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
     let db = ctx.db;
-    let package = file_package(ctx);
+    let package = ctx.package.get_or_init(|| file_package(ctx));
     let mut current = Some(class);
     for _ in 0..32 {
         let Some(c) = current else {
@@ -46,7 +46,7 @@ fn class_accessible(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
             return true;
         };
         let outer = hir::outer_class(db, c);
-        let same_package = data.package() == package;
+        let same_package = data.package() == package.as_str();
         let accessible = match data.flags.visibility() {
             hir::Visibility::Public => true,
             hir::Visibility::Package => same_package,
@@ -549,15 +549,15 @@ impl Completions {
         location: TypeLocation,
         import: bool,
     ) {
-        if !hir::is_preferred_from(ctx.db, ctx.file, class) || !class_accessible(ctx, class) {
-            return;
-        }
         let accepted = match location {
             TypeLocation::Annotation => kind == SymbolKind::Annotation,
             TypeLocation::New => !matches!(kind, SymbolKind::Annotation | SymbolKind::Enum),
             _ => true,
         };
         if !accepted || !Self::matches(ctx, name) || !self.seen_classes.insert(class) {
+            return;
+        }
+        if !hir::is_preferred_from(ctx.db, ctx.file, class) || !class_accessible(ctx, class) {
             return;
         }
         let db = ctx.db;

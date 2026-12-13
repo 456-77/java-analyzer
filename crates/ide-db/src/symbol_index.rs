@@ -21,6 +21,8 @@ pub struct NameIndex<T> {
     /// （全部名字的总长远小于 `u32::MAX` 字节）
     lowercased: Vec<u8>,
     offsets: Vec<u32>,
+    /// 每个小写名字里出现过的字节（取低 5 位）。冲突只会让候选多做一次子序列检查。
+    masks: Vec<u32>,
     /// 按小写名字排序；小写形式相同的挨在一起
     entries: Vec<(SmolStr, T)>,
 }
@@ -35,8 +37,10 @@ impl<T> NameIndex<T> {
 
         let mut lowercased = Vec::new();
         let mut offsets = Vec::with_capacity(keyed.len() + 1);
+        let mut masks = Vec::with_capacity(keyed.len());
         offsets.push(0);
         for (key, _, _) in &keyed {
+            masks.push(byte_mask(key.as_bytes()));
             lowercased.extend_from_slice(key.as_bytes());
             offsets.push(lowercased.len() as u32);
         }
@@ -47,6 +51,7 @@ impl<T> NameIndex<T> {
         NameIndex {
             lowercased,
             offsets,
+            masks,
             entries,
         }
     }
@@ -87,27 +92,61 @@ impl<T> NameIndex<T> {
 
     /// 模糊检索，按分数从高到低返回至多 `limit` 条。
     ///
-    /// 候选是小写名字按顺序包含查询的各个字节（子序列）的条目。这里顺序扫描：子序列查询
-    /// 没法剪枝（每个字节都可能出现在任何位置），在 FST 上走自动机等于把整个 FST 走一遍，
-    /// 比直接扫一遍排好序的名字慢得多。
+    /// 先顺序扫描掩码，缺任何一个字节就跳过，不必读取名字。剩下的按子序列规则逐个核对。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &T)> {
-        if query.is_empty() {
+        Self::search_many([self], query, limit)
+    }
+
+    /// 各组共用同一份查询和候选缓冲区。只排最后留下的结果，不必逐组排序再合并。
+    fn search_many<'a>(
+        indexes: impl IntoIterator<Item = &'a Self>,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(i32, &'a SmolStr, &'a T)> {
+        if query.is_empty() || limit == 0 {
             return Vec::new();
         }
         let lower = query.to_lowercase().into_bytes();
+        let required = byte_mask(&lower);
+        // 同分同名时按原下标（先组号再组内位置）维持稳定顺序。
+        let rank = |a: &(i32, &SmolStr, usize, &T), b: &(i32, &SmolStr, usize, &T)| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        };
+        let mut base = 0;
         let mut res = Vec::new();
-        for (i, (name, item)) in self.entries.iter().enumerate() {
-            if !contains_in_order(self.key(i), &lower) {
-                continue;
+        let batch = limit.saturating_mul(4);
+        for index in indexes {
+            for (i, &mask) in index.masks.iter().enumerate() {
+                if mask & required != required || !contains_in_order(index.key(i), &lower) {
+                    continue;
+                }
+                let (name, item) = &index.entries[i];
+                if let Some(score) = fuzzy_score(query, name) {
+                    res.push((score, name, base + i, item));
+                    // 短前缀能命中几万个名字；定期丢掉不可能进入前 limit 的候选。
+                    if res.len() == batch {
+                        res.select_nth_unstable_by(limit, rank);
+                        res.truncate(limit);
+                    }
+                }
             }
-            if let Some(score) = fuzzy_score(query, name) {
-                res.push((score, name, item));
-            }
+            base += index.len();
         }
-        res.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        res.truncate(limit);
-        res
+        if res.len() > limit {
+            res.select_nth_unstable_by(limit, rank);
+            res.truncate(limit);
+        }
+        res.sort_unstable_by(rank);
+        res.into_iter()
+            .map(|(score, name, _, item)| (score, name, item))
+            .collect()
     }
+}
+
+fn byte_mask(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0, |mask, b| mask | (1 << (b & 31)))
 }
 
 /// `needle` 的各个字节按顺序出现在 `haystack` 里（中间可以隔着别的字节）。
@@ -294,15 +333,8 @@ pub struct SourceIndex {
 impl SourceIndex {
     /// 模糊检索，按分数从高到低返回至多 `limit` 条；结果和把所有条目放进一个索引时相同。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, SymbolEntry)> {
-        let mut res: Vec<(i32, &SmolStr, &(SymbolEntry, SourceFile))> = self
-            .chunks
-            .iter()
-            .flat_map(|chunk| chunk.index.search(query, limit))
-            .collect();
-        // 稳定排序：同分同名的条目保持文件号顺序
-        res.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        res.truncate(limit);
-        res.into_iter()
+        NameIndex::search_many(self.chunks.iter().map(|chunk| &chunk.index), query, limit)
+            .into_iter()
             .map(|(score, name, (entry, file))| (score, name, self.fix(entry, *file)))
             .collect()
     }
@@ -550,6 +582,31 @@ mod tests {
     }
 
     #[test]
+    fn chunked_search_keeps_ties_across_batches() {
+        let items: Vec<_> = ["LargeList", "List", "list", "Listener", "L", "LinkedList"]
+            .into_iter()
+            .cycle()
+            .take(350)
+            .enumerate()
+            .map(|(i, name)| (SmolStr::new(name), i))
+            .collect();
+        let chunks: Vec<_> = items
+            .chunks(13)
+            .map(|c| NameIndex::build(c.to_vec()))
+            .collect();
+        let all = NameIndex::build(items);
+        for query in ["l", "L", "ls", "List", "LL"] {
+            let hits = all.search(query, usize::MAX);
+            for limit in [0, 1, 7, 33, 120, 350] {
+                assert_eq!(
+                    NameIndex::search_many(&chunks, query, limit),
+                    hits[..limit.min(hits.len())]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn name_index_exact_returns_every_same_named_entry() {
         let mut items: Vec<(SmolStr, i32)> = (0..100).map(|i| (SmolStr::new("List"), i)).collect();
         items.push((SmolStr::new("list"), 100));
@@ -558,6 +615,12 @@ mod tests {
         let index = NameIndex::build(items);
         let hits: Vec<i32> = index.exact("List").map(|(_, v)| *v).collect();
         assert_eq!(hits, (0..100).collect::<Vec<_>>());
+        let first: Vec<_> = index
+            .search("List", 5)
+            .into_iter()
+            .map(|(_, _, v)| *v)
+            .collect();
+        assert_eq!(first, [0, 1, 2, 3, 4]);
         assert_eq!(
             index.exact("list").map(|(_, v)| *v).collect::<Vec<_>>(),
             [100]
@@ -687,7 +750,7 @@ mod tests {
             "NTRY", "é", "É", "ü", "ss", "ı", "I", "json", "$", "x", "X", "abc", "cba", "ac", "bc",
             "0", "__",
         ];
-        for limit in [3, 1000] {
+        for limit in [0, 1, 3, 1000] {
             let expected = fst_reference(items.clone(), &queries, limit);
             for (query, expected) in queries.iter().zip(expected) {
                 let actual: Vec<(i32, String, usize)> = index

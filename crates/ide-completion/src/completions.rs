@@ -575,10 +575,12 @@ pub(crate) fn types_in_scope(
     }
     packages.push("java/lang".to_owned());
     // 模块导入带进来的包
-    let graph = hir::module_graph(db);
-    for module in &tree.module_imports {
-        for package in graph.imported_packages(module).unwrap_or_default() {
-            packages.push(package.to_string());
+    if !tree.module_imports.is_empty() {
+        let graph = hir::module_graph(db);
+        for module in &tree.module_imports {
+            for package in graph.imported_packages(module).unwrap_or_default() {
+                packages.push(package.to_string());
+            }
         }
     }
     // 前缀为空时把按需导入的包整个展开没有意义（候选太多）：只给出这个文件里用过的名字、

@@ -46,18 +46,20 @@ pub fn import_action(
     }
 }
 
-/// 生成插入 `import <qualified_name>;` 的编辑：按 import 布局放进所属的组，组内按字母序。
-pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> TextEdit {
-    let cu = base_db::parse(db, file).tree();
-    let line = format!("import {qualified_name};");
-    let layout = import_layout(db, file);
-    let key = (
-        layout.group_of(qualified_name, false),
-        qualified_name.to_owned(),
-    );
+/// 同一次补全中，所有未导入的候选类型共享已有的 import 分组和位置。
+#[derive(Debug, PartialEq, Eq)]
+struct ImportPositions {
+    layout: ImportLayout,
+    existing: Vec<((usize, String), TextRange)>,
+    package_end: Option<TextSize>,
+}
 
+#[salsa::tracked(returns(ref), lru = 64)]
+fn import_positions(db: &dyn Db, file: SourceFile) -> ImportPositions {
+    let cu = base_db::parse(db, file).tree();
+    let layout = import_layout(db, file);
     // 已有的 import（模块导入排在所有组前面）
-    let existing: Vec<((usize, String), TextRange)> = cu
+    let existing = cu
         .imports()
         .filter_map(|import| {
             let name = import.name()?.text();
@@ -77,7 +79,22 @@ pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> Tex
             Some(((group, name.to_string()), import.syntax().text_range()))
         })
         .collect();
-    let key = (key.0 + 1, key.1);
+    ImportPositions {
+        layout,
+        existing,
+        package_end: cu.package().map(|p| p.syntax().text_range().end()),
+    }
+}
+
+/// 生成插入 `import <qualified_name>;` 的编辑：按 import 布局放进所属的组，组内按字母序。
+pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> TextEdit {
+    let ImportPositions {
+        layout,
+        existing,
+        package_end,
+    } = import_positions(db, file);
+    let line = format!("import {qualified_name};");
+    let key = (layout.group_of(qualified_name, false) + 1, qualified_name);
     let separator = |a: usize, b: usize| {
         let blank = if a == 0 || b == 0 {
             a != b
@@ -90,8 +107,7 @@ pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> Tex
             "\n"
         }
     };
-    if let Some(pos) = existing.iter().position(|(k, _)| *k > key) {
-        let (next_key, next_range) = &existing[pos];
+    if let Some((next_key, next_range)) = existing.iter().find(|(k, _)| (k.0, k.1.as_str()) > key) {
         return TextEdit::insert(
             next_range.start(),
             format!("{line}{}", separator(key.0, next_key.0)),
@@ -103,8 +119,8 @@ pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> Tex
             format!("{}{line}", separator(last_key.0, key.0)),
         );
     }
-    if let Some(package) = cu.package() {
-        return TextEdit::insert(package.syntax().text_range().end(), format!("\n\n{line}"));
+    if let Some(end) = package_end {
+        return TextEdit::insert(*end, format!("\n\n{line}"));
     }
     TextEdit::insert(TextSize::from(0), format!("{line}\n\n"))
 }

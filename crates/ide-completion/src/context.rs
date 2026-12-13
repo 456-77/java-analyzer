@@ -192,6 +192,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) file: SourceFile,
     pub(crate) offset: TextSize,
     pub(crate) original_root: SyntaxNode,
+    /// 可见性检查共用的包名，不随候选类型改变。
+    pub(crate) package: std::cell::OnceCell<String>,
     /// 光标前已经输入的标识符部分
     pub(crate) prefix: String,
     /// `prefix` 在原文里的范围
@@ -376,6 +378,7 @@ impl<'a> CompletionContext<'a> {
             file,
             offset,
             original_root,
+            package: std::cell::OnceCell::new(),
             prefix,
             source_range,
             kind: ContextKind::Expr {

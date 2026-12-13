@@ -278,9 +278,8 @@ pub(crate) fn mismatched_collections(view: &View<'_>, out: &mut Vec<Diagnostic>)
 /// 私有字段：初值是新建的集合，只在这个文件里用到。要看整个文件（`view` 是整个文件）。
 pub(crate) fn mismatched_collection_fields(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
-    let root = &view.root;
     let mut candidates: Vec<(hir::FieldId, ast::Name, bool)> = Vec::new();
-    for field_decl in root.descendants().filter_map(ast::FieldDecl::cast) {
+    for field_decl in view.nodes().filter_map(ast::FieldDecl::cast) {
         let declarators: Vec<_> = field_decl.declarators().collect();
         let [declarator] = declarators.as_slice() else {
             continue;

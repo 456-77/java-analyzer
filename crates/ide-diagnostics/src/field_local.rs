@@ -39,7 +39,7 @@ fn candidates(view: &View<'_>) -> Vec<Candidate> {
     let db = view.db;
     let serializable = hir::lookup_class(db, "java/io/Serializable");
     let mut res = Vec::new();
-    for decl in view.root.descendants().filter_map(ast::FieldDecl::cast) {
+    for decl in view.nodes().filter_map(ast::FieldDecl::cast) {
         let declarators: Vec<_> = decl.declarators().collect();
         let [declarator] = declarators.as_slice() else {
             continue;

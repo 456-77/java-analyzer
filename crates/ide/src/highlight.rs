@@ -8,7 +8,7 @@ use hir::{Definition, Semantics};
 use ide_db::{definition_flags, SymbolKind};
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, TextRange,
+    NodeOrToken, SyntaxKind, TextRange, WalkEvent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,15 +88,32 @@ pub(crate) fn highlight(db: &dyn Db, file: SourceFile, range: Option<TextRange>)
     let root = base_db::parse(db, file).syntax_node();
     let mut res = Vec::new();
 
-    let tokens = root
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token())
-        .filter(|token| range.is_none_or(|r| r.intersect(token.text_range()).is_some()));
-
-    for (count, token) in tokens.enumerate() {
-        if count % 512 == 0 {
+    // 范围请求只走可见区域的子树，越过右边界后就不必再看后面的兄弟节点。
+    let mut walk = root.preorder_with_tokens();
+    let mut count = 0usize;
+    while let Some(event) = walk.next() {
+        let WalkEvent::Enter(element) = event else {
+            continue;
+        };
+        count += 1;
+        if count.is_multiple_of(1024) {
             db.unwind_if_revision_cancelled();
         }
+        if let Some(range) = range {
+            let span = element.text_range();
+            if span.start() > range.end() {
+                break;
+            }
+            if span.end() < range.start() {
+                if element.as_node().is_some() {
+                    walk.skip_subtree();
+                }
+                continue;
+            }
+        }
+        let NodeOrToken::Token(token) = element else {
+            continue;
+        };
         let kind = token.kind();
         if kind.is_contextual_keyword() {
             res.push(HlRange {

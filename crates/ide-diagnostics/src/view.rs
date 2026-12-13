@@ -63,6 +63,8 @@ pub(crate) struct View<'db> {
     skip: FxHashSet<(SyntaxKind, TextRange)>,
     /// 同上，体的节点的范围，按起点排序（体互不重叠）
     skip_ranges: Vec<TextRange>,
+    /// 多项检查反复按先序遍历同一部分，只在本次检查期间保留节点。
+    nodes: OnceCell<Vec<SyntaxNode>>,
 }
 
 impl<'db> View<'db> {
@@ -80,6 +82,7 @@ impl<'db> View<'db> {
             text: Cow::Borrowed(file.text(db)),
             bodies,
             part: Part::File,
+            nodes: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         }
@@ -111,6 +114,7 @@ impl<'db> View<'db> {
                 .map(|(id, node)| FileBody::new(id, node))
                 .collect(),
             part: Part::Rest,
+            nodes: OnceCell::new(),
             skip,
             skip_ranges,
         }
@@ -131,6 +135,7 @@ impl<'db> View<'db> {
             root,
             bodies: vec![FileBody::new(body, node)],
             part: Part::Body,
+            nodes: OnceCell::new(),
             skip: FxHashSet::default(),
             skip_ranges: Vec::new(),
         })
@@ -154,6 +159,13 @@ impl<'db> View<'db> {
 
     /// 要检查的节点：整个文件、体之外的部分，或者体的子树。
     pub(crate) fn nodes(&self) -> impl Iterator<Item = SyntaxNode> + '_ {
+        self.nodes
+            .get_or_init(|| self.walk_nodes().collect())
+            .iter()
+            .cloned()
+    }
+
+    fn walk_nodes(&self) -> impl Iterator<Item = SyntaxNode> + '_ {
         let mut preorder = self.start().map(|n| n.preorder());
         std::iter::from_fn(move || {
             let preorder = preorder.as_mut()?;

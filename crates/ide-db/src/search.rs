@@ -8,13 +8,14 @@ use hir::{
     class_data, class_decl_file, is_subclass_of, method_sig, ClassKind, Definition, MethodId,
     Modifiers, Semantics, Visibility,
 };
+use memchr::memmem::Finder;
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
-use crate::definition_flags;
 use crate::overrides::overridden_methods;
+use crate::{definition_flags, doc_links};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReferenceKind {
@@ -340,26 +341,93 @@ pub fn references_in_file(
     def: &Definition,
     name: &str,
 ) -> Vec<Reference> {
+    search_file(db, file, def, &Finder::new(name), SearchMode::Code)
+}
+
+/// 同时检查代码和文档注释里的引用。
+pub fn references_with_docs_in_file(
+    db: &dyn Db,
+    file: SourceFile,
+    def: &Definition,
+    name: &str,
+) -> Vec<Reference> {
+    search_file(db, file, def, &Finder::new(name), SearchMode::WithDocs)
+}
+
+/// 未使用成员检查只需要知道有没有引用，不必解析后面的同名位置。
+pub fn has_reference_in_file(db: &dyn Db, file: SourceFile, def: &Definition, name: &str) -> bool {
+    !search_file(db, file, def, &Finder::new(name), SearchMode::First).is_empty()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Code,
+    WithDocs,
+    First,
+}
+
+fn search_file(
+    db: &dyn Db,
+    file: SourceFile,
+    def: &Definition,
+    finder: &Finder<'_>,
+    mode: SearchMode,
+) -> Vec<Reference> {
     let text = file.text(db);
-    if name.is_empty() || !text.contains(name) {
+    let name = finder.needle();
+    let mut offsets = finder.find_iter(text.as_bytes()).peekable();
+    if name.is_empty() || offsets.peek().is_none() {
         return Vec::new();
     }
-    let sema = Semantics::new(db);
-    let root = base_db::parse(db, file).syntax_node();
-    let file_id = file.file_id(db);
     let mut res = Vec::new();
+    let root = std::cell::LazyCell::new(|| base_db::parse(db, file).syntax_node());
     if is_constructor(db, def) {
         res.extend(explicit_constructor_calls(db, file, &root, def));
+        if mode == SearchMode::First && !res.is_empty() {
+            return res;
+        }
     }
 
-    for (offset, _) in text.match_indices(name) {
-        let Some(token) = root
-            .token_at_offset(TextSize::from(offset as u32))
-            .right_biased()
-        else {
+    let sema = Semantics::new(db);
+    let file_id = file.file_id(db);
+    let mut docs = Vec::new();
+    let mut last_doc_end = TextSize::default();
+    for offset in offsets {
+        // 名字只是更长标识符的前缀时，不必取语法树。非 ASCII 字符仍交给词法器判断。
+        if text
+            .as_bytes()
+            .get(offset + name.len())
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+        {
+            continue;
+        }
+        let offset = TextSize::from(offset as u32);
+        if offset < last_doc_end {
+            continue;
+        }
+        let Some(token) = root.token_at_offset(offset).right_biased() else {
             continue;
         };
-        if token.kind() != SyntaxKind::IDENT || token.text() != name {
+        if token.kind() == SyntaxKind::DOC_COMMENT && mode == SearchMode::WithDocs {
+            // 每条注释只解析一次，保留原来代码引用在前、文档引用在后的顺序。
+            last_doc_end = token.text_range().end();
+            for segment in doc_links::doc_segments(&token) {
+                if text[segment.range].as_bytes() != name {
+                    continue;
+                }
+                if let Some(found) = doc_links::resolve_segment(db, file, &token, &segment.target) {
+                    if refers_to(db, &found, def) {
+                        docs.push(Reference {
+                            file_id,
+                            range: segment.range,
+                            kind: ReferenceKind::Read,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if token.kind() != SyntaxKind::IDENT || token.text().as_bytes() != name {
             continue;
         }
         let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
@@ -374,8 +442,12 @@ pub fn references_in_file(
                 range: token.text_range(),
                 kind: access_kind(name_ref.syntax()),
             });
+            if mode == SearchMode::First {
+                break;
+            }
         }
     }
+    res.extend(docs);
     res
 }
 
@@ -394,6 +466,12 @@ pub fn find_references_with_docs(db: &dyn Db, def: &Definition) -> Vec<Reference
 fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
     let Some(name) = def.name(db) else {
         return Vec::new();
+    };
+    let finder = Finder::new(&name);
+    let mode = if docs {
+        SearchMode::WithDocs
+    } else {
+        SearchMode::Code
     };
     let scope = search_scope(db, def);
     // 文件多时分块在多个线程上并行搜索（每块一个共享存储的数据库句柄）
@@ -418,12 +496,7 @@ fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
                     for (_, file) in chunk {
                         // 被新的编辑取消时在这里展开，由调用方的取消处理接住
                         db.unwind_if_revision_cancelled();
-                        res.extend(references_in_file(db, *file, def, &name));
-                        if docs {
-                            res.extend(crate::doc_links::doc_references_in_file(
-                                db, *file, def, &name,
-                            ));
-                        }
+                        res.extend(search_file(db, *file, def, &finder, mode));
                     }
                     res
                 })
@@ -435,12 +508,7 @@ fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
     for (_, file) in scope {
         // 引用搜索可能很久；每个文件检查一次是否已被新的编辑取消
         db.unwind_if_revision_cancelled();
-        res.extend(references_in_file(db, file, def, &name));
-        if docs {
-            res.extend(crate::doc_links::doc_references_in_file(
-                db, file, def, &name,
-            ));
-        }
+        res.extend(search_file(db, file, def, &finder, mode));
     }
     res
 }

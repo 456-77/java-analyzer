@@ -1866,7 +1866,7 @@ fn unused_private_members(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnosti
                 continue;
             }
             // 私有成员只可能在本文件里被引用
-            if ide_db::search::references_in_file(db, file, &def, name).is_empty() {
+            if !ide_db::search::has_reference_in_file(db, file, &def, name) {
                 out.push(Diagnostic {
                     range: source.focus_range,
                     message: base_db::tr!(
@@ -2009,13 +2009,14 @@ fn compute_diagnostics(
     // 没有 JDK 时连 `String` 都解析不了，语义诊断没有意义
     let has_jdk = hir::lookup_class(db, "java/lang/Object").is_some();
 
+    // 各个整文件检查共用一次体节点定位和同一份语义缓存。
+    let view = std::cell::LazyCell::new(|| View::file(db, file));
     let mut groups = Groups::default();
     if config.semantic && is_workspace_file {
         if has_jdk {
             match split {
-                Split::Bodies => body_groups(db, file, syntax_ok, &mut groups),
+                Split::Bodies => body_groups(&view, syntax_ok, &mut groups),
                 Split::WholeFile => {
-                    let view = View::file(db, file);
                     basic_groups(&view, &mut groups);
                     if syntax_ok {
                         checked_groups(&view, &mut groups);
@@ -2024,7 +2025,7 @@ fn compute_diagnostics(
             }
         } else {
             timing::timed("language_level::feature_diagnostics", || {
-                language_level::feature_diagnostics(&View::file(db, file), &mut groups.features)
+                language_level::feature_diagnostics(&view, &mut groups.features)
             });
         }
         res.append(&mut groups.features);
@@ -2054,7 +2055,7 @@ fn compute_diagnostics(
                 lombok_rules::lombok_diagnostics(db, file, &mut res)
             });
             timing::timed("typeck::initializer_references", || {
-                typeck::initializer_references(&View::file(db, file), &mut res)
+                typeck::initializer_references(&view, &mut res)
             });
         }
         timing::timed("import_diagnostics", || {
@@ -2072,7 +2073,7 @@ fn compute_diagnostics(
         // 残缺的语法树上做流分析只会得到误报
         if config.inspections && syntax_ok {
             res.append(&mut groups.inspections);
-            file_inspections(&View::file(db, file), &mut res);
+            file_inspections(&view, &mut res);
         }
         if config.unused_symbols {
             res.append(&mut groups.unused);
@@ -2316,14 +2317,16 @@ fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
 const MIN_CACHED_BODY_LEN: u32 = if cfg!(test) { 1 } else { 512 };
 
 /// 各个体的检查结果（较大的体按体缓存）加上其余部分的检查结果。
-fn body_groups(db: &dyn Db, file: SourceFile, syntax_ok: bool, groups: &mut Groups) {
+fn body_groups(view: &View<'_>, syntax_ok: bool, groups: &mut Groups) {
+    let db = view.db;
     let ws = workspace(db);
     // 没有语法错误时一个体的全部检查放在一个查询里：两部分用到的签名级查询大都相同，
     // 合在一起记的依赖少得多
     let query: BodyQuery = if syntax_ok { body_full } else { body_basic };
     let (mut kept, mut cached) = (Vec::new(), Vec::new());
     timing::timed("bodies", || {
-        for (body, node) in file_bodies_syntax(db, file) {
+        for entry in &view.bodies {
+            let (body, node) = (entry.id, entry.node.clone());
             if u32::from(node.text_range().len()) < MIN_CACHED_BODY_LEN {
                 kept.push((body, node));
                 continue;
@@ -2340,7 +2343,7 @@ fn body_groups(db: &dyn Db, file: SourceFile, syntax_ok: bool, groups: &mut Grou
             }
         }
     });
-    let rest = View::rest(db, file, kept, &cached);
+    let rest = View::rest(db, view.file, kept, &cached);
     timing::timed("rest::basic", || basic_groups(&rest, groups));
     if syntax_ok {
         timing::timed("rest::checked", || checked_groups(&rest, groups));

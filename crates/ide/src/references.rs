@@ -2,7 +2,7 @@
 
 use base_db::{workspace, Db, FileKind};
 use hir::{class_data, AccessorKind, Definition, MethodId, Modifiers};
-use ide_db::search::{find_references_with_docs, references_in_file, ReferenceKind};
+use ide_db::search::{find_references_with_docs, references_with_docs_in_file, ReferenceKind};
 use syntax::TextRange;
 
 use crate::{
@@ -265,11 +265,8 @@ pub(crate) fn highlight_related(
     let (_, def) = definition_at(db, file, position.offset)?;
     let name = def.name(db)?;
 
-    let mut res: Vec<HighlightedRange> = references_in_file(db, file, &def, &name)
+    let mut res: Vec<HighlightedRange> = references_with_docs_in_file(db, file, &def, &name)
         .into_iter()
-        .chain(ide_db::doc_links::doc_references_in_file(
-            db, file, &def, &name,
-        ))
         .map(|reference| HighlightedRange {
             range: reference.range,
             is_write: reference.kind.is_write(),

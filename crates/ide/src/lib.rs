@@ -46,7 +46,7 @@ use std::{panic::AssertUnwindSafe, path::PathBuf, sync::Arc};
 
 use base_db::{
     salsa::{self, Setter},
-    workspace, FileEntry, FileSet, ProjectGraph, SourceFile,
+    workspace, FileEntry, ProjectGraph, SourceFile,
 };
 use classfile::ClassPath;
 use ide_db::RootDatabase;
@@ -221,23 +221,26 @@ impl AnalysisHost {
     /// 时和之后的按键一样快。
     pub fn apply_change(&mut self, change: Change) {
         let ws = workspace(&self.db);
-        let mut files: FileSet = (**ws.files(&self.db)).clone();
-        let mut files_changed = false;
-        let workspace_files = files
+        // 只改文本时不复制也不遍历工作区的文件表。只有新增源码才需要确定初始耐久度。
+        let mut files = ws.files(&self.db).clone();
+        let added = change
+            .files
             .iter()
-            .filter(|(_, entry)| matches!(entry.kind, FileKind::Workspace { .. }))
-            .count()
-            + change
-                .files
-                .iter()
-                .filter(|(file_id, change)| {
-                    files.get(*file_id).is_none()
-                        && change
-                            .as_ref()
-                            .is_some_and(|c| matches!(c.kind, FileKind::Workspace { .. }))
-                })
-                .count();
-        let source_durability = if workspace_files > MEDIUM_DURABILITY_FILES {
+            .filter(|(file_id, change)| {
+                files.get(*file_id).is_none()
+                    && change
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.kind, FileKind::Workspace { .. }))
+            })
+            .count();
+        let source_durability = if added > 0
+            && added
+                + files
+                    .iter()
+                    .filter(|(_, entry)| matches!(entry.kind, FileKind::Workspace { .. }))
+                    .count()
+                > MEDIUM_DURABILITY_FILES
+        {
             salsa::Durability::MEDIUM
         } else {
             salsa::Durability::LOW
@@ -246,7 +249,9 @@ impl AnalysisHost {
         for (file_id, file_change) in change.files {
             match file_change {
                 None => {
-                    files_changed |= files.remove(file_id).is_some();
+                    if files.get(file_id).is_some() {
+                        Arc::make_mut(&mut files).remove(file_id);
+                    }
                     self.low_durability_files.remove(&file_id);
                 }
                 Some(FileChange {
@@ -280,14 +285,13 @@ impl AnalysisHost {
                                 .to(dir);
                         }
                         if entry.kind != kind {
-                            files.insert(
+                            Arc::make_mut(&mut files).insert(
                                 file_id,
                                 FileEntry {
                                     source: entry.source,
                                     kind,
                                 },
                             );
-                            files_changed = true;
                         }
                     }
                     None => {
@@ -298,11 +302,10 @@ impl AnalysisHost {
                         let source = SourceFile::builder(file_id, text, name, dir)
                             .durability(durability)
                             .new(&self.db);
-                        files.insert(file_id, FileEntry { source, kind });
+                        Arc::make_mut(&mut files).insert(file_id, FileEntry { source, kind });
                         if durability == salsa::Durability::LOW {
                             self.low_durability_files.insert(file_id);
                         }
-                        files_changed = true;
                     }
                 },
             }
@@ -331,22 +334,21 @@ impl AnalysisHost {
         for (file_id, kind) in change.kinds {
             if let Some(entry) = files.get(file_id) {
                 if entry.kind != kind {
-                    files.insert(
+                    Arc::make_mut(&mut files).insert(
                         file_id,
                         FileEntry {
                             source: entry.source,
                             kind,
                         },
                     );
-                    files_changed = true;
                 }
             }
         }
 
-        if files_changed {
+        if !Arc::ptr_eq(&files, ws.files(&self.db)) {
             ws.set_files(&mut self.db)
                 .with_durability(salsa::Durability::MEDIUM)
-                .to(Arc::new(files));
+                .to(files);
         }
         if let Some(project) = change.project {
             ws.set_project(&mut self.db)
