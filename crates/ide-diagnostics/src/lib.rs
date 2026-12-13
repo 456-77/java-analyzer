@@ -144,6 +144,12 @@ pub enum DiagnosticCode {
     InvalidCompactConstructor,
     /// 非规范构造器没有用 `this(...)` 委托给另一个构造器（JLS 8.10.4.1）
     InvalidRecordConstructor,
+    /// 记录的规范构造器不合法（JLS 8.10.4.1、8.10.4.2）
+    InvalidCanonicalConstructor,
+    /// 记录组件的写法不合法：带修饰符，或者用了旧的数组写法（JLS 8.10.1）
+    InvalidRecordComponent,
+    /// 记录访问器的声明不合法（JLS 8.10.3）
+    InvalidRecordAccessor,
     /// `var` 当类型声明的名字、写在不能用 `var` 的类型位置
     IllegalVar,
     /// 把受限标识符（`yield`）当作普通方法名不加限定地调用
@@ -350,6 +356,9 @@ impl DiagnosticCode {
             DiagnosticCode::IllegalRecordComponentName => "illegal-record-component-name",
             DiagnosticCode::InvalidCompactConstructor => "invalid-compact-constructor",
             DiagnosticCode::InvalidRecordConstructor => "invalid-record-constructor",
+            DiagnosticCode::InvalidCanonicalConstructor => "invalid-canonical-constructor",
+            DiagnosticCode::InvalidRecordComponent => "invalid-record-component",
+            DiagnosticCode::InvalidRecordAccessor => "invalid-record-accessor",
             DiagnosticCode::IllegalVar => "illegal-var",
             DiagnosticCode::RestrictedIdentifier => "restricted-identifier",
             DiagnosticCode::InvalidLambdaParameters => "invalid-lambda-parameters",
@@ -2304,6 +2313,9 @@ fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     timing::timed("final_fields::uninitialized_final_fields", || {
         final_fields::uninitialized_final_fields(view, out)
     });
+    timing::timed("typeck::record_constructor_initialization", || {
+        typeck::record_constructor_initialization(view.db, &view.sema, view.file, &view.root, out)
+    });
     timing::timed("field_final::field_may_be_final", || {
         field_final::field_may_be_final(view, out)
     });
@@ -4201,6 +4213,195 @@ record G(int x) { G(String s) { this(Integer.parseInt(s)); } }
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(invalid, ["A", "B"], "{diags:?}");
+    }
+
+    /// #613：显式规范构造器的声明必须和组件一致：不能有 throws 子句、类型参数、
+    /// 不同的形参名、更弱的访问权限，可变参数写法也要和组件一样；紧凑构造器不能调用
+    /// `super()`。
+    #[test]
+    fn invalid_canonical_record_constructors() {
+        let diags = check(
+            r#"
+record RC1(int x) { RC1(int x) throws Exception { } }
+record RC2(int x) { RC2(int y) { this.x = y; } }
+record RC3(int x) { <T> RC3(int x) { this.x = x; } }
+class RCHost { public record RC6(int x) { RC6(int x) { this.x = x; } } }
+record RC7(int... xs) { RC7(int[] xs) { } }
+record RC4(int x) { RC4 { super(); } }
+record Ok1(int x) { Ok1(int x) { this.x = x; } }
+record Ok2(int x) { Ok2 { } }
+record Ok3(int... xs) { Ok3(int... xs) { this.xs = xs; } }
+"#,
+        );
+        let messages: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidCanonicalConstructor)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            ["RC1", "RC2", "RC3", "RC6", "RC7", "RC4"],
+            "{diags:?}"
+        );
+    }
+
+    /// #614：显式规范构造器必须在每条正常结束的路径上给每个组件赋值，只给形参赋值不算。
+    /// 空构造器、部分赋值、条件赋值、提前 return 都要报；`throw` 结束的构造器不报。
+    #[test]
+    fn canonical_record_constructor_assigns_every_component() {
+        let diags = check(
+            r#"
+record RD1(int x) { RD1(int x) { } }
+record RD2(int x, int y) { RD2(int x, int y) { this.x = x; } }
+record RD3(int x) { RD3(int x) { x = 5; } }
+record RD4(int x) { RD4(int x) { if (x > 0) this.x = x; } }
+record RD5(int x) { RD5(int x) { if (x > 0) return; this.x = x; } }
+record Ok1(int x) { Ok1(int x) { this.x = x; } }
+record Ok2(int x) { Ok2(int x) { if (x > 0) this.x = x; else this.x = -x; } }
+record Ok3(int x) { Ok3(int x) { this.x = x; return; } }
+record Ok4(int x) { Ok4(int x) { throw new IllegalArgumentException(); } }
+record Ok5(int x) { Ok5(String s) { this(Integer.parseInt(s)); } }
+"#,
+        );
+        let messages: Vec<String> = check_messages(
+            r#"
+record RD1(int x) { RD1(int x) { } }
+record RD2(int x, int y) { RD2(int x, int y) { this.x = x; } }
+record RD3(int x) { RD3(int x) { x = 5; } }
+record RD4(int x) { RD4(int x) { if (x > 0) this.x = x; } }
+record RD5(int x) { RD5(int x) { if (x > 0) return; this.x = x; } }
+record Ok1(int x) { Ok1(int x) { this.x = x; } }
+record Ok2(int x) { Ok2(int x) { if (x > 0) this.x = x; else this.x = -x; } }
+record Ok3(int x) { Ok3(int x) { this.x = x; return; } }
+record Ok4(int x) { Ok4(int x) { throw new IllegalArgumentException(); } }
+record Ok5(int x) { Ok5(String s) { this(Integer.parseInt(s)); } }
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 5, "{diags:?} {messages:?}");
+        for (message, variable) in messages.iter().zip(["x", "y", "x", "x", "x"]) {
+            let zh = format!("变量 `{variable}` 可能尚未初始化");
+            let en = format!("Variable `{variable}` might not have been initialized");
+            assert!(message == &zh || message == &en, "{message}");
+        }
+    }
+
+    /// #615：访问器必须是 public、非 static、非泛型，不能有 throws 子句。
+    #[test]
+    fn invalid_record_accessors() {
+        let diags = check(
+            r#"
+record RA1(int x) { static int x() { return 0; } }
+record RA2(int x) { int x() { return x; } }
+record RA3(int x) { <T> T x() { return null; } }
+record RA4(int x) { public int x() throws Exception { return x; } }
+record RA5(int x) { protected int x() { return x; } }
+record Ok1(int x) { public int x() { return x; } }
+record Ok2(int x) { public final int x() { return x; } }
+"#,
+        );
+        let messages: Vec<String> = check_messages(
+            r#"
+record RA1(int x) { static int x() { return 0; } }
+record RA2(int x) { int x() { return x; } }
+record RA3(int x) { <T> T x() { return null; } }
+record RA4(int x) { public int x() throws Exception { return x; } }
+record RA5(int x) { protected int x() { return x; } }
+record Ok1(int x) { public int x() { return x; } }
+record Ok2(int x) { public final int x() { return x; } }
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::InvalidRecordAccessor)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 5, "{diags:?} {messages:?}");
+        for (message, record) in messages.iter().zip(["RA1", "RA2", "RA3", "RA4", "RA5"]) {
+            let zh = format!("记录 `{record}` 的访问器方法不合法");
+            let en = format!("Invalid accessor method in record `{record}`");
+            assert!(message == &zh || message == &en, "{message}");
+        }
+    }
+
+    /// #616：记录组件不能带修饰符，也不能用 `int x[]` 的旧数组写法；注解仍然合法。
+    #[test]
+    fn invalid_record_components() {
+        let diags = check(
+            r#"
+record RS1(int x[]) { }
+record RS2(final int x) { }
+record Ok1(@Deprecated int x) { }
+record Ok2(int[] x) { }
+record Ok3(int... x) { }
+"#,
+        );
+        let components: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidRecordComponent)
+            .map(|(_, text)| text.to_string())
+            .collect();
+        assert_eq!(components, ["x", "final"], "{diags:?}");
+    }
+
+    /// #617：紧凑构造器里不能显式给组件字段赋值；给同名形参赋值是合法的（结束时隐式
+    /// 赋给字段）。
+    #[test]
+    fn compact_record_constructor_cannot_assign_component_field() {
+        let diags = check(
+            r#"
+record RF1(int x) { RF1 { this.x = 1; } }
+record Ok1(int x) { Ok1 { x = 1; } }
+record Ok2(int x) { Ok2 { if (x < 0) x = -x; } }
+"#,
+        );
+        let messages: Vec<String> = check_messages(
+            r#"
+record RF1(int x) { RF1 { this.x = 1; } }
+record Ok1(int x) { Ok1 { x = 1; } }
+record Ok2(int x) { Ok2 { if (x < 0) x = -x; } }
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 1, "{diags:?} {messages:?}");
+        let zh = "不能给 final 变量 `x` 赋值";
+        let en = "Cannot assign a value to final variable `x`";
+        assert!(messages[0] == zh || messages[0] == en, "{messages:?}");
+    }
+
+    /// #642：记录里只能有静态初始化块，实例初始化块要报错。
+    #[test]
+    fn instance_initializer_is_not_allowed_in_record() {
+        let diags = check(
+            r#"
+record RI1(int x) { { } }
+record Ok(int x) { static { } }
+"#,
+        );
+        let found = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotAllowedHere)
+            .count();
+        let messages: Vec<String> = check_messages(
+            r#"
+record RI1(int x) { { } }
+record Ok(int x) { static { } }
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::NotAllowedHere)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(found, 1, "{diags:?}");
+        let zh = "记录里不能有实例初始化块";
+        let en = "instance initializers not allowed in records";
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0] == zh || messages[0] == en, "{messages:?}");
     }
 
     /// 嵌套的同名标签（javac：`label a already in use`）：内层标签上报错，隔着别的标签、

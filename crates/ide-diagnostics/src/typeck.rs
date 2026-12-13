@@ -35,8 +35,8 @@ use syntax::{
 };
 
 use crate::{
-    blank_final::MaybeAssigned, hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode,
-    Severity,
+    blank_final::MaybeAssigned, flow::DefiniteAssignment, hierarchy_is_resolved, view::View,
+    Diagnostic, DiagnosticCode, Severity,
 };
 use ide_db::overrides::{
     erase_if, is_raw, overridden_methods, overridden_methods_of, raw_inherited_from_ty, same_ty,
@@ -189,6 +189,22 @@ fn final_assignments(
             }
             Some(Resolution::Field(field)) => {
                 if !field_flags(db, *field).is_some_and(|f| f.contains(Modifiers::FINAL)) {
+                    continue;
+                }
+                // 紧凑构造器里不能显式给组件字段赋值：组件在构造器结束时由同名的隐式赋值
+                // 初始化（JLS 8.10.4.2，javac：cannot assign a value to final variable x）。
+                if compact_constructor_component_fields(sema, file, body)
+                    .is_some_and(|fields| fields.contains(field))
+                {
+                    out.push(error(
+                        range,
+                        DiagnosticCode::AssignToFinal,
+                        base_db::tr!(
+                            "不能给 final 变量 `{}` 赋值",
+                            "Cannot assign a value to final variable `{}`",
+                            name.text()
+                        ),
+                    ));
                     continue;
                 }
                 // 本类的构造器、初始化块和字段初值里可以给没有初值的 final 字段赋初值
@@ -7251,6 +7267,31 @@ fn enclosing_type_kind(node: &SyntaxNode) -> Option<SyntaxKind> {
     None
 }
 
+/// `body` 是记录的紧凑构造器时，返回它所属记录的组件字段。
+fn compact_constructor_component_fields(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+) -> Option<Vec<hir::FieldId>> {
+    let ctor = ast::ConstructorDecl::cast(body.clone())?;
+    if ctor.param_list().is_some() {
+        return None;
+    }
+    let record = ctor
+        .syntax()
+        .parent()
+        .filter(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
+        .and_then(|body| body.parent())
+        .and_then(ast::RecordDecl::cast)?;
+    Some(
+        ast::TypeDecl::RecordDecl(record)
+            .record_components()?
+            .params()
+            .filter_map(|param| sema.field_of_decl(file, param.syntax()))
+            .collect(),
+    )
+}
+
 /// 记录紧凑构造器（不写形参列表的规范构造器）里不能有 `return`：它会跳过隐式的组件赋值
 /// （JLS 8.10.4.2，javac：`invalid compact constructor in record <init>` +
 /// `compact constructor must not have return statements`）。
@@ -8499,12 +8540,203 @@ fn resolve_annotation_class(
     }
 }
 
+/// 一个记录组件：名字、带数组维度的类型、名字范围，以及是否写成可变参数。
+struct RecordComponent {
+    name: String,
+    ty: Ty,
+    range: TextRange,
+    varargs: bool,
+}
+
+/// 形参的完整类型：写明的类型加上 `[]` 和 `...` 的维度。
+fn resolved_param_ty(sema: &Semantics<'_>, file: SourceFile, param: &ast::Param) -> Option<Ty> {
+    let mut ty = sema.resolve_type(file, &param.ty()?);
+    let dims = param.extra_dims() + usize::from(param.is_varargs());
+    for _ in 0..dims {
+        ty = Ty::array(ty);
+    }
+    Some(ty)
+}
+
+fn record_components(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    record: &ast::RecordDecl,
+) -> Vec<RecordComponent> {
+    ast::TypeDecl::RecordDecl(record.clone())
+        .record_components()
+        .into_iter()
+        .flat_map(|list| list.params())
+        .filter_map(|param| {
+            let name = param.name()?;
+            let range = name.syntax().text_range();
+            let name = name.text().to_string();
+            let ty = resolved_param_ty(sema, file, &param)?;
+            Some(RecordComponent {
+                name,
+                ty,
+                range,
+                varargs: param.is_varargs(),
+            })
+        })
+        .collect()
+}
+
+/// 非规范构造器没有用 `this(...)` 委托给另一个构造器。组件或形参的类型说不准时不报。
+fn non_canonical_without_delegation(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    record: &ast::RecordDecl,
+    components: &[RecordComponent],
+    ctor: &ast::ConstructorDecl,
+) -> bool {
+    let component_count = ast::TypeDecl::RecordDecl(record.clone())
+        .record_components()
+        .map_or(0, |list| list.params().count());
+    if components.len() != component_count
+        || components.iter().any(|component| component.ty.contains_unknown())
+    {
+        return false;
+    }
+    let Some(param_list) = ctor.param_list() else {
+        return false;
+    };
+    let param_tys: Option<Vec<Ty>> = param_list
+        .params()
+        .map(|param| resolved_param_ty(sema, file, &param))
+        .collect();
+    let Some(param_tys) = param_tys else {
+        return false;
+    };
+    if param_tys.iter().any(Ty::contains_unknown)
+        || (param_tys.len() == components.len()
+            && param_tys
+                .iter()
+                .zip(components)
+                .all(|(param, component)| *param == component.ty))
+    {
+        return false;
+    }
+    // 第一条显式构造器调用必须是 `this(...)`
+    !ctor
+        .body()
+        .and_then(|block| first_explicit_call(&block))
+        .is_some_and(|call| !call.is_super())
+}
+
+/// 显式构造器的形参和组件对上的情况。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanonicalShape {
+    /// 规范构造器
+    Canonical,
+    /// 类型都对上了，但可变参数的写法不一样（`int...` 对 `int[]`）
+    ArityMismatch,
+    /// 不是规范构造器，由别的检查负责
+    NotCanonical,
+}
+
+/// 显式构造器是不是规范构造器：形参个数、类型和可变参数写法都要和组件一致
+/// （JLS 8.10.4.1）。类型说不准时返回 [`CanonicalShape::NotCanonical`]，交给别的检查。
+fn canonical_constructor_shape(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    components: &[RecordComponent],
+    ctor: &ast::ConstructorDecl,
+) -> CanonicalShape {
+    let Some(params) = ctor.param_list() else {
+        return CanonicalShape::NotCanonical;
+    };
+    let params: Vec<_> = params.params().filter(|p| p.name().is_some()).collect();
+    if params.len() != components.len() {
+        return CanonicalShape::NotCanonical;
+    }
+    let mut arity_mismatch = false;
+    for (param, component) in params.iter().zip(components) {
+        let Some(param_ty) = resolved_param_ty(sema, file, param) else {
+            return CanonicalShape::NotCanonical;
+        };
+        if param_ty.contains_unknown() || component.ty.contains_unknown() {
+            return CanonicalShape::NotCanonical;
+        }
+        if !same_ty(db, &param_ty, &component.ty) {
+            return CanonicalShape::NotCanonical;
+        }
+        if param.is_varargs() != component.varargs {
+            arity_mismatch = true;
+        }
+    }
+    if arity_mismatch {
+        CanonicalShape::ArityMismatch
+    } else {
+        CanonicalShape::Canonical
+    }
+}
+
+/// 规范构造器的声明部分不合法的地方：`throws` 子句、类型参数、和组件不同的形参名、
+/// 比记录本身更弱的访问权限（JLS 8.10.4.1）。返回第一个原因。
+fn canonical_declaration_problem(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    record: &ast::RecordDecl,
+    components: &[RecordComponent],
+    ctor: &ast::ConstructorDecl,
+) -> Option<&'static str> {
+    if ctor.throws_clause().is_some() {
+        return Some("throws");
+    }
+    if ctor.type_param_list().is_some() {
+        return Some("type-params");
+    }
+    if let Some(params) = ctor.param_list() {
+        let names_match = params
+            .params()
+            .filter(|p| p.name().is_some())
+            .zip(components)
+            .all(|(param, component)| {
+                param
+                    .name()
+                    .is_some_and(|name| name.text() == component.name.as_str())
+            });
+        if !names_match {
+            return Some("parameter-names");
+        }
+    }
+    let record_visibility = sema
+        .class_of_decl(file, &ast::TypeDecl::RecordDecl(record.clone()))
+        .and_then(|class| class_data(db, class))
+        .map(|data| data.flags.visibility())?;
+    let ctor_visibility = lower_modifiers(ctor.modifier_list()).0.visibility();
+    if visibility_rank(ctor_visibility) < visibility_rank(record_visibility) {
+        return Some("weaker-access");
+    }
+    None
+}
+
+fn invalid_canonical_constructor_message(record: &str) -> String {
+    base_db::tr!(
+        "记录 `{record}` 的规范构造器不合法",
+        "Invalid canonical constructor in record `{record}`"
+    )
+}
+
+fn invalid_record_accessor_message(record: &str) -> String {
+    base_db::tr!(
+        "记录 `{record}` 的访问器方法不合法",
+        "Invalid accessor method in record `{record}`"
+    )
+}
+
 /// 记录体里的声明规则（JLS 8.10）：
 ///
 /// - 组件名不能和 `Object` 的无参方法相同；
+/// - 组件不能带修饰符，也不能用 `int x[]` 这种旧数组写法；
 /// - 字段必须是 static（实例字段要改成记录组件）；
 /// - 字段不能和记录组件同名；
-/// - 同名、无参的方法就是访问器，返回类型必须和组件类型完全相同。
+/// - 同名、无参的方法就是访问器：必须是 public、非 static、非泛型、没有 throws 子句，
+///   返回类型还要和组件类型完全相同；
+/// - 显式规范构造器的声明必须和组件一致；紧凑构造器不能调用 `super()`。
 ///
 /// 类型解析不出来时跳过。
 fn record_declaration_checks(
@@ -8517,31 +8749,52 @@ fn record_declaration_checks(
     let Some(record) = body.parent().and_then(ast::RecordDecl::cast) else {
         return;
     };
-    let components: Vec<(String, Ty, TextRange)> = ast::TypeDecl::RecordDecl(record.clone())
-        .record_components()
-        .into_iter()
-        .flat_map(|list| list.params())
-        .filter_map(|param| {
-            let name = param.name()?;
-            let range = name.syntax().text_range();
-            let name = name.text().to_string();
-            let ty = param.ty().map(|ty| {
-                let mut ty = sema.resolve_type(file, &ty);
-                let dims = param.extra_dims() + usize::from(param.is_varargs());
-                for _ in 0..dims {
-                    ty = Ty::array(ty);
+    let record_name = ast::TypeDecl::RecordDecl(record.clone())
+        .name()
+        .map(|name| name.text().to_string())
+        .unwrap_or_default();
+    let components = record_components(sema, file, &record);
+
+    // 组件的写法：`int x[]` 的旧数组写法不能用在记录组件上，组件也不能带修饰符
+    // （注解仍然可以）。javac：legacy array notation / record components cannot have modifiers。
+    if let Some(list) = ast::TypeDecl::RecordDecl(record.clone()).record_components() {
+        for param in list.params() {
+            if param.extra_dims() > 0 {
+                let range = param
+                    .name()
+                    .map(|name| name.syntax().text_range())
+                    .unwrap_or_else(|| param.syntax().text_range());
+                out.push(error(
+                    range,
+                    DiagnosticCode::InvalidRecordComponent,
+                    base_db::trs!(
+                        "记录组件不能用旧的数组写法",
+                        "Legacy array notation not allowed on record components"
+                    )
+                    .to_owned(),
+                ));
+            }
+            if let Some(modifiers) = param.modifier_list() {
+                if modifiers.keywords().next().is_some() {
+                    out.push(error(
+                        modifiers.syntax().text_range(),
+                        DiagnosticCode::InvalidRecordComponent,
+                        base_db::trs!(
+                            "记录组件不能有修饰符",
+                            "Record components cannot have modifiers"
+                        )
+                        .to_owned(),
+                    ));
                 }
-                ty
-            })?;
-            Some((name, ty, range))
-        })
-        .collect();
+            }
+        }
+    }
 
     // 组件名不能和 Object 的无参方法相同：访问器会变成对它们的非法覆写（JLS 8.10.1，
     // javac：`illegal record component name hashCode`）。`equals` 有参数，不受影响。
-    for (component, _, range) in &components {
+    for component in &components {
         if matches!(
-            component.as_str(),
+            component.name.as_str(),
             "hashCode"
                 | "toString"
                 | "clone"
@@ -8552,78 +8805,92 @@ fn record_declaration_checks(
                 | "wait"
         ) {
             out.push(error(
-                *range,
+                component.range,
                 DiagnosticCode::IllegalRecordComponentName,
                 base_db::tr!(
-                    "非法的记录组件名 `{component}`",
-                    "Illegal record component name `{component}`"
+                    "非法的记录组件名 `{}`",
+                    "Illegal record component name `{}`",
+                    component.name
                 ),
             ));
         }
     }
 
-    // 非规范构造器（形参类型和记录组件不一致）必须用 `this(...)` 委托给同一个记录的另一个
-    // 构造器（JLS 8.10.4.1）；省略时 javac 报 `constructor is not canonical, so it must
-    // invoke another constructor of class A`。紧凑构造器就是规范构造器，不受这条限制。
-    let component_count = ast::TypeDecl::RecordDecl(record.clone())
-        .record_components()
-        .map_or(0, |list| list.params().count());
-    if components.len() == component_count {
-        for ctor in body.children().filter_map(ast::ConstructorDecl::cast) {
-            let Some(param_list) = ctor.param_list() else {
-                continue;
-            };
-            let param_tys: Option<Vec<Ty>> = param_list
-                .params()
-                .map(|param| {
-                    let ty = param.ty()?;
-                    let mut ty = sema.resolve_type(file, &ty);
-                    let dims = param.extra_dims() + usize::from(param.is_varargs());
-                    for _ in 0..dims {
-                        ty = Ty::array(ty);
-                    }
-                    Some(ty)
+    for ctor in body.children().filter_map(ast::ConstructorDecl::cast) {
+        let Some(name) = ctor.name() else {
+            continue;
+        };
+        let range = name.syntax().text_range();
+        // 紧凑构造器的 `super()`：javac 报 invalid canonical constructor。
+        if ctor.param_list().is_none() {
+            let ctor_range = ctor.syntax().text_range();
+            let has_super = ctor
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+                .filter(|call| {
+                    call.ancestors()
+                        .skip(1)
+                        .find(|ancestor| {
+                            matches!(
+                                ancestor.kind(),
+                                SyntaxKind::LAMBDA_EXPR
+                                    | SyntaxKind::METHOD_DECL
+                                    | SyntaxKind::CONSTRUCTOR_DECL
+                                    | SyntaxKind::CLASS_BODY
+                            )
+                        })
+                        .is_some_and(|owner| {
+                            owner.kind() == SyntaxKind::CONSTRUCTOR_DECL
+                                && owner.text_range() == ctor_range
+                        })
                 })
-                .collect();
-            let Some(param_tys) = param_tys else {
-                continue;
-            };
-            if param_tys.len() == components.len()
-                && param_tys
-                    .iter()
-                    .zip(&components)
-                    .all(|(param, (_, component, _))| param == component)
-            {
-                continue;
+                .filter_map(ast::ExplicitConstructorCall::cast)
+                .any(|call| call.is_super());
+            if has_super {
+                out.push(error(
+                    range,
+                    DiagnosticCode::InvalidCanonicalConstructor,
+                    invalid_canonical_constructor_message(&record_name),
+                ));
             }
-            if param_tys.iter().any(Ty::contains_unknown)
-                || components.iter().any(|(_, ty, _)| ty.contains_unknown())
-            {
-                continue;
+            continue;
+        }
+        // 显式规范构造器：形参必须和组件完全对上，声明也不能多出 throws、类型参数、
+        // 不一样的形参名，访问权限不能比记录本身弱。
+        match canonical_constructor_shape(db, sema, file, &components, &ctor) {
+            CanonicalShape::Canonical => {
+                if canonical_declaration_problem(db, sema, file, &record, &components, &ctor)
+                    .is_some()
+                {
+                    out.push(error(
+                        range,
+                        DiagnosticCode::InvalidCanonicalConstructor,
+                        invalid_canonical_constructor_message(&record_name),
+                    ));
+                }
             }
-            // 第一条显式构造器调用必须是 `this(...)`
-            let delegates = ctor
-                .body()
-                .and_then(|block| first_explicit_call(&block))
-                .is_some_and(|call| !call.is_super());
-            if delegates {
-                continue;
+            CanonicalShape::ArityMismatch => out.push(error(
+                range,
+                DiagnosticCode::InvalidCanonicalConstructor,
+                invalid_canonical_constructor_message(&record_name),
+            )),
+            CanonicalShape::NotCanonical => {
+                // 非规范构造器（形参类型和记录组件不一致）必须用 `this(...)` 委托给同一个
+                // 记录的另一个构造器（JLS 8.10.4.1）；省略时 javac 报 `constructor is not
+                // canonical, so it must invoke another constructor of class A`。
+                if non_canonical_without_delegation(sema, file, &record, &components, &ctor) {
+                    out.push(error(
+                        range,
+                        DiagnosticCode::InvalidRecordConstructor,
+                        base_db::tr!(
+                            "构造器不是规范构造器，必须调用 `{}` 的另一个构造器",
+                            "constructor is not canonical, so it must invoke another constructor of class `{}`",
+                            record_name
+                        ),
+                    ));
+                }
             }
-            let (Some(name), Some(record_name)) = (
-                ctor.name(),
-                ast::TypeDecl::RecordDecl(record.clone()).name(),
-            ) else {
-                continue;
-            };
-            out.push(error(
-                name.syntax().text_range(),
-                DiagnosticCode::InvalidRecordConstructor,
-                base_db::tr!(
-                    "构造器不是规范构造器，必须调用 `{}` 的另一个构造器",
-                    "constructor is not canonical, so it must invoke another constructor of class `{}`",
-                    record_name.text()
-                ),
-            ));
         }
     }
 
@@ -8649,7 +8916,7 @@ fn record_declaration_checks(
             }
             if components
                 .iter()
-                .any(|(component, _, _)| *component == text)
+                .any(|component| component.name.as_str() == text.as_str())
             {
                 out.push(error(
                     range,
@@ -8664,10 +8931,6 @@ fn record_declaration_checks(
     }
 
     for method in body.children().filter_map(ast::MethodDecl::cast) {
-        // 方法自己的类型参数没法拿来和组件的类型比较
-        if method.type_param_list().is_some() {
-            continue;
-        }
         // native 访问器由修饰符检查报（javac 也只报修饰符）
         if method
             .modifier_list()
@@ -8679,9 +8942,9 @@ fn record_declaration_checks(
             continue;
         };
         let name_text = name.text();
-        let Some((_, component_ty, _)) = components
+        let Some(component) = components
             .iter()
-            .find(|(component, _, _)| component.as_str() == name_text.as_str())
+            .find(|component| component.name.as_str() == name_text.as_str())
         else {
             continue;
         };
@@ -8691,6 +8954,24 @@ fn record_declaration_checks(
         if params.params().next().is_some() {
             continue;
         }
+        // 访问器必须是 public、非 static、非泛型，而且不能有 throws 子句
+        // （JLS 8.10.3，javac：invalid accessor method in record R）。
+        let invalid = method.type_param_list().is_some()
+            || method.throws_clause().is_some()
+            || method
+                .modifier_list()
+                .is_some_and(|modifiers| modifiers.has(SyntaxKind::STATIC_KW))
+            || !method
+                .modifier_list()
+                .is_some_and(|modifiers| modifiers.has(SyntaxKind::PUBLIC_KW));
+        if invalid {
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::InvalidRecordAccessor,
+                invalid_record_accessor_message(&record_name),
+            ));
+            continue;
+        }
         let Some(ret) = method.return_type() else {
             continue;
         };
@@ -8698,12 +8979,12 @@ fn record_declaration_checks(
         for _ in 0..method.extra_dims() {
             ret_ty = Ty::array(ret_ty);
         }
-        if ret_ty.contains_unknown() || component_ty.contains_unknown() {
+        if ret_ty.contains_unknown() || component.ty.contains_unknown() {
             continue;
         }
         // javac 要求访问器的返回类型和组件类型完全相同（isSameType），不是协变兼容：
         // 组件是类型变量 `T` 时，返回 `T` 的上界或子类型也不行。
-        if ret_ty == *component_ty {
+        if ret_ty == component.ty {
             continue;
         }
         out.push(error(
@@ -8713,10 +8994,111 @@ fn record_declaration_checks(
                 "访问器 `{name_text}` 的返回类型 `{}` 和记录组件 `{name_text}` 的类型 `{}` 不兼容",
                 "Return type `{}` of accessor `{name_text}` is incompatible with record component `{name_text}` of type `{}`",
                 ret_ty.display(db),
-                component_ty.display(db),
+                component.ty.display(db),
             ),
         ));
     }
+}
+
+/// 显式规范构造器必须在每条正常结束的路径上都给每个组件赋值（JLS 8.10.4.1、§16.9）。
+///
+/// 只看形参和组件完全对上的显式构造器；紧凑构造器、非规范构造器由别的检查负责。
+/// 构造器体不能正常结束（只有 `throw`）时不需要赋值，javac 也接受。
+pub(crate) fn record_constructor_initialization(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    root: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    for record in root.descendants().filter_map(ast::RecordDecl::cast) {
+        let components = record_components(sema, file, &record);
+        let Some(body) = ast::TypeDecl::RecordDecl(record.clone()).body() else {
+            continue;
+        };
+        for ctor in body.members().filter_map(|member| match member {
+            ast::Member::ConstructorDecl(ctor) => Some(ctor),
+            _ => None,
+        }) {
+            // 紧凑构造器自己隐式给组件赋值
+            if ctor.param_list().is_none() {
+                continue;
+            }
+            if canonical_constructor_shape(db, sema, file, &components, &ctor)
+                != CanonicalShape::Canonical
+                || canonical_declaration_problem(db, sema, file, &record, &components, &ctor)
+                    .is_some()
+            {
+                continue;
+            }
+            let Some(block) = ctor.body() else {
+                continue;
+            };
+            let end = block
+                .r_curly_token()
+                .map(|token| token.text_range())
+                .unwrap_or_else(|| block.syntax().text_range());
+            let field_refs = FxHashSet::default();
+            let bool_constants = crate::flow::BoolConstants::default();
+            for component in &components {
+                let refs = component_assignment_refs(block.syntax(), &component.name);
+                let mut analysis = DefiniteAssignment {
+                    refs: &refs,
+                    field_refs: &field_refs,
+                    bool_constants: &bool_constants,
+                    assigned: false,
+                    reportable: None,
+                    bad_reads: Vec::new(),
+                    returns: Vec::new(),
+                    labeled_breaks: Vec::new(),
+                    jumps: Vec::new(),
+                };
+                analysis.expr(block.syntax());
+                let unassigned_return = analysis
+                    .returns
+                    .iter()
+                    .find(|(_, assigned)| !assigned)
+                    .map(|(range, _)| *range);
+                if unassigned_return.is_none() && analysis.assigned {
+                    continue;
+                }
+                out.push(error(
+                    unassigned_return.unwrap_or(end),
+                    DiagnosticCode::UninitializedFinalField,
+                    base_db::tr!(
+                        "变量 `{}` 可能尚未初始化",
+                        "Variable `{}` might not have been initialized",
+                        component.name
+                    ),
+                ));
+                // javac 只报第一个没有一定赋值的组件
+                break;
+            }
+        }
+    }
+}
+
+/// 构造器体里给 `this.<name>` 做普通赋值的名字引用范围。
+fn component_assignment_refs(body: &SyntaxNode, name: &str) -> FxHashSet<TextRange> {
+    body.descendants()
+        .filter_map(ast::AssignExpr::cast)
+        .filter(|assign| {
+            assign
+                .op_token()
+                .is_some_and(|token| token.kind() == SyntaxKind::EQ)
+        })
+        .filter_map(|assign| assign.lhs())
+        .filter_map(|lhs| match lhs {
+            ast::Expr::FieldAccess(access)
+                if matches!(access.receiver(), Some(ast::Expr::ThisExpr(_))) =>
+            {
+                access.name_ref()
+            }
+            _ => None,
+        })
+        .filter(|name_ref| name_ref.text() == name)
+        .map(|name_ref| name_ref.syntax().text_range())
+        .collect()
 }
 
 /// 逐个体的检查。

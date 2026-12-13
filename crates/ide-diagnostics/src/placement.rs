@@ -58,8 +58,9 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                     .parent()
                     .filter(|p| p.kind() == SyntaxKind::CLASS_BODY)
                     .and_then(|p| p.parent());
-                // 记录里的实例初始化块 javac 报的是另一条
-                if owner.is_some_and(|o| {
+                let is_static = ast::InitializerBlock::cast(node.clone())
+                    .is_some_and(|block| block.is_static());
+                if owner.as_ref().is_some_and(|o| {
                     matches!(
                         o.kind(),
                         SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
@@ -71,6 +72,20 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                         base_db::tr!(
                             "接口里不能有初始化块",
                             "initializers not allowed in interfaces"
+                        ),
+                    );
+                } else if !is_static
+                    && owner
+                        .as_ref()
+                        .is_some_and(|o| o.kind() == SyntaxKind::RECORD_DECL)
+                {
+                    // 记录里只能有静态初始化块；实例初始化块会在每个构造器之前执行。
+                    push(
+                        range,
+                        DiagnosticCode::NotAllowedHere,
+                        base_db::tr!(
+                            "记录里不能有实例初始化块",
+                            "instance initializers not allowed in records"
                         ),
                     );
                 }

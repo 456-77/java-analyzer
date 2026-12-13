@@ -387,6 +387,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 assigned: false,
                 reportable: Some(&uses.reads),
                 bad_reads: Vec::new(),
+                returns: Vec::new(),
                 labeled_breaks: Vec::new(),
                 jumps: Vec::new(),
             };

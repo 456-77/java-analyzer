@@ -673,6 +673,8 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) reportable: Option<&'a FxHashSet<TextRange>>,
     /// 未赋值就读取的位置。和 javac 一样，报过一次之后把变量当作已赋值，避免同一条路径上连串重复
     pub(crate) bad_reads: Vec<TextRange>,
+    /// 走过的 `return`：(位置, 跳转时是否已赋值)。构造器要在每条正常返回的路径上都完成赋值
+    pub(crate) returns: Vec<(TextRange, bool)>,
     /// 还没走到目标语句的 `break 标签`：(标签, 跳转时是否已赋值)
     pub(crate) labeled_breaks: Vec<(SmolStr, bool)>,
     /// 还没走到目标循环 / switch 的普通 `break` / `continue`，每层一个栈帧
@@ -1018,6 +1020,9 @@ impl DefiniteAssignment<'_> {
                     self.expr(&child);
                 }
                 let assigned = self.assigned || Self::through_finally(node);
+                if node.kind() == SyntaxKind::RETURN_STMT {
+                    self.returns.push((node.text_range(), assigned));
+                }
                 match node.kind() {
                     SyntaxKind::BREAK_STMT => {
                         match ast::BreakStmt::cast(node.clone()).and_then(|b| b.label()) {
@@ -1384,6 +1389,7 @@ fn uninitialized_reads(
             assigned: false,
             reportable: None,
             bad_reads: Vec::new(),
+            returns: Vec::new(),
             labeled_breaks: Vec::new(),
             jumps: Vec::new(),
         };
