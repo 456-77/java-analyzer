@@ -3949,18 +3949,6 @@ fn inherited_implementation_problem(
     None
 }
 
-/// 类型里不含类型参数、通配符和未知部分，可以直接比较。
-fn is_plain(db: &dyn Db, ty: &Ty) -> bool {
-    match ty {
-        Ty::Primitive(_) | Ty::Void => true,
-        Ty::Class(class, args) => {
-            args.is_empty() && class_header(db, *class).is_some_and(|d| d.type_params.is_empty())
-        }
-        Ty::Array(element) => is_plain(db, element),
-        _ => false,
-    }
-}
-
 /// 覆写方法的返回类型和被覆写方法（代换之后）的返回类型是否兼容（JLS §8.4.8.3）。说不准时
 /// 返回 `true`。`exact` 表示两个方法的签名相同（不是靠擦除才覆写等价的）。
 fn return_type_compatible(db: &dyn Db, own: &Ty, sup: &Ty, exact: bool) -> bool {
@@ -4326,107 +4314,232 @@ fn primitive_pattern_applicable(db: &dyn Db, ty: &Ty, pattern: &Ty) -> Option<bo
     }
 }
 
-/// `ty` 的所有值是否都被 `patterns`（不带守卫的模式的类型）或 `constants`（枚举常量名）覆盖。
-fn is_covered(
-    db: &dyn Db,
-    class: ClassId,
-    patterns: &[Ty],
-    constants: &[String],
-    depth: u32,
-) -> bool {
-    let ty = Ty::class(class);
-    if patterns.iter().any(|pattern| match pattern {
-        Ty::Class(p, _) => hir::is_subclass_of(db, class, *p),
-        _ => is_subtype(db, &ty, pattern),
-    }) {
-        return true;
-    }
-    let Some(data) = class_data(db, class) else {
-        return false;
-    };
-    if data.kind == ClassKind::Enum {
-        return data
-            .fields
-            .iter()
-            .filter(|f| f.is_enum_constant())
-            .all(|f| constants.iter().any(|c| c == f.name.as_str()));
-    }
-    // sealed 的抽象类 / 接口：每个允许的子类型都被覆盖
-    if depth > 8 || !(data.is_interface() || data.flags.is_abstract()) {
-        return false;
-    }
-    match hir::permitted_subclasses(db, class) {
-        Some(subs) if !subs.is_empty() => subs
-            .iter()
-            .all(|sub| is_covered(db, *sub, patterns, constants, depth + 1)),
-        _ => false,
+/// switch 标签里不带守卫的模式，展开到记录组件的层次：记录模式可以继续嵌套。
+#[derive(Clone)]
+enum CoveragePattern {
+    /// 无条件匹配的模式：`_`，或者记录组件位置的 `var`
+    Unconditional,
+    /// 类型模式
+    Type(Ty),
+    /// 记录模式：记录类型和每个组件的子模式
+    Record(ClassId, Vec<CoveragePattern>),
+}
+
+/// 把语法里的模式解析成 [`CoveragePattern`]。类型说不准（未知类型、类型变量等）时返回
+/// `None`，调用方不再报未穷尽。
+fn coverage_pattern(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    pattern: &ast::Pattern,
+) -> Option<CoveragePattern> {
+    match pattern {
+        ast::Pattern::UnnamedPattern(_) => Some(CoveragePattern::Unconditional),
+        ast::Pattern::TypePattern(type_pattern) => {
+            let written = type_pattern.ty()?;
+            if written.syntax().text() == "var" {
+                return Some(CoveragePattern::Unconditional);
+            }
+            let ty = sema.resolve_type(file, &written);
+            (!ty.contains_unknown()).then_some(CoveragePattern::Type(ty))
+        }
+        ast::Pattern::RecordPattern(record) => {
+            let ty = sema.resolve_type(file, &record.ty()?);
+            let Ty::Class(class, _) = ty else {
+                return None;
+            };
+            let subs = record
+                .patterns()
+                .map(|sub| coverage_pattern(sema, file, &sub))
+                .collect::<Option<Vec<_>>>()?;
+            Some(CoveragePattern::Record(class, subs))
+        }
     }
 }
 
-/// 记录模式是否无条件匹配它的类型：每个子模式都是 `var` / 不带类型限制的绑定，这里只认
-/// "子模式的类型正好是组件的声明类型"这一种，其它情形按不确定处理。
-fn record_pattern_is_total(
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    pattern: &ast::RecordPattern,
-) -> Option<bool> {
-    let ty = sema.resolve_type(file, &pattern.ty()?);
-    let Ty::Class(class, _) = &ty else {
-        return None;
+/// 一个类（`sealed` 层次）的运行时类型：记录 / 枚举 / `final` 类就是它自己，`sealed`
+/// 抽象类 / 接口是所有允许子类型的并集。无法枚举时（非 `sealed` 的接口 / 非 `final` 类、
+/// 类型变量、数组等）返回 `None`。
+fn runtime_leaves(db: &dyn Db, ty: &Ty) -> Option<Vec<Ty>> {
+    let Ty::Class(class, _) = ty else {
+        return matches!(ty, Ty::Primitive(_)).then(|| vec![ty.clone()]);
     };
-    let data = class_data(sema.db, *class)?;
-    let components: Vec<_> = data
-        .fields
-        .iter()
-        .filter(|f| !f.flags.is_static())
-        .collect();
-    let subs: Vec<ast::Pattern> = pattern.patterns().collect();
-    if components.len() != subs.len() {
+    let data = class_data(db, *class)?;
+    if data.kind == ClassKind::Record || data.kind == ClassKind::Enum || data.flags.is_final() {
+        return Some(vec![ty.clone()]);
+    }
+    if !(data.is_interface() || data.flags.is_abstract()) {
         return None;
     }
-    for (idx, sub) in subs.iter().enumerate() {
-        match sub {
-            ast::Pattern::UnnamedPattern(_) => {}
-            ast::Pattern::TypePattern(type_pattern) => {
-                let written = type_pattern.ty()?;
-                if written.syntax().text() == "var" {
-                    continue;
-                }
-                let sub_ty = sema.resolve_type(file, &written);
-                let component_ty = hir::field_ty(
-                    sema.db,
-                    hir::FieldId {
-                        class: *class,
-                        idx: data
-                            .fields
-                            .iter()
-                            .position(|f| std::ptr::eq(f, components[idx]))?
-                            as u32,
-                    },
-                );
-                if sub_ty.contains_unknown() || component_ty.contains_unknown() {
-                    return None;
-                }
-                // 基本类型的组件：子模式的类型只要是精确转换的目标就无条件匹配（`double x` 对 `int x`）
-                if matches!(sub_ty, Ty::Primitive(_)) || matches!(component_ty, Ty::Primitive(_)) {
-                    match is_unconditional(sema.db, &component_ty, &sub_ty) {
-                        Some(true) => continue,
-                        other => return other,
+    let subs = hir::permitted_subclasses(db, *class)?;
+    if subs.is_empty() {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    for sub in subs {
+        leaves.extend(runtime_leaves(db, &Ty::class(sub))?);
+    }
+    Some(leaves)
+}
+
+/// 记录组件的类型（按声明顺序）。
+fn record_component_tys(db: &dyn Db, class: ClassId, data: &hir::ClassData) -> Option<Vec<Ty>> {
+    let mut tys = Vec::new();
+    for (idx, field) in data.fields.iter().enumerate() {
+        if field.flags.is_static() {
+            continue;
+        }
+        let ty = hir::field_ty(
+            db,
+            hir::FieldId {
+                class,
+                idx: idx as u32,
+            },
+        );
+        if ty.contains_unknown() {
+            return None;
+        }
+        tys.push(ty);
+    }
+    Some(tys)
+}
+
+/// `types` 每一列的所有值是否都被 `rows` 覆盖：每个运行时类型都至少有一行的模式全匹配。
+/// `None` 表示说不准（涉及类型变量、无法枚举的层次、模式个数不对等）。
+fn switch_patterns_cover(
+    db: &dyn Db,
+    types: &[Ty],
+    rows: &[Vec<CoveragePattern>],
+    depth: u32,
+) -> Option<bool> {
+    if depth > 8 {
+        return None;
+    }
+    if types.is_empty() {
+        return Some(!rows.is_empty());
+    }
+    // 一整行都能无条件匹配（`var` / `_`，或者覆盖了对应列的类型模式）：任何值都能匹配
+    if rows.iter().any(|row| {
+        row.len() == types.len()
+            && row.iter().zip(types).all(|(pattern, ty)| match pattern {
+                CoveragePattern::Unconditional => true,
+                CoveragePattern::Type(pattern) => is_unconditional(db, ty, pattern) == Some(true),
+                CoveragePattern::Record(..) => false,
+            })
+    }) {
+        return Some(true);
+    }
+    let (ty, rest) = types.split_first()?;
+    let Some(leaves) = runtime_leaves(db, ty) else {
+        // 枚举不出运行时类型时，只有这一列都能无条件匹配的行才能证明其余分量被覆盖
+        let mut sub_rows = Vec::new();
+        for row in rows {
+            match row.first()? {
+                CoveragePattern::Unconditional => sub_rows.push(row[1..].to_vec()),
+                CoveragePattern::Type(pattern) => {
+                    if is_unconditional(db, ty, pattern)? {
+                        sub_rows.push(row[1..].to_vec());
                     }
                 }
-                // 子模式的类型不比组件类型宽时可能匹配不上；涉及泛型时不下结论
-                if sub_ty != component_ty && !is_subtype(sema.db, &component_ty, &sub_ty) {
-                    return if is_plain(sema.db, &sub_ty) && is_plain(sema.db, &component_ty) {
-                        Some(false)
+                CoveragePattern::Record(..) => return None,
+            }
+        }
+        if sub_rows.is_empty() {
+            return Some(false);
+        }
+        // 部分匹配的行可能补上，没证明覆盖时不下结论
+        return switch_patterns_cover(db, rest, &sub_rows, depth + 1)
+            .and_then(|covered| covered.then_some(true));
+    };
+    for leaf in leaves {
+        // 叶子是记录时，记录模式的子模式展开成新的列；匹配整个叶子的其它模式按 `var` 处理
+        let components = match &leaf {
+            Ty::Class(class, _) => class_data(db, *class)
+                .filter(|data| data.kind == ClassKind::Record)
+                .map(|data| record_component_tys(db, *class, &data)),
+            _ => None,
+        };
+        let next_types = match components {
+            Some(Some(components)) => {
+                let mut types = components;
+                types.extend_from_slice(rest);
+                Some(types)
+            }
+            Some(None) => return None,
+            None => None,
+        };
+        let component_count = next_types
+            .as_ref()
+            .map(|types| types.len() - rest.len())
+            .unwrap_or(0);
+        let wildcard_row = |tail: &[CoveragePattern]| {
+            let mut row = vec![CoveragePattern::Unconditional; component_count];
+            row.extend_from_slice(tail);
+            row
+        };
+        let mut sub_rows = Vec::new();
+        for row in rows {
+            let Some(first) = row.first() else {
+                continue;
+            };
+            match first {
+                CoveragePattern::Unconditional => {
+                    sub_rows.push(if next_types.is_some() {
+                        wildcard_row(&row[1..])
                     } else {
-                        None
+                        row[1..].to_vec()
+                    });
+                }
+                CoveragePattern::Type(pattern) => {
+                    if is_unconditional(db, &leaf, pattern)? {
+                        sub_rows.push(if next_types.is_some() {
+                            wildcard_row(&row[1..])
+                        } else {
+                            row[1..].to_vec()
+                        });
+                    }
+                }
+                CoveragePattern::Record(class, subs) => {
+                    let Ty::Class(leaf_class, _) = &leaf else {
+                        continue;
                     };
+                    let Some(next_types) = &next_types else {
+                        continue;
+                    };
+                    if class != leaf_class {
+                        continue;
+                    }
+                    if subs.len() != component_count {
+                        return None;
+                    }
+                    let mut expanded = subs.clone();
+                    expanded.extend_from_slice(&row[1..]);
+                    debug_assert_eq!(expanded.len(), next_types.len());
+                    sub_rows.push(expanded);
                 }
             }
-            ast::Pattern::RecordPattern(_) => return None,
+        }
+        // 这个运行时类型没有任何行匹配
+        if sub_rows.is_empty() {
+            return Some(false);
+        }
+        let next_types = next_types.unwrap_or_else(|| rest.to_vec());
+        if !switch_patterns_cover(db, &next_types, &sub_rows, depth + 1)? {
+            return Some(false);
         }
     }
     Some(true)
+}
+
+/// 枚举类型的 switch 是否覆盖了所有常量（`constants` 是标签里的常量名）。
+fn enum_covered(db: &dyn Db, class: ClassId, constants: &[String]) -> bool {
+    class_data(db, class).is_some_and(|data| {
+        data.kind == ClassKind::Enum
+            && data
+                .fields
+                .iter()
+                .filter(|f| f.is_enum_constant())
+                .all(|f| constants.iter().any(|c| c == f.name.as_str()))
+    })
 }
 
 /// switch 表达式（以及带模式的 switch 语句）没有 `default` 时必须穷尽。
@@ -4457,7 +4570,7 @@ fn switch_exhaustiveness(
         }
 
         let mut constants: Vec<String> = Vec::new();
-        let mut patterns: Vec<Ty> = Vec::new();
+        let mut patterns: Vec<Vec<CoveragePattern>> = Vec::new();
         let mut has_pattern = false;
         let mut certain = true;
         let mut has_default = false;
@@ -4480,19 +4593,9 @@ fn switch_exhaustiveness(
                 if guarded {
                     continue;
                 }
-                match &pattern {
-                    ast::Pattern::TypePattern(type_pattern) => match type_pattern.ty() {
-                        Some(ty) => patterns.push(sema.resolve_type(file, &ty)),
-                        None => certain = false,
-                    },
-                    ast::Pattern::RecordPattern(record) => {
-                        match (record_pattern_is_total(sema, file, record), record.ty()) {
-                            (Some(true), Some(ty)) => patterns.push(sema.resolve_type(file, &ty)),
-                            (Some(false), _) => {}
-                            _ => certain = false,
-                        }
-                    }
-                    ast::Pattern::UnnamedPattern(_) => certain = false,
+                match coverage_pattern(sema, file, &pattern) {
+                    Some(resolved) => patterns.push(vec![resolved]),
+                    None => certain = false,
                 }
             }
             for expr in label.exprs() {
@@ -4510,9 +4613,6 @@ fn switch_exhaustiveness(
         if has_default || !certain || (!is_expr && !has_pattern) {
             continue;
         }
-        if patterns.iter().any(Ty::contains_unknown) {
-            continue;
-        }
 
         let exhaustive = match scrutinee_ty {
             Ty::Class(class, _) => {
@@ -4522,22 +4622,30 @@ fn switch_exhaustiveness(
                 if boxed_or_string && !has_pattern {
                     false
                 } else {
-                    // 包装类也可以被基本类型的模式覆盖：`Integer` 对 `case int i`
-                    patterns.iter().any(|p| {
-                        matches!(p, Ty::Primitive(_))
-                            && is_unconditional(db, scrutinee_ty, p) == Some(true)
-                    }) || is_covered(db, *class, &patterns, &constants, 0)
+                    match switch_patterns_cover(
+                        db,
+                        std::slice::from_ref(scrutinee_ty),
+                        &patterns,
+                        0,
+                    ) {
+                        Some(covered) => covered || enum_covered(db, *class, &constants),
+                        // 说不准的地方不报：枚举常量全都写出来时仍然算穷尽
+                        None if enum_covered(db, *class, &constants) => true,
+                        None => continue,
+                    }
                 }
             }
             // 基本类型：无条件的模式（精确转换或装箱），或者 boolean 的 `true` 和 `false` 都有
             Ty::Primitive(p) => {
-                patterns
-                    .iter()
-                    .any(|pattern| is_unconditional(db, scrutinee_ty, pattern) == Some(true))
-                    || (*p == PrimitiveType::Boolean
-                        && ["true", "false"]
-                            .iter()
-                            .all(|b| constants.iter().any(|c| c == b)))
+                let bool_covered = *p == PrimitiveType::Boolean
+                    && ["true", "false"]
+                        .iter()
+                        .all(|b| constants.iter().any(|c| c == b));
+                match switch_patterns_cover(db, std::slice::from_ref(scrutinee_ty), &patterns, 0) {
+                    Some(covered) => covered || bool_covered,
+                    None if bool_covered => true,
+                    None => continue,
+                }
             }
             _ => continue,
         };
@@ -8340,7 +8448,7 @@ fn record_declaration_checks(
     let Some(record) = body.parent().and_then(ast::RecordDecl::cast) else {
         return;
     };
-    let components: Vec<(String, Ty, TextRange)> = ast::TypeDecl::RecordDecl(record)
+    let components: Vec<(String, Ty, TextRange)> = ast::TypeDecl::RecordDecl(record.clone())
         .record_components()
         .into_iter()
         .flat_map(|list| list.params())
@@ -8380,6 +8488,71 @@ fn record_declaration_checks(
                 base_db::tr!(
                     "非法的记录组件名 `{component}`",
                     "Illegal record component name `{component}`"
+                ),
+            ));
+        }
+    }
+
+    // 非规范构造器（形参类型和记录组件不一致）必须用 `this(...)` 委托给同一个记录的另一个
+    // 构造器（JLS 8.10.4.1）；省略时 javac 报 `constructor is not canonical, so it must
+    // invoke another constructor of class A`。紧凑构造器就是规范构造器，不受这条限制。
+    let component_count = ast::TypeDecl::RecordDecl(record.clone())
+        .record_components()
+        .map_or(0, |list| list.params().count());
+    if components.len() == component_count {
+        for ctor in body.children().filter_map(ast::ConstructorDecl::cast) {
+            let Some(param_list) = ctor.param_list() else {
+                continue;
+            };
+            let param_tys: Option<Vec<Ty>> = param_list
+                .params()
+                .map(|param| {
+                    let ty = param.ty()?;
+                    let mut ty = sema.resolve_type(file, &ty);
+                    let dims = param.extra_dims() + usize::from(param.is_varargs());
+                    for _ in 0..dims {
+                        ty = Ty::array(ty);
+                    }
+                    Some(ty)
+                })
+                .collect();
+            let Some(param_tys) = param_tys else {
+                continue;
+            };
+            if param_tys.len() == components.len()
+                && param_tys
+                    .iter()
+                    .zip(&components)
+                    .all(|(param, (_, component, _))| param == component)
+            {
+                continue;
+            }
+            if param_tys.iter().any(Ty::contains_unknown)
+                || components.iter().any(|(_, ty, _)| ty.contains_unknown())
+            {
+                continue;
+            }
+            // 第一条显式构造器调用必须是 `this(...)`
+            let delegates = ctor
+                .body()
+                .and_then(|block| first_explicit_call(&block))
+                .is_some_and(|call| !call.is_super());
+            if delegates {
+                continue;
+            }
+            let (Some(name), Some(record_name)) = (
+                ctor.name(),
+                ast::TypeDecl::RecordDecl(record.clone()).name(),
+            ) else {
+                continue;
+            };
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::InvalidRecordConstructor,
+                base_db::tr!(
+                    "构造器不是规范构造器，必须调用 `{}` 的另一个构造器",
+                    "constructor is not canonical, so it must invoke another constructor of class `{}`",
+                    record_name.text()
                 ),
             ));
         }

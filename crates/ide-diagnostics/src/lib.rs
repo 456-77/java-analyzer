@@ -140,6 +140,8 @@ pub enum DiagnosticCode {
     IllegalRecordComponentName,
     /// 紧凑构造器里有 return 语句（JLS 8.10.4.2）
     InvalidCompactConstructor,
+    /// 非规范构造器没有用 `this(...)` 委托给另一个构造器（JLS 8.10.4.1）
+    InvalidRecordConstructor,
     /// `var` 当类型声明的名字、写在不能用 `var` 的类型位置
     IllegalVar,
     /// lambda 的形参混用省略类型、`var` 和写明类型的写法
@@ -342,6 +344,7 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalRecordComponentName => "illegal-record-component-name",
             DiagnosticCode::InvalidCompactConstructor => "invalid-compact-constructor",
+            DiagnosticCode::InvalidRecordConstructor => "invalid-record-constructor",
             DiagnosticCode::IllegalVar => "illegal-var",
             DiagnosticCode::InvalidLambdaParameters => "invalid-lambda-parameters",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
@@ -4127,6 +4130,28 @@ record Conflict(int x) { static int x = 1; }
             ],
             "{diags:?}"
         );
+    }
+
+    /// issue #599：非规范构造器必须用 `this(...)` 委托给同一个记录的另一个构造器（JLS
+    /// 8.10.4.1）。显式规范构造器、紧凑构造器和 `this(...)` 委托都不报。
+    #[test]
+    fn non_canonical_record_constructor_must_delegate() {
+        let diags = check(
+            r#"
+record A(int x) { A(String s) { } }
+record B(int x) { B(String s) { super(); } }
+record C(int x) { C(String s) { this(1); } }
+record D(int x) { D(int x) { this.x = x; } }
+record E(int x) { E { } }
+record G(int x) { G(String s) { this(Integer.parseInt(s)); } }
+"#,
+        );
+        let invalid: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidRecordConstructor)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["A", "B"], "{diags:?}");
     }
 
     /// 嵌套的同名标签（javac：`label a already in use`）：内层标签上报错，隔着别的标签、
@@ -13354,6 +13379,75 @@ class C {
             ],
             "{diags:?}"
         );
+    }
+
+    /// issue #597：记录组件是 sealed 层次时，嵌套记录模式的并集也要算进 switch 的穷尽性；
+    /// 单个组件的解构、多组件的叉积都算。`Circle` 只覆盖一部分时仍然要报。
+    #[test]
+    fn exhaustive_switch_through_nested_record_patterns() {
+        let exhaustive = check(
+            r#"
+class C {
+    sealed interface Shape permits Circle, Square { double area(); }
+    record Circle(double r) implements Shape { public double area() { return r; } }
+    record Square(double s) implements Shape { public double area() { return s; } }
+    record Card(Shape shape) { }
+    record Pair(Shape a, Shape b) { }
+    double single(Card c) {
+        return switch (c) {
+            case Card(Circle r) -> r.area();
+            case Card(Square s) -> s.area();
+        };
+    }
+    double partialProduct(Pair p) {
+        return switch (p) {
+            case Pair(Circle r, var b) -> r.area();
+            case Pair(Square s, var b) -> s.area();
+        };
+    }
+    double product(Pair p) {
+        return switch (p) {
+            case Pair(Circle a, Circle b) -> a.area();
+            case Pair(Circle a, Square b) -> b.area();
+            case Pair(Square a, Circle b) -> a.area();
+            case Pair(Square a, Square b) -> b.area();
+        };
+    }
+    double total(Card c) {
+        return switch (c) {
+            case Card(var shape) -> shape.area();
+        };
+    }
+}
+"#,
+        );
+        assert!(
+            !exhaustive
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch),
+            "{exhaustive:?}"
+        );
+
+        let missing = check(
+            r#"
+class C {
+    sealed interface Shape permits Circle, Square { double area(); }
+    record Circle(double r) implements Shape { public double area() { return r; } }
+    record Square(double s) implements Shape { public double area() { return s; } }
+    record Card(Shape shape) { }
+    double single(Card c) {
+        return switch (c) {
+            case Card(Circle r) -> r.area();
+        };
+    }
+}
+"#,
+        );
+        let found = missing
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
+            .count();
+        assert_eq!(found, 1, "{missing:?}");
     }
 
     /// issue #318：合法的记录模式不报错：嵌套、泛型（含通配符）、`var` 组件、
