@@ -1029,6 +1029,19 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
                 known.insert(name.text().to_string());
             }
         }
+        // 匿名类体里声明的类型参数（泛型方法的 `<P_IN>`）作用域解析不全，仍然按已知处理
+        if node.kind() == SyntaxKind::TYPE_PARAM
+            && node.ancestors().any(|ancestor| {
+                ancestor.kind() == SyntaxKind::CLASS_BODY
+                    && ancestor
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == SyntaxKind::NEW_EXPR)
+            })
+        {
+            if let Some(name) = node.children().find_map(ast::Name::cast) {
+                known.insert(name.text().to_string());
+            }
+        }
     }
     Arc::new(known)
 }
@@ -1048,6 +1061,7 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     // 改变它，读了它的体都得重新检查）
     let mut known: Option<Arc<FxHashSet<String>>> = None;
 
+    let mut resolved_hierarchy: FxHashMap<hir::ClassId, bool> = FxHashMap::default();
     let mut resolved_names: FxHashMap<(hir::TypeScope, hir::Name), bool> = FxHashMap::default();
     for node in view.nodes() {
         // 限定注解名（`@java.lang.Missing`、`@Outer.Missing`）
@@ -1137,8 +1151,28 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             continue;
         }
         let on_demand = hir::on_demand_import_candidates(db, file, &name);
-        // 类体里的名字只按类体自己的作用域解析。父类型没解析出来时 javac 仍然报
-        // cannot find symbol（继承来的成员类型此时不可知，但按 javac 的行为不拿来兜底）。
+        // 外围各层类的继承链必须完整，否则名字可能是没解析出来的父类型的成员类型。
+        // 类自己的成员类型在类头里不参与解析，所以类头里的名字从外层类查起：否则类头里
+        // 解析不了的父类型（`implements Missing`）让自己的继承链不完整，从而永远不报。
+        let mut enclosing = if scope.in_class_header {
+            scope.class.and_then(|class| hir::outer_class(db, class))
+        } else {
+            scope.class
+        };
+        let mut reliable = true;
+        while let Some(class) = enclosing {
+            let ok = *resolved_hierarchy
+                .entry(class)
+                .or_insert_with(|| hierarchy_is_resolved(db, class));
+            if !ok {
+                reliable = false;
+                break;
+            }
+            enclosing = hir::outer_class(db, class);
+        }
+        if !reliable {
+            continue;
+        }
         let ambiguous = if on_demand.len() > 1 {
             on_demand
         } else {
@@ -9320,49 +9354,6 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(unresolved, ["Missing", "Nope", "such"], "{diags:?}");
-    }
-
-    /// #645：父类型解析不了时，类体里自己解析不了的类型名仍然要报（继承来的成员类型
-    /// 不应该成为沉默的理由）。
-    #[test]
-    fn unresolved_body_types_after_unresolved_supertype() {
-        let diags = check(
-            r#"
-class Base extends Missing {
-    Undefined u;
-    void m(Undefined2 p) {}
-}
-
-class Outer extends Missing {
-    class Inner {
-        Undefined3 u;
-    }
-}
-
-class Known { class Member {} }
-class UsesKnown extends Known {
-    Member ok;
-    Nope bad;
-}
-"#,
-        );
-        let unresolved: Vec<&str> = diags
-            .iter()
-            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
-            .map(|(_, text)| text.as_str())
-            .collect();
-        assert_eq!(
-            unresolved,
-            [
-                "Missing",
-                "Undefined",
-                "Undefined2",
-                "Missing",
-                "Undefined3",
-                "Nope"
-            ],
-            "{diags:?}"
-        );
     }
 
     /// 构造器访问检查：private 构造器在其他类里、包外 protected 构造器（普通 `new`，

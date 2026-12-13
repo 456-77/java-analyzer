@@ -15,7 +15,7 @@ class Main {
     Map.Entry<String, Integer> ok2;
     Main.Inner ok3;
     java.util.Map.Entry<String, String> ok4;
-    unknown.pkg.Thing ok5;
+    /*@root_missing*/unknown.pkg.Thing missingRoot;
     ArrayList<String> ok6;
 
     void run() {
@@ -41,4 +41,5 @@ class Main {
 //? diag unresolved-type sub_missing
 //? diag unresolved-type diamond_body
 //? diag unresolved-type diamond_local
+//? diag unresolved-type root_missing
 //? diag only unresolved-type

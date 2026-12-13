@@ -1302,8 +1302,7 @@ pub fn spring_config_associations(
     for key in found.keys {
         let mut uses = Vec::with_capacity(key.uses.len());
         for site in key.uses {
-            let Some(location) =
-                target_location(&snap, &mut docs, site.file_id, site.range)?
+            let Some(location) = target_location(&snap, &mut docs, site.file_id, site.range)?
             else {
                 continue;
             };

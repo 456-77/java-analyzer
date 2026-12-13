@@ -2529,13 +2529,14 @@ impl InferCtx<'_> {
                     let receiver = used_as_receiver(call);
                     if receiver || self.without_target(call.syntax()) {
                         let constraining = constraining_args(call.arg_list());
-                        let standalone =
-                            match resolved.finish_standalone(db, &resolved.sig.ret, &constraining) {
-                                Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => {
-                                    (*bound).clone()
-                                }
-                                ty => ty,
-                            };
+                        let standalone = match resolved.finish_standalone(
+                            db,
+                            &resolved.sig.ret,
+                            &constraining,
+                        ) {
+                            Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => (*bound).clone(),
+                            ty => ty,
+                        };
                         if receiver && standalone.contains_unknown() {
                             if let Some(by_bounds) = resolved.return_ty_by_bounds(db) {
                                 return by_bounds;
@@ -3256,6 +3257,9 @@ impl InferCtx<'_> {
         let report_argument_mismatch = self.report_argument_mismatch.take();
         let accessible_ctors = self.accessible_ctors.take();
         let call_receiver = std::mem::take(&mut self.call_receiver);
+        // 原始类型的接收者（`new Box(..)`、`rawList.add(..)`）：形参按擦除处理，不拿来当实参的目标类型
+        let raw_receiver = matches!(&call_receiver, super::CallReceiver::Certain(ty)
+            if crate::subtype::involves_raw(db, ty));
         let arg_exprs: Vec<ast::Expr> = arg_list.args().map(unparen_lambda).collect();
         let mut args: Vec<Arg> = arg_exprs
             .iter()
@@ -3290,7 +3294,11 @@ impl InferCtx<'_> {
         // 重新推断一遍（`take(List.of(new Box<>(1)))`），否则会用不带目标类型推出来的结果
         // 误报实参不匹配。只在形参类型不含待推断变量时做，不改动重载决议的信息。
         if let Some(call) = &resolved {
-            if call.sig.n_type_params == 0 && extra_owners.is_empty() && !call.varargs_expanded {
+            if call.sig.n_type_params == 0
+                && extra_owners.is_empty()
+                && !call.varargs_expanded
+                && !raw_receiver
+            {
                 let mut refined = args.clone();
                 let mut changed = false;
                 for (idx, arg) in arg_exprs.iter().enumerate() {
@@ -6860,6 +6868,42 @@ impl InferCtx<'_> {
         }
     }
 
+    /// 表达式是泛型方法调用或菱形 `new` 的实参（中间隔着括号、条件表达式也算）：它的目标
+    /// 类型来自还在进行的推断，可能只是中间结果，不拿来下结论。
+    fn in_inferred_argument(&self, node: &SyntaxNode) -> bool {
+        let mut current = node.clone();
+        while let Some(parent) = current.parent() {
+            match parent.kind() {
+                SyntaxKind::PAREN_EXPR | SyntaxKind::CONDITIONAL_EXPR => current = parent,
+                SyntaxKind::ARG_LIST => {
+                    let Some(call) = parent.parent() else {
+                        return false;
+                    };
+                    if let Some(new) = ast::NewExpr::cast(call.clone()) {
+                        return new.ty().is_some_and(|ty| {
+                            let text: String =
+                                ty.syntax().text().to_string().split_whitespace().collect();
+                            text.ends_with("<>")
+                        });
+                    }
+                    let Some(call) = ast::MethodCall::cast(call) else {
+                        return false;
+                    };
+                    let Some(name) = call.name_ref() else {
+                        return true;
+                    };
+                    return !matches!(
+                        self.result.resolution(name.syntax().text_range()),
+                        Some(Resolution::Method(method))
+                            if method_sig(self.db, *method).n_type_params == 0
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// 形状检查（`check_method_ref_shape`）已经在这个方法引用上报过错时不再重复报。
     fn method_ref_already_reported(&self, method_ref: &ast::MethodRef) -> bool {
         let range = method_ref.syntax().text_range();
@@ -6957,11 +7001,12 @@ impl InferCtx<'_> {
                     return receiver;
                 }
                 // 非静态成员类的构造器引用需要外层实例（`Outer.Inner::new` 在 Outer 外不合法）
+                // 局部类的外层实例（或静态上下文里的没有外层实例）由声明它的地方决定，不在这里判断
                 let needs_enclosing = class_header(db, *class).is_some_and(|data| {
                     data.outer.is_some()
                         && !data.flags.contains(Modifiers::STATIC)
                         && !data.is_interface()
-                });
+                }) && !is_local_class(db, *class);
                 if needs_enclosing && target_certain {
                     let outer = hir_def::outer_class(db, *class);
                     let has_outer = outer
@@ -7249,6 +7294,8 @@ impl InferCtx<'_> {
                     && target_certain
                     && receiver_certain
                     && !self.in_local_class_with_this(&receiver)
+                    && !self.target_uncertain
+                    && !self.in_inferred_argument(method_ref.syntax())
                     && !self.method_ref_already_reported(method_ref)
                     && !method_ref_types_versioned(db, &receiver, target)
                 {

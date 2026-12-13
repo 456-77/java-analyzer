@@ -2741,9 +2741,13 @@ fn names_non_constant(
             if hir::field_data(db, *field).is_some_and(|data| data.is_enum_constant()) {
                 return false;
             }
-            // 常量变量要么是 class 文件里带 `ConstantValue` 的 final 字段，要么是源码里能求出
-            // 值的 final 字段。只看 `final` 不够：`static final int X = 初始化方法()` 不是常量。
-            hir::field_constant(db, *field).is_none()
+            if field_flags(db, *field).is_some_and(|flags| !flags.is_final()) {
+                return true;
+            }
+            // class 文件里的 final 字段没有 `ConstantValue` 就不是常量变量。源码里的 final
+            // 字段求不出值时不下结论（求值器不认识的写法不等于不是常量）。
+            hir::class_source_file(db, field.class).is_none()
+                && hir::field_constant(db, *field).is_none()
         }
         Some(Resolution::Local(local)) => {
             let data = result.local(*local);
@@ -4486,8 +4490,11 @@ fn runtime_leaves(db: &dyn Db, ty: &Ty) -> Option<Vec<Ty>> {
     if data.kind == ClassKind::Record || data.kind == ClassKind::Enum || data.flags.is_final() {
         return Some(vec![ty.clone()]);
     }
-    if !(data.is_interface() || data.flags.is_abstract()) {
-        return None;
+    // 不是 sealed 的类型可能有任意子类，非抽象的 sealed 类自己也有实例：这两种都只能被
+    // 它的超类型的模式整个覆盖，按一个叶子算
+    let sealed = !data.permits.is_empty() || data.flags.contains(Modifiers::SEALED);
+    if !sealed || !(data.is_interface() || data.flags.is_abstract()) {
+        return Some(vec![ty.clone()]);
     }
     let subs = hir::permitted_subclasses(db, *class)?;
     if subs.is_empty() {
@@ -5311,21 +5318,27 @@ fn inner_superclass_enclosing_instance(
     }
     // 只有隐式的或不带限定的 `super(...)` 需要外层实例：每个构造器都用 `o.super(...)`
     // 或 `this(...)` 时没有问题
-    let unqualified_super = |ctor: &ast::ConstructorDecl| {
-        match ctor.body().and_then(|block| first_explicit_call(&block)) {
-            None => true,
-            Some(call) => {
-                call.is_super()
-                    && call
-                        .target()
-                        .is_some_and(|target| target.syntax().text() == "super")
-            }
+    let unqualified_super = |ctor: &ast::ConstructorDecl| match ctor
+        .body()
+        .and_then(|block| first_explicit_call(&block))
+    {
+        None => true,
+        Some(call) => {
+            call.is_super()
+                && call
+                    .target()
+                    .is_some_and(|target| target.syntax().text() == "super")
         }
     };
     let mut ctors = decl
         .body()
         .into_iter()
-        .flat_map(|body| body.syntax().children().filter_map(ast::ConstructorDecl::cast).collect::<Vec<_>>())
+        .flat_map(|body| {
+            body.syntax()
+                .children()
+                .filter_map(ast::ConstructorDecl::cast)
+                .collect::<Vec<_>>()
+        })
         .peekable();
     if ctors.peek().is_some() && !ctors.any(|ctor| unqualified_super(&ctor)) {
         return;
@@ -5529,7 +5542,7 @@ fn permits_clause_checks(
 ) {
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     // 源码工程之外的命名模块里允许跨包；只有匿名模块有这个限制。
-    let unnamed_module = crate::module_access::module_access(db, file).is_none();
+    let unnamed_module = crate::module_access::in_unnamed_module(db, file);
     for ty in permits.types() {
         let Ty::Class(permitted, _) = sema.resolve_type(file, &ty) else {
             continue;
@@ -9314,7 +9327,9 @@ fn non_canonical_without_delegation(
         .record_components()
         .map_or(0, |list| list.params().count());
     if components.len() != component_count
-        || components.iter().any(|component| component.ty.contains_unknown())
+        || components
+            .iter()
+            .any(|component| component.ty.contains_unknown())
     {
         return false;
     }
