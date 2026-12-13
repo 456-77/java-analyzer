@@ -15855,4 +15855,96 @@ class Main {
             "{diags:?}"
         );
     }
+
+    /// #580：菱形构造作泛型方法实参时是多态表达式（JLS §15.9），它的类型实参要和
+    /// 外层调用的目标类型一起推断，不能先按构造器实参定死。`List.of` / `Map.of` /
+    /// `Optional.of` / `Arrays.asList` 都不该报类型不匹配；`take(List.of(...))` 里
+    /// 内层调用的形参类型同样是确定的目标类型。
+    #[test]
+    fn diamond_argument_is_inferred_with_the_call_target_type() {
+        let diags = without_unused(check(
+            r#"
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+class Box<U> { Box(U u) {} }
+class Maps { static <K, V> Map<K, V> of(K k, V v) { return null; } }
+class Arrays2 { static <T> List<T> asList(T... a) { return null; } }
+
+class Main {
+    void f() {
+        List<Box<Number>> a = List.of(new Box<>(1));
+        Map<String, Box<Number>> b = Maps.of("k", new Box<>(1));
+        Optional<Box<Number>> c = Optional.of(new Box<>(1));
+        List<Box<Number>> d = Arrays2.asList(new Box<>(1));
+        take(List.of(new Box<>(1)));
+        List<Box<Number>> explicit = List.of(new Box<Number>(1));
+        Box<Number> throughId = id(new Box<>(1));
+    }
+    void take(List<Box<Number>> l) {}
+    static <T> T id(T t) { return t; }
+}
+"#,
+        ));
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// #580：目标类型要求的类型实参和构造器实参冲突时仍要报告，不能靠目标类型把错误吞掉。
+    #[test]
+    fn diamond_argument_conflicting_with_the_call_target_is_reported() {
+        let diags = without_unused(check(
+            r#"
+import java.util.List;
+import java.util.Map;
+
+class Box<U> { Box(U u) {} }
+class Maps { static <K, V> Map<K, V> of(K k, V v) { return null; } }
+
+class Main {
+    void f() {
+        List<Box<String>> a = List.of(new Box<>(1));
+        Map<String, Box<String>> b = Maps.of("k", new Box<>(1));
+        take(List.of(new Box<>("x")));
+        takeBox(new Box<>("x"));
+    }
+    void take(List<Box<Number>> l) {}
+    void takeBox(Box<Number> b) {}
+}
+"#,
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["(1)", "(1)", "(\"x\")", "(\"x\")"],
+            "{diags:?}"
+        );
+    }
+
+    /// #580：嵌套的菱形逐层和对应的目标类型一起推断；普通菱形赋值（含直接赋值和
+    /// 写明类型实参的实参）保持原样。
+    #[test]
+    fn nested_and_plain_diamond_assignments() {
+        let diags = without_unused(check(
+            r#"
+import java.util.List;
+
+class Box<U> { Box(U u) {} }
+
+class Main {
+    void f() {
+        List<Box<Box<Number>>> nested = List.of(new Box<>(new Box<>(1)));
+        Box<Box<Number>> nestedPlain = new Box<>(new Box<>(1));
+        List<Box<Number>> plain = new java.util.ArrayList<>();
+        Box<Number> plainBox = new Box<>(1);
+    }
+}
+"#,
+        ));
+        assert!(diags.is_empty(), "{diags:?}");
+    }
 }

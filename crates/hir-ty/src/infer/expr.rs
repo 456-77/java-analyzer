@@ -439,6 +439,25 @@ fn is_retargetable(arg: &ast::Expr) -> bool {
         })
 }
 
+/// 没有写明类型实参的菱形构造 `new Foo<>(..)`（匿名类除外）。它在调用上下文里是多态
+/// 表达式（JLS §15.9），类型实参要和外层调用的目标类型一起推断。
+fn is_diamond_new_expr(arg: &ast::Expr) -> bool {
+    let ast::Expr::NewExpr(new) = arg else {
+        return false;
+    };
+    new.body().is_none()
+        && new.ty().is_some_and(|ty| {
+            matches!(ty, ast::Type::ClassType(class_ty)
+                if class_ty.type_arg_list().is_some_and(|list| list.args().next().is_none()))
+        })
+        // `new <T> Foo<>()` 已经另外报过错，不再按显式类型实参推断
+        && new
+            .syntax()
+            .children()
+            .find_map(ast::TypeArgList::cast)
+            .is_none_or(|list| list.args().next().is_none())
+}
+
 /// 实参里有 lambda：重新推断的代价随嵌套层数成倍增长，要限制层数。
 fn contains_lambda(arg: &ast::Expr) -> bool {
     arg.syntax()
@@ -2276,6 +2295,7 @@ impl InferCtx<'_> {
             &[],
             Some(name_range),
             expected,
+            expected,
         ) {
             Some(mut resolved) => {
                 // `I.super.s()`：静态接口方法不能通过 super 调用（javac：illegal static
@@ -2470,6 +2490,55 @@ impl InferCtx<'_> {
             );
         }
         true
+    }
+
+    /// 目标类型给调用（或菱形构造）的类型参数定下的值。`ret` 是还没代入推断结果的
+    /// 返回类型（菱形构造就是被构造类自身），`owner` 是它的类型参数的所有者。
+    /// 只在目标类型完全确定、参数化类型的实参能对上时给出结果。
+    fn target_subst_from_expected(
+        &self,
+        ret: &Ty,
+        expected: &Ty,
+        owner: GenericOwner,
+    ) -> Option<Subst> {
+        let db = self.db;
+        let in_scope = |param| self.type_param_in_scope(param);
+        if expected.contains_unknown() || expected.mentions_params_where(&|param| !in_scope(param))
+        {
+            return None;
+        }
+        let mut target = Subst::empty();
+        if let Ty::TypeParam(param) = ret {
+            if param.owner == owner {
+                target.insert(*param, expected.clone());
+            }
+        } else {
+            let Ty::Class(expected_class, expected_args) = expected else {
+                return None;
+            };
+            if expected_args.is_empty() {
+                return None;
+            }
+            let lifted = match ret {
+                Ty::Class(class, _) if *class == *expected_class => ret.clone(),
+                Ty::Class(..) => crate::subtype::find_super_keeping_raw(db, ret, *expected_class)?,
+                _ => return None,
+            };
+            for (arg, expected_arg) in lifted.type_args().iter().zip(expected_args.iter()) {
+                if let Ty::TypeParam(param) = arg {
+                    if param.owner == owner
+                        && matches!(
+                            expected_arg,
+                            Ty::Class(..) | Ty::Array(_) | Ty::TypeParam(_)
+                        )
+                        && !expected_arg.contains_unknown()
+                    {
+                        target.insert(*param, expected_arg.clone());
+                    }
+                }
+            }
+        }
+        (!target.is_empty()).then_some(target)
     }
 
     /// 泛型方法调用的结果交给一个带类型实参的目标类型（`List<String> xs = List.of(1);`）：
@@ -2820,6 +2889,27 @@ impl InferCtx<'_> {
             _ => Ty::class(class),
         };
 
+        // 显式写出的构造器类型实参（`new <T> C(..)`）：决议时用它固定构造器的类型参数
+        let explicit_type_args: Vec<Ty> = args
+            .syntax()
+            .parent()
+            .and_then(|p| p.children().find_map(ast::TypeArgList::cast))
+            .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
+            .unwrap_or_default();
+        // 菱形构造在调用上下文里是多态表达式：目标类型能定下它自己的类型实参时
+        // （`Box<Number> b = id(new Box<>(1))`），用目标类型覆盖由构造器实参推出的绑定，
+        // 让类型实参和目标类型一起定下来。先按实参推断、检查完再覆盖，保留真正不兼容的诊断。
+        let diamond_target = if diamond && explicit_type_args.is_empty() {
+            expected.and_then(|expected| {
+                self.target_subst_from_expected(
+                    &this_ty(db, class),
+                    expected,
+                    GenericOwner::Class(class),
+                )
+            })
+        } else {
+            None
+        };
         let is_interface = class_header(db, class).is_some_and(|d| d.is_interface());
         // 菱形时自己的类型实参是待推断的类型参数，外层类型的实参（`outer.new Inner<>()`）是
         // 确定的：代换后自己的仍是自己，外层的换成实际类型
@@ -2871,13 +2961,6 @@ impl InferCtx<'_> {
             })
             .cloned()
             .collect();
-        // 显式写出的构造器类型实参（`new <T> C(..)`）：决议时用它固定构造器的类型参数
-        let explicit_type_args: Vec<Ty> = args
-            .syntax()
-            .parent()
-            .and_then(|p| p.children().find_map(ast::TypeArgList::cast))
-            .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
-            .unwrap_or_default();
         self.accessible_ctors =
             (!accessible.is_empty() && accessible.len() < candidates.len()).then_some(accessible);
 
@@ -2912,7 +2995,15 @@ impl InferCtx<'_> {
         } else {
             super::CallReceiver::Certain(class_ty.clone())
         };
-        match self.finish_call(candidates, args, &explicit_type_args, owners, key, None) {
+        match self.finish_call(
+            candidates,
+            args,
+            &explicit_type_args,
+            owners,
+            key,
+            None,
+            expected,
+        ) {
             Some(mut resolved) if diamond => {
                 if let Some(expected) = expected.filter(|_| declared_target) {
                     let generic = this_ty(db, class);
@@ -2924,6 +3015,17 @@ impl InferCtx<'_> {
                         &super::CallReceiver::Certain(generic),
                         Some(class),
                     );
+                }
+                // 目标类型定得下来的类类型参数覆盖构造器实参推出的绑定：菱形在调用上下文里
+                // 是多态表达式，类型实参要和外层的目标类型一起推断。上面先按实参检查过，
+                // 真正不兼容的菱形仍然已经报过诊断。
+                if let Some(target) = &diamond_target {
+                    for (param, ty) in target.iter() {
+                        resolved.inference.bindings.set(param, ty.clone());
+                        resolved.inference.conflicting.retain(|p| *p != param);
+                        resolved.inference.from_raw.retain(|p| *p != param);
+                        resolved.inference.approximate.retain(|p| *p != param);
+                    }
                 }
                 let ty = if standalone && expected.is_none() {
                     let n_args = args.args().count();
@@ -2984,6 +3086,7 @@ impl InferCtx<'_> {
     }
 
     /// 重载决议 + 实参推断。lambda 和方法引用延后到选定方法之后，以形参类型为目标类型来推断。
+    #[allow(clippy::too_many_arguments)]
     fn finish_call(
         &mut self,
         candidates: Vec<MethodCandidate>,
@@ -2992,6 +3095,7 @@ impl InferCtx<'_> {
         extra_owners: &[GenericOwner],
         key: Option<TextRange>,
         expected: Option<&Ty>,
+        target_ty: Option<&Ty>,
     ) -> Option<Call> {
         let db = self.db;
         // 先取走：推断实参时里面嵌套的调用会改写这两个字段
@@ -3000,7 +3104,7 @@ impl InferCtx<'_> {
         let accessible_ctors = self.accessible_ctors.take();
         let call_receiver = std::mem::take(&mut self.call_receiver);
         let arg_exprs: Vec<ast::Expr> = arg_list.args().map(unparen_lambda).collect();
-        let args: Vec<Arg> = arg_exprs
+        let mut args: Vec<Arg> = arg_exprs
             .iter()
             .map(|arg| match arg {
                 ast::Expr::LambdaExpr(lambda) => Arg::Lambda {
@@ -3022,12 +3126,49 @@ impl InferCtx<'_> {
 
         // 访问得到的构造器里有适用、无歧义的就选它，访问不到的不参与决议（JLS 15.9.3）；
         // 否则按全部候选决议，结果和以前一样。下面判断"选择是否确定"仍看全部候选。
-        let resolved = accessible_ctors
+        let mut resolved = accessible_ctors
             .and_then(|accessible| {
                 resolve_call(db, &accessible, &args, explicit_type_args, extra_owners)
             })
             .filter(|call| call.applicable && call.ambiguous.is_none())
             .or_else(|| resolve_call(db, &candidates, &args, explicit_type_args, extra_owners));
+
+        // 形参类型完全确定的非泛型调用：嵌套的泛型调用 / 菱形构造也是多态表达式，按形参类型
+        // 重新推断一遍（`take(List.of(new Box<>(1)))`），否则会用不带目标类型推出来的结果
+        // 误报实参不匹配。只在形参类型不含待推断变量时做，不改动重载决议的信息。
+        if let Some(call) = &resolved {
+            if call.sig.n_type_params == 0 && extra_owners.is_empty() && !call.varargs_expanded {
+                let mut refined = args.clone();
+                let mut changed = false;
+                for (idx, arg) in arg_exprs.iter().enumerate() {
+                    // 只重推结果还依赖目标类型的多态表达式：泛型方法调用、菱形构造。
+                    // 写明类型实参的 `new`、原始类型等不是多态表达式，重推会改动重载选择。
+                    if !matches!(arg, ast::Expr::MethodCall(_)) && !is_diamond_new_expr(arg) {
+                        continue;
+                    }
+                    let formal = call.formal_param_ty(idx);
+                    if formal.contains_unknown()
+                        || formal
+                            .mentions_params_where(&|p| call.inference.owners.contains(&p.owner))
+                    {
+                        continue;
+                    }
+                    let declared_target = std::mem::replace(&mut self.declared_target, true);
+                    let ty = self.infer_expr(arg, Some(&formal));
+                    self.declared_target = declared_target;
+                    if ty.is_unknown() || ty.contains_unknown() {
+                        continue;
+                    }
+                    refined[idx] = Arg::Ty(ty);
+                    changed = true;
+                }
+                if changed {
+                    args = refined;
+                    resolved =
+                        resolve_call(db, &candidates, &args, explicit_type_args, extra_owners);
+                }
+            }
+        }
         // 候选完整、参数个数合得上的只有选中的这一个（选择不可能取决于 lambda 的形状）：
         // 实参 lambda 的函数式接口是确定的
         let lambda_shapes_certain = report_inapplicable.is_some()
@@ -3171,6 +3312,26 @@ impl InferCtx<'_> {
             })
             .collect();
         self.retarget_args(&mut call, &arg_exprs, &mut arg_tys);
+
+        // 菱形实参是多态表达式：它自己的类型实参要和本次调用的目标类型一起推断
+        // （`List<Box<Number>> a = List.of(new Box<>(1))`），而不是先按构造器实参定死。
+        // 构造器调用的 `extra_owners` 带着被构造类：它的待推断参数属于类，返回类型是类自身。
+        if let Some(target_ty) = target_ty {
+            let diamond_class = extra_owners.iter().find_map(|owner| match owner {
+                GenericOwner::Class(class) => Some(*class),
+                _ => None,
+            });
+            let (ret, owner) = match diamond_class {
+                Some(class) => (this_ty(db, class), GenericOwner::Class(class)),
+                None => (
+                    call.sig.ret.subst(&call.receiver_subst),
+                    GenericOwner::Method(call.method),
+                ),
+            };
+            if let Some(target) = self.target_subst_from_expected(&ret, target_ty, owner) {
+                self.retarget_diamonds(&mut call, &arg_exprs, &mut arg_tys, &target);
+            }
+        }
 
         // 期望类型先确定 lambda / 方法引用的形参类型里还没推出来的类型参数
         // （`collect(Collectors.toMap(s -> s, ...))` 里 `toMap` 的 `T`），显式写出的 lambda
@@ -3644,6 +3805,58 @@ impl InferCtx<'_> {
                 call.refine_arg(db, idx, &refined);
                 arg_tys[idx] = Some(refined);
             }
+        }
+    }
+
+    /// 菱形实参和调用的目标类型一起推断：目标类型已经把本次调用的类型参数定下来时
+    /// （`target`），按定下来的形参类型重新推断菱形构造，再让它的结果反过来确定调用的类型参数。
+    /// 只对没有显式类型实参、形参类型完全确定的菱形做，避免把别处的错误吞掉或误报。
+    fn retarget_diamonds(
+        &mut self,
+        call: &mut Call,
+        arg_exprs: &[ast::Expr],
+        arg_tys: &mut [Option<Ty>],
+        target: &Subst,
+    ) {
+        let db = self.db;
+        for (idx, arg) in arg_exprs.iter().enumerate() {
+            if !is_diamond_new_expr(arg) {
+                continue;
+            }
+            let formal = call.formal_param_ty(idx).subst(target);
+            if formal.contains_unknown()
+                || formal
+                    .mentions_params_where(&|param| call.inference.owners.contains(&param.owner))
+            {
+                continue;
+            }
+            // 菱形本身也按声明出来的目标类型检查构造器实参：目标类型 incompatible 时
+            // 要照常报错（`List<Box<String>> a = List.of(new Box<>(1))`）
+            let declared_target = std::mem::replace(&mut self.declared_target, true);
+            let refined = self.infer_expr(arg, Some(&formal));
+            self.declared_target = declared_target;
+            if refined.is_unknown() || refined.contains_unknown() {
+                continue;
+            }
+            // 目标类型下的实参检查会报出真正 incompatible 的菱形（负例）；
+            // 这里只在结果吻合时更新类型，不吻合的交给目标类型检查去报错。
+            if !crate::subtype::is_assignable(db, &refined, &formal) {
+                continue;
+            }
+            self.record_arg_ty(arg, refined.clone());
+            arg_tys[idx] = Some(refined.clone());
+            // 只更新这个实参对应的形参本身：`Map.of(1, new Box<>(2))` 的目标里 K、V 都是
+            // Object 时，不能把 K 也改成菱形构造的类型。
+            let Ty::TypeParam(param) = call.formal_param_ty(idx) else {
+                continue;
+            };
+            if target.get(param) != Some(&formal) {
+                continue;
+            }
+            call.inference.bindings.set(param, refined);
+            call.inference.conflicting.retain(|p| *p != param);
+            call.inference.from_raw.retain(|p| *p != param);
+            call.inference.approximate.retain(|p| *p != param);
         }
     }
 
