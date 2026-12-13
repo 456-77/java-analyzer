@@ -579,22 +579,17 @@ impl Call {
     }
 
     /// 没有目标类型的调用（结果被当作接收者、作为 `var` 的初始值或者不被使用）里，`ty`
-    /// 定下来的类型：和 javac 一样，形参里没出现过（因此只能由目标类型确定）的类型参数取它
-    /// 声明的上界，没有上界时取 `Object`（`List.of()` 是 `List<Object>`，`new ArrayList<>()`
-    /// 是 `ArrayList<Object>`）。`n_args` 是实参个数，可变参数展开后没有对应实参的形参不算。
-    pub fn finish_standalone(&self, db: &dyn Db, ty: &Ty, n_args: usize) -> Ty {
+    /// 定下来的类型：和 javac 一样，没有约束、只剩上界的类型参数取它声明的上界，没有上界时
+    /// 取 `Object`（`List.of()` 是 `List<Object>`，`id(null)` 是 `Object`，`new ArrayList<>()`
+    /// 是 `ArrayList<Object>`）。`null` 实参不给类型参数任何约束，和形参里没出现一样处理。
+    pub fn finish_standalone(&self, db: &dyn Db, ty: &Ty, _n_args: usize) -> Ty {
         let mut inference = self.inference.clone();
         inference.incorporate_bounds(db, &self.receiver_subst);
         let mut bindings = inference.bindings;
-        let formals: Vec<Ty> = (0..n_args).map(|idx| raw_param(self, idx)).collect();
         for owner in &self.inference.owners {
             for idx in 0..n_type_params_of(db, *owner, &self.sig) {
                 let id = TypeParamId { owner: *owner, idx };
-                if bindings.contains(id)
-                    || formals
-                        .iter()
-                        .any(|formal| formal.mentions_params_where(&|p| p == id))
-                {
+                if bindings.contains(id) {
                     continue;
                 }
                 let bounds = type_param_bounds(db, id);

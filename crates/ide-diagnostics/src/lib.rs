@@ -879,6 +879,20 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::ClassLiteralParameterized { ty } => (
+                    base_db::tr!(
+                        "参数化类型 `{ty}` 的类字面量不合法",
+                        "Illegal class literal for the parameterized type `{ty}`"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::InvalidArrayInitializer { ty } => (
+                    base_db::tr!(
+                        "`{ty}` 不能用数组初始化器赋初值",
+                        "Illegal initializer for `{ty}`"
+                    ),
+                    DiagnosticCode::InvalidArrayCreation,
+                ),
                 InferDiagnosticKind::AmbiguousMethodRef {
                     name,
                     first,
@@ -976,8 +990,7 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
     for node in root.descendants() {
         if matches!(
             node.kind(),
-            SyntaxKind::TYPE_PARAM
-                | SyntaxKind::CLASS_DECL
+            SyntaxKind::CLASS_DECL
                 | SyntaxKind::INTERFACE_DECL
                 | SyntaxKind::ENUM_DECL
                 | SyntaxKind::RECORD_DECL
@@ -8315,8 +8328,8 @@ class Main {
         assert_eq!(mismatches, ["String", "String", "Integer"], "{diags:?}");
     }
 
-    /// `Throwable` 子类、合法的多重 catch、含类型变量的上界、以及解析不了的类型都不能误报：
-    /// 这些情况下类型未知 / 含类型参数 / 层次结构不可靠，一律放过。
+    /// `Throwable` 子类、合法的多重 catch、解析不了的类型都不能误报：类型未知 / 含类型参数 /
+    /// 层次结构不可靠时一律放过；catch 形参不能是类型变量（javac: unexpected type）。
     #[test]
     fn catch_parameter_throwable_subtypes_are_accepted() {
         let diags = check(
@@ -8338,8 +8351,9 @@ class Main {
         let mismatches: Vec<_> = diags
             .iter()
             .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
             .collect();
-        assert!(mismatches.is_empty(), "{diags:?}");
+        assert_eq!(mismatches, ["T"], "{diags:?}");
     }
 
     #[test]
@@ -15739,6 +15753,298 @@ class Main {
 }
 "#,
         );
+    }
+
+    /// 条件表达式的数值提升类型要按目标类型检查：包装类目标不接受拓宽后再装箱，
+    /// 也不接受窄分支拼出来的类型（#623）。
+    #[test]
+    fn conditional_numeric_target_is_checked_for_wrappers() {
+        let diags = check(
+            r#"
+class Main {
+    void m(boolean b) {
+        Integer i1 = b ? 1 : 2L;
+        Long l1 = b ? 1 : 2;
+        Double d1 = b ? 1 : 2L;
+        Double d3 = b ? 1 : 2;
+        Integer i3 = b ? 'a' : 'b';
+        Integer ok1 = b ? 1 : 2;
+        Long ok2 = b ? 1L : 2L;
+        Number ok3 = b ? 1 : 2L;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "b ? 1 : 2L",
+                "b ? 1 : 2",
+                "b ? 1 : 2L",
+                "b ? 1 : 2",
+                "b ? 'a' : 'b'"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 增强 for 的元素类型要能赋给循环变量，包括基本类型之间的转换和数组创建表达式（#623）。
+    #[test]
+    fn foreach_primitive_element_is_checked() {
+        let diags = check(
+            r#"
+class Main {
+    void m() {
+        for (String x : new int[] {1, 2}) { }
+        for (long x : new int[] {1, 2}) { }
+        for (int x : new long[] {1, 2}) { }
+        for (String x : new char[] {'a'}) { }
+        for (int x : new String[] {"a"}) { }
+        for (Long x : new int[] {1}) { }
+        for (Integer x : new char[] {'a'}) { }
+        for (char x : new int[] {1}) { }
+        for (Integer ok : new int[] {1}) { }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 7, "{diags:?}");
+    }
+
+    /// 泛型方法的类型参数由多个实参推断时，每个实参给出的下界都要在上界之内（#625）。
+    #[test]
+    fn generic_method_bound_checks_later_arguments() {
+        let diags = check(
+            r#"
+class Main {
+    <T extends Number> T f(T a, T b) { return a; }
+    <T extends CharSequence> T g(T a, T b) { return a; }
+    <T extends Number> T[] h(T... a) { return a; }
+    void m() {
+        f(1, "b");
+        g("a", 1);
+        h(1, "b");
+        Number n = f(1, 2L);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<(&DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(code, text)| (code, text.as_str()))
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                (&DiagnosticCode::ArgumentMismatch, "f"),
+                (&DiagnosticCode::ArgumentMismatch, "g"),
+                (&DiagnosticCode::ArgumentMismatch, "h"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 数组元素类型不可具体化时不能创建数组；类字面量不能带类型实参（#625）。
+    #[test]
+    fn wildcard_arrays_and_parameterized_class_literals() {
+        let diags = check(
+            r#"
+class Main {
+    void m() {
+        Object[] a = new java.util.List<? extends Number>[1];
+        Object[] b = new java.util.List<? super Number>[1];
+        Object[] c = new java.util.List<?>[1];
+    }
+    Object c1 = java.util.List<String>.class;
+    Object c2 = java.util.Map<String, Integer>.class;
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 6, "{diags:?}");
+        assert!(
+            mismatches
+                .iter()
+                .any(|text| text.contains("? extends Number")),
+            "{diags:?}"
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|text| text.contains("? super Number")),
+            "{diags:?}"
+        );
+        assert!(
+            mismatches.iter().any(|text| text.starts_with("<String>")),
+            "{diags:?}"
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|text| text.contains("<String, Integer>")),
+            "{diags:?}"
+        );
+    }
+
+    /// 嵌套数组初始化器、维度顺序不对的数组创建、类型变量 catch 形参都要报（#626）。
+    #[test]
+    fn malformed_arrays_and_typevar_catch() {
+        let diags = check(
+            r#"
+class Main {
+    int[] a = {{1}};
+    String[] b = {{"x"}};
+    int[][] c = new int[][2];
+    int[][] d = new int[2][];
+    <T extends Exception> void m() { try { } catch (T e) { } }
+    <T extends Exception> void n() { try { } catch (T | RuntimeException e) { } }
+}
+"#,
+        );
+        let array_errors: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidArrayCreation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(array_errors.len(), 3, "{diags:?}");
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["T", "T"], "{diags:?}");
+    }
+
+    /// `var` 从 `null` 推断时类型参数取上界 `Object`，不能悄悄接受后面的赋值（#630）。
+    #[test]
+    fn var_from_null_infers_object() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+class Main {
+    <T> List<T> listOf(T t) { return null; }
+    <T> T id(T t) { return t; }
+    void m() {
+        var l = listOf(null);
+        String s = l.get(0);
+        var x = id(null);
+        String t = x;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["l.get(0)", "x"], "{diags:?}");
+    }
+
+    /// 匿名类使用显式类型实参时同样按目标类型检查；原始类型的继承关系对不上时也报（#633）。
+    #[test]
+    fn anonymous_generic_targets_and_raw_assignability() {
+        let diags = check(
+            r#"
+class Box<T> {}
+class RP<T> {}
+class RC<T> extends RP<T> {}
+
+class Main {
+    void p(Box<Integer> b) {}
+    void f() {
+        String s = new Box<Number>() {};
+        Box<Integer> b = new Box<String>() {};
+        p(new Box<Number>() {});
+    }
+    Box<Integer> g() { return new Box<Number>() {}; }
+    void m(RP p) { RC c = p; }
+    RC r() { RP p = null; return p; }
+    void a(java.util.List[] l) { java.util.ArrayList[] a = l; }
+}
+"#,
+        );
+        let type_mismatches = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .count();
+        let argument_mismatches = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .count();
+        assert_eq!(type_mismatches, 6, "{diags:?}");
+        assert_eq!(argument_mismatches, 1, "{diags:?}");
+    }
+
+    /// 菱形匿名类的父类型要按无目标推断定下来，成员查找和赋值才能继续（#633）。
+    #[test]
+    fn anonymous_diamond_has_usable_supertype() {
+        let diags = check(
+            r#"
+class Main {
+    void m() {
+        new java.util.ArrayList<>() {}.nonexistent();
+        var x = new java.util.ArrayList<>() {};
+        x.nonexistent();
+        var y = new java.util.ArrayList<>() {};
+        String s = y;
+    }
+}
+"#,
+        );
+        let unresolved = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedMethod)
+            .count();
+        let mismatches = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .count();
+        assert_eq!(unresolved, 2, "{diags:?}");
+        assert_eq!(mismatches, 1, "{diags:?}");
+    }
+
+    /// 类型参数只在声明它的作用域里可见；上界不能是基本类型或数组类型（#639）。
+    #[test]
+    fn type_parameter_scope_and_bound_shape() {
+        let diags = check(
+            r#"
+class TP1<T> {}
+class TP2 { TP1<T> x; }
+class TP3 { <T> void m() {} void n() { java.util.List<T> x; } }
+class TP4 { void m() { class L<T> {} } java.util.List<T> x; }
+class BD1<T extends int> {}
+class BD2<T extends String[]> {}
+class BD3<T extends int[]> {}
+"#,
+        );
+        let unresolved = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
+            .count();
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unresolved, 3, "{diags:?}");
+        assert_eq!(mismatches, ["int", "String[]", "int[]"], "{diags:?}");
     }
 
     /// #444：`int a[], b;` 里括号只属于 `a`，`b` 是 `int`，数组值不能赋给它。

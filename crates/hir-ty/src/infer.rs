@@ -184,13 +184,12 @@ fn cast_primitive(ty: &ast::Type) -> Option<hir_def::PrimitiveType> {
     }
 }
 
-/// `new Foo<A>(..)`：写明了类型实参，既不是菱形 `new Foo<>()`，也不是匿名类。
+/// `new Foo<A>(..)`：写明了类型实参（匿名类的父类型也算），既不是菱形 `new Foo<>()`。
 fn has_explicit_type_args(new: &ast::NewExpr) -> bool {
-    new.body().is_none()
-        && new.ty().is_some_and(|ty| {
-            let text: String = ty.syntax().text().to_string().split_whitespace().collect();
-            text.ends_with('>') && !text.ends_with("<>")
-        })
+    new.ty().is_some_and(|ty| {
+        let text: String = ty.syntax().text().to_string().split_whitespace().collect();
+        text.ends_with('>') && !text.ends_with("<>")
+    })
 }
 
 /// 一段可以独立推断的代码。
@@ -412,6 +411,14 @@ pub enum InferDiagnosticKind {
     },
     /// `T.class`：在类型变量上取类字面量（JLS 15.8.2 要求是可具体化的类型）
     ClassLiteralTypeVariable {
+        ty: String,
+    },
+    /// 参数化类型的类字面量（`List<String>.class`）
+    ClassLiteralParameterized {
+        ty: String,
+    },
+    /// 数组初始化器嵌套在元素不是数组的初始化器里（`int[] a = {{1}}`）
+    InvalidArrayInitializer {
         ty: String,
     },
     /// 方法引用的两个候选同样适用，谁也不比谁更具体（`Character::toString`：静态的
@@ -1357,10 +1364,15 @@ impl<'a> InferCtx<'a> {
                 && !crate::method_resolution::mentions_type_param(from)
                 && !crate::method_resolution::mentions_type_param(to)
                 && !matches!(from, Ty::Wildcard(_))
-                && !matches!(to, Ty::Wildcard(_));
+                && !matches!(to, Ty::Wildcard(_))
+                && self.ty_hierarchy_reliable(from)
+                && self.ty_hierarchy_reliable(to);
             let impossible = matches!(from, Ty::Array(_)) && to.is_primitive()
                 || from.is_primitive() && matches!(to, Ty::Array(_))
-                || self.certainly_incompatible(from, to);
+                || self.certainly_incompatible(from, to)
+                // 原始类型的元素也好，数组元素的继承关系对不上就不能赋值
+                // （`List[]` 不能赋给 `ArrayList[]`）
+                || !is_assignable(self.db, from, to);
             if certain && impossible {
                 self.diagnostic(
                     range,
@@ -1390,7 +1402,10 @@ impl<'a> InferCtx<'a> {
                 || self.is_non_generic_call(expr);
             let one_side_simple = (self.is_definite_assign_ty(from) && known(to))
                 || (self.is_definite_assign_ty(to) && known(from));
-            let certain = explicit_new && known(from) && known(to) || declared && one_side_simple;
+            let certain = explicit_new && known(from) && known(to)
+                || declared && one_side_simple
+                // 原始 / 参数化类型也好，继承链对不上就一定不能赋值（`RC c = rp;`）
+                || self.class_hierarchy_unrelated(from, to);
             if certain && !is_assignable(self.db, from, to) || self.generic_mismatch(from, to, expr)
             {
                 self.diagnostic(
@@ -1527,6 +1542,27 @@ impl<'a> InferCtx<'a> {
         crate::subtype::Incompatibility::new(self.db, &reliable, &in_scope)
             .with_inferred(inferred)
             .not_assignable(from, to)
+    }
+
+    /// 两个类类型（可以带原始类型）的继承关系完全对不上：`from` 的父类型链里根本没有 `to`
+    /// 这个类。未经检查的转换也只能在同一个类的不同实例化之间进行，所以这里可以下结论
+    /// （`RC c = rp;`、`List l; ArrayList a = l;`）。层次结构必须可靠。
+    fn class_hierarchy_unrelated(&self, from: &Ty, to: &Ty) -> bool {
+        let (Ty::Class(from_class, _), Ty::Class(to_class, _)) = (from, to) else {
+            return false;
+        };
+        if self.suppress_unresolved
+            || from.contains_unknown()
+            || to.contains_unknown()
+            || crate::method_resolution::mentions_type_param(from)
+            || crate::method_resolution::mentions_type_param(to)
+            || !self.hierarchy_is_reliable(*from_class)
+            || !self.hierarchy_is_reliable(*to_class)
+        {
+            return false;
+        }
+        crate::subtype::find_super_keeping_raw(self.db, &Ty::class(*from_class), *to_class)
+            .is_none()
     }
 
     /// `from` 确定不能赋给 `to`，即使调用链上的泛型方法推断还可以调整类型实参：两边的类型
@@ -1692,6 +1728,9 @@ impl<'a> InferCtx<'a> {
             // 目标类型不是数值，或者是基本类型而值是 long / float / double
             let report = match to.unboxed(db) {
                 None | Some(P::Boolean) => true,
+                // 包装类目标：赋值上下文不允许"拓宽 + 装箱"，上面已经确定不能赋值
+                // （`Integer i = b ? 1 : 2L`、`Long l = b ? 1 : 2`）
+                Some(_) if !to.is_primitive() => true,
                 Some(_) => {
                     !both_numeric
                         || to.is_primitive()
@@ -2009,6 +2048,21 @@ impl<'a> InferCtx<'a> {
     /// javac 把错误定位在类型上，所以按类型的范围上报；范围由调用方给出（单类型，或
     /// 多重 catch 里某一个不兼容的备选）。
     fn check_catch_type(&mut self, range: TextRange, ty: &Ty) {
+        // catch 形参必须是类类型（或类类型的交集），不能是类型变量（javac: unexpected type）
+        if matches!(ty, Ty::TypeParam(_)) {
+            let expected = match hir_def::lookup_class(self.db, "java/lang/Throwable") {
+                Some(throwable) => Ty::class(throwable).display(self.db),
+                None => "Throwable".to_owned(),
+            };
+            self.diagnostic(
+                range,
+                InferDiagnosticKind::TypeMismatch {
+                    expected,
+                    actual: ty.display(self.db),
+                },
+            );
+            return;
+        }
         if let Some(throwable) = self.not_throwable(ty) {
             self.diagnostic(
                 range,
@@ -2096,7 +2150,8 @@ impl<'a> InferCtx<'a> {
                 && !crate::method_resolution::mentions_type_param(ty)
         };
         let simple = |this: &Self, ty: &Ty| this.is_simple_ty(ty);
-        let certain = expr::has_declared_type(iter_expr)
+        let certain = (expr::has_declared_type(iter_expr)
+            || matches!(iter_expr, ast::Expr::ArrayCreationExpr(_)))
             && (simple(self, &element) || known(&element))
             && (simple(self, declared) || known(declared))
             && (simple(self, &element) || simple(self, declared));
@@ -2159,9 +2214,12 @@ impl<'a> InferCtx<'a> {
                 if is_var {
                     init_certain = self.type_is_certain(&init);
                     // `var x = new T() { ... }`：变量的类型是匿名类本身；没有登记成类的匿名类
-                    // 表示不出来，按未知处理，避免把 `x.ownMember` 报成找不到
+                    // 表示不出来，按未知处理，避免把 `x.ownMember` 报成找不到。类体为空时不会有
+                    // 自己的成员，用推断出的父类型（菱形匿名类也能查到父类型的成员）。
                     let anonymous = match &init {
-                        ast::Expr::NewExpr(new) => new.body().map(|body| self.class_of_body(&body)),
+                        ast::Expr::NewExpr(new) => new.body().map(|body| {
+                            (self.class_of_body(&body), body.members().next().is_none())
+                        }),
                         _ => None,
                     };
                     if java_var
@@ -2184,8 +2242,9 @@ impl<'a> InferCtx<'a> {
                     }
                     ty = match (actual, anonymous) {
                         (Ty::Null | Ty::Void, _) => Ty::Unknown,
-                        (_, Some(Some(class))) => this_ty(self.db, class),
-                        (_, Some(None)) => Ty::Unknown,
+                        (_, Some((Some(class), _))) => this_ty(self.db, class),
+                        (actual, Some((None, true))) => actual,
+                        (_, Some((None, false))) => Ty::Unknown,
                         (other, None) => other,
                     };
                 } else {

@@ -2094,10 +2094,27 @@ fn creation_type_args(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 ));
                 continue;
             }
+            let reifiable_arg = |arg: &ast::Type| match arg {
+                // 无界通配符（`?`、`? extends Object`）是可具体化的
+                ast::Type::WildcardType(wildcard) => match wildcard.bound() {
+                    None => true,
+                    Some(bound) if wildcard.is_extends() => {
+                        let text: String = bound
+                            .syntax()
+                            .text()
+                            .to_string()
+                            .split_whitespace()
+                            .collect();
+                        text == "Object" || text == "java.lang.Object"
+                    }
+                    Some(_) => false,
+                },
+                _ => false,
+            };
             let concrete_arg = lists
                 .iter()
                 .flat_map(|l| l.args())
-                .any(|arg| !matches!(arg, ast::Type::WildcardType(_)));
+                .any(|arg| !reifiable_arg(&arg));
             let type_param = lists.is_empty()
                 && class_ty.qualifier().is_none()
                 && class_ty
@@ -5654,6 +5671,34 @@ fn type_var_followed_by_bounds(list: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// 类型参数的上界必须是引用类型（JLS §4.4）：`<T extends int>`、`<T extends int[]>`、
+/// `<T extends String[]>` 都不合法（javac: unexpected type）。
+fn type_param_bound_shape(list: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let Some(list) = ast::TypeParamList::cast(list.clone()) else {
+        return;
+    };
+    for param in list.type_params() {
+        for bound in param.bounds() {
+            let (range, text) = match &bound {
+                ast::Type::PrimitiveType(prim) => {
+                    (prim.syntax().text_range(), prim.syntax().text())
+                }
+                ast::Type::ArrayType(array) => (array.syntax().text_range(), array.syntax().text()),
+                _ => continue,
+            };
+            out.push(error(
+                range,
+                DiagnosticCode::TypeMismatch,
+                base_db::tr!(
+                    "类型参数的上界不能是基本类型或数组类型 `{}`",
+                    "Unexpected type for a type parameter bound: `{}`",
+                    text
+                ),
+            ));
+        }
+    }
+}
+
 /// `int::new`：基本类型没有构造器，只有数组类型（`int[]::new`）可以。
 fn primitive_constructor_ref(method_ref: &ast::MethodRef, out: &mut Vec<Diagnostic>) {
     if let Some(ast::Type::PrimitiveType(prim)) = method_ref.receiver_type() {
@@ -6610,6 +6655,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             type_param_bound_cycles(db, sema, file, &node, out);
             if !escaped {
                 type_var_followed_by_bounds(&node, out);
+                type_param_bound_shape(&node, out);
             }
             continue;
         }

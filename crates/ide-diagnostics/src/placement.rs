@@ -96,6 +96,15 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                     .filter(|n| n.kind() == SyntaxKind::DIM_EXPR)
                     .collect();
                 let sized = dims.iter().any(|d| d.children().next().is_some());
+                // 带长度的维度必须都在前面：`new int[][2]` 里第一个维度没有长度
+                let mut seen_unsized = false;
+                let sized_after_unsized = dims.iter().any(|d| {
+                    let dim_sized = d.children().next().is_some();
+                    if !dim_sized {
+                        seen_unsized = true;
+                    }
+                    dim_sized && seen_unsized
+                });
                 let initialized = node
                     .children()
                     .any(|n| n.kind() == SyntaxKind::ARRAY_INITIALIZER);
@@ -105,6 +114,15 @@ pub(crate) fn placement_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
                         range,
                         DiagnosticCode::InvalidArrayCreation,
                         base_db::tr!("缺少数组维度", "array dimension missing"),
+                    );
+                } else if !initialized && sized_after_unsized {
+                    push(
+                        range,
+                        DiagnosticCode::InvalidArrayCreation,
+                        base_db::tr!(
+                            "数组维度长度必须写在初始化器里或按顺序给出",
+                            "array dimension missing"
+                        ),
                     );
                 } else if initialized && sized {
                     push(

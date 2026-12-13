@@ -13,7 +13,10 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution, ResultTy};
+use super::{
+    has_explicit_type_args, CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution,
+    ResultTy,
+};
 use crate::{
     lower::{class_supertypes, method_sig, non_interface_components, this_ty, type_param_bounds},
     members::{
@@ -1027,6 +1030,36 @@ impl InferCtx<'_> {
                 );
             }
         }
+        // 类字面量的类型不能带类型实参（`List<String>.class`、`Outer<String>.Inner.class`）。
+        // javac 在这里报两处（类型实参后的 `.` 和 `class`），诊断也跟着分成两处。
+        if let Some(ty) = it.ty() {
+            if let Some(list) = ty
+                .syntax()
+                .descendants()
+                .filter_map(ast::TypeArgList::cast)
+                .find(|list| list.args().next().is_some())
+            {
+                if !self.suppress_unresolved {
+                    let ty_text = ty.syntax().text().to_string();
+                    self.diagnostic(
+                        list.syntax().text_range(),
+                        InferDiagnosticKind::ClassLiteralParameterized {
+                            ty: ty_text.clone(),
+                        },
+                    );
+                    if let Some(keyword) = it.syntax().children_with_tokens().find_map(|element| {
+                        element
+                            .into_token()
+                            .filter(|token| token.kind() == SyntaxKind::CLASS_KW)
+                    }) {
+                        self.diagnostic(
+                            keyword.text_range(),
+                            InferDiagnosticKind::ClassLiteralParameterized { ty: ty_text },
+                        );
+                    }
+                }
+            }
+        }
         // `void.class` 的类型是 `Class<Void>`：类字面量里 `void` 也要装箱
         let element = if inner == Ty::Void {
             Ty::well_known(db, "java/lang/Void")
@@ -1176,10 +1209,8 @@ impl InferCtx<'_> {
                 let result = match (&ty, it.arg_list()) {
                     (Ty::Class(class, _), Some(args)) => {
                         self.declared_target = declared_target && it.body().is_none();
-                        self.standalone_new = diamond
-                            && expected.is_none()
-                            && it.body().is_none()
-                            && self.without_target(it.syntax());
+                        self.standalone_new =
+                            diamond && expected.is_none() && self.without_target(it.syntax());
                         self.infer_constructor_call(
                             *class,
                             &ty,
@@ -2007,6 +2038,18 @@ impl InferCtx<'_> {
     /// 只有这样，"找不到成员"才是确定的。
     pub(super) fn hierarchy_is_reliable(&self, class: ClassId) -> bool {
         hierarchy_reliable(self.db, base_db::workspace(self.db), class)
+    }
+
+    /// 类型里出现的每个类（数组逐层看元素、类型实参）的继承关系都可靠。
+    pub(super) fn ty_hierarchy_reliable(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Class(class, args) => {
+                self.hierarchy_is_reliable(*class)
+                    && args.iter().all(|arg| self.ty_hierarchy_reliable(arg))
+            }
+            Ty::Array(element) => self.ty_hierarchy_reliable(element),
+            _ => true,
+        }
     }
 
     /// 当前在匿名类 / 局部类的类体里，并且 `ty` 就是这一层 `this` 的类型。
@@ -4495,6 +4538,10 @@ impl InferCtx<'_> {
             let Some(arg) = self.erased_arg(arg, &arg_exprs[idx]) else {
                 return false;
             };
+            // 基本类型永远不能转换成数组类型：`p(1)` 对 `void p(String[])` 确定不适用
+            if arg.is_primitive() && matches!(param, Ty::Array(_)) {
+                return true;
+            }
             let param = match param {
                 Ty::Primitive(_) => param.clone(),
                 Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
@@ -4644,6 +4691,18 @@ impl InferCtx<'_> {
             return false;
         }
         let incompatible = |from: &Ty, to: &Ty| self.certainly_incompatible(from, to);
+        // 由实参推出的下界 / 等式约束必须落在类型参数声明的上界之内
+        // （`<T extends Number> T f(T a, T b)` 收 `f(1, "b")`：`String` 不是 `Number`）。
+        // 上界里提到别的类型参数时不下结论。
+        let outside_bounds = |param: u32, actual: &Ty| {
+            let id = TypeParamId { owner, idx: param };
+            type_param_bounds(db, id).iter().any(|bound| {
+                let bound = bound.subst(&candidate.subst);
+                !bound.contains_unknown()
+                    && !mentions_type_param(&bound)
+                    && incompatible(actual, &bound)
+            })
+        };
         (0..sig.n_type_params).any(|param| {
             let of = |kind: Bound| -> Vec<&Ty> {
                 constraints
@@ -4659,6 +4718,10 @@ impl InferCtx<'_> {
                     .any(|b| incompatible(a, b) || incompatible(b, a))
             });
             eq_conflict
+                || eqs
+                    .iter()
+                    .chain(lowers.iter())
+                    .any(|actual| outside_bounds(param, actual))
                 || eqs
                     .iter()
                     .any(|e| lowers.iter().any(|l| incompatible(l, e)))
@@ -5133,7 +5196,11 @@ impl InferCtx<'_> {
                     && it.rhs().is_some_and(|e| self.type_is_certain(&e))
             }
             ast::Expr::UnaryExpr(it) => it.operand().is_some_and(|e| self.type_is_certain(&e)),
-            ast::Expr::NewExpr(it) => it.qualifier().is_none() && has_declared_type(expr),
+            ast::Expr::NewExpr(it) => {
+                it.qualifier().is_none()
+                    && (has_declared_type(expr)
+                        || it.body().is_some() && has_explicit_type_args(it))
+            }
             ast::Expr::ArrayAccess(it) => it.array().is_some_and(|e| self.type_is_certain(&e)),
             ast::Expr::NameExpr(it) => {
                 let Some(name) = it.name_ref() else {
@@ -7354,6 +7421,18 @@ impl InferCtx<'_> {
             _ => None,
         };
         for expr in init.exprs() {
+            // 元素类型不是数组时不能再嵌套数组初始化器（`int[] a = {{1}}`）
+            if let (Some(element), ast::Expr::ArrayInitializer(_)) = (&element, &expr) {
+                if !element.contains_unknown() && !matches!(element, Ty::Array(_)) {
+                    self.diagnostic(
+                        expr.syntax().text_range(),
+                        InferDiagnosticKind::InvalidArrayInitializer {
+                            ty: element.display(self.db),
+                        },
+                    );
+                    continue;
+                }
+            }
             let actual = self.infer_expr(&expr, element.as_ref());
             if let Some(element) = &element {
                 if !matches!(expr, ast::Expr::ArrayInitializer(_)) && !element.contains_unknown() {
