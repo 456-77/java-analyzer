@@ -264,7 +264,21 @@ fn unescape(s: &str) -> Option<String> {
             'b' => out.push('\u{8}'),
             'f' => out.push('\u{c}'),
             's' => out.push(' '),
-            '0'..='7' => return None,
+            // 八进制转义：`\0`、`\12`、`\377`（三位时第一位只能是 0-3）
+            first @ '0'..='7' => {
+                let mut value = first.to_digit(8)?;
+                let max_digits = if first <= '3' { 3 } else { 2 };
+                for _ in 1..max_digits {
+                    match chars.peek().and_then(|c| c.to_digit(8)) {
+                        Some(digit) => {
+                            value = value * 8 + digit;
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
+                out.push(char::from_u32(value)?);
+            }
             'u' => {
                 while chars.peek() == Some(&'u') {
                     chars.next();
