@@ -635,6 +635,12 @@ pub fn expr_constant(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -
 /// class 文件里没有 `ConstantValue`，或者源码初值里有方法调用、`new` 这类不可能出现在
 /// 常量表达式里的写法。求值器求不出值（引用链太深等）不算。
 pub fn field_certainly_not_constant(db: &dyn Db, field: FieldId) -> bool {
+    field_not_constant_tracked(db, base_db::workspace(db), field)
+}
+
+// 和 `field_constant_tracked` 一样：别的文件只依赖这个结论，字段所在文件的其它编辑不会让它们失效
+#[salsa::tracked]
+fn field_not_constant_tracked(db: &dyn Db, _ws: base_db::Workspace, field: FieldId) -> bool {
     let Some(f) = field_data(db, field) else {
         return false;
     };
