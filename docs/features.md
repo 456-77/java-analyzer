@@ -53,7 +53,7 @@ Maven (including `test-jar` dependencies and Eclipse PDE / Tycho bundles, and `r
 
 ## Libraries
 
-Going to a dependency class opens the source from the sources jar / `src.zip`, or, when no source is available, a stub generated from the class file with method bodies decompiled from bytecode (lambdas, anonymous classes, loops, `switch`, `try` / `finally`, `synchronized`; setting `decompiler`, also available as `java-analyzer decompile`); inside these read-only files, navigation, hover, references and highlights work for members, locals and calls as in project files (references on a declaration in a stub find the call sites in the project)
+Going to a dependency class opens the source from the sources jar / `src.zip`, or, when no source is available, a stub generated from the class file with method bodies decompiled from bytecode (lambdas, anonymous classes, loops, `switch`, `try` / `finally`, `synchronized`; setting `decompiler`, also available as `java-analyzer decompile`); inside these read-only files, navigation, hover, references and highlights work for members, locals and calls as in project files (references on a declaration in a stub find the call sites in the project); class-file directories and jars that are not part of the build-system class path can be added at runtime with `java-analyzer/replaceLibraries` (OpenIDEA's Kotlin bridge uses it to expose compiled Kotlin classes to Java sources)
 
 ## Debugging
 

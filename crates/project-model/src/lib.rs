@@ -18,7 +18,7 @@ use base_db::{
     Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ProjectGraph, Scope,
     SourceRoot, SourceRootKind,
 };
-use classfile::{ClassContainer, ClassPath, JarContainer};
+use classfile::{ClassContainer, ClassPath, DirContainer, JarContainer};
 use serde::Deserialize;
 
 pub use crate::{
@@ -1014,7 +1014,14 @@ pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
     let mut containers: Vec<Arc<dyn ClassContainer>> = graph
         .libraries
         .iter()
-        .map(|lib| Arc::new(JarContainer::new(lib.jar.clone())) as Arc<dyn ClassContainer>)
+        .map(|lib| {
+            // 依赖也可以是 class 文件目录（编译好的 Kotlin、注解处理器输出等）
+            if lib.jar.is_dir() {
+                Arc::new(DirContainer::new(lib.jar.clone())) as Arc<dyn ClassContainer>
+            } else {
+                Arc::new(JarContainer::new(lib.jar.clone()))
+            }
+        })
         .collect();
     if let Some(jdk) = &graph.jdk {
         containers.extend(jdk_containers(jdk, graph.api_release()));

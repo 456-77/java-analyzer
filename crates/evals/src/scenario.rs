@@ -10,6 +10,9 @@
 //!     `名字` 的一部分。评测时用 javac 编译、打成 jar 挂到类路径上（不带源码），
 //!     依赖的 scope 默认是 `compile`。非 Java 文件（如 `/META-INF/spring-configuration-metadata.json`）
 //!     原样放进 jar，路径里 `src/main/resources/` 之前的部分会去掉。
+//!   - `libdir:名字 [scope:...]`：和 `lib:` 一样，但编译结果保持为 class 文件目录而不是 jar，
+//!     用来评测编译输出目录（例如 Kotlin 的 `build/classes/kotlin/main`）。同一个库不能同时用
+//!     `lib:` 和 `libdir:`。
 //!   - 不是 `.java` 的工作区文件（`application.yml`、元数据 JSON 等）作为资源文件交给分析器，
 //!     里面同样可以有标记，补全、悬停、跳转、诊断的预期都可以落在它们上面。
 //!   - `open`：这份源码作为"打开的库源码文件"交给分析器，相当于在编辑器里跳进依赖库之后
@@ -154,6 +157,8 @@ pub enum LibScope {
 pub struct LibFile {
     pub lib: String,
     pub scope: LibScope,
+    /// 编译结果保持为 class 文件目录（`libdir:`），不打包成 jar
+    pub dir: bool,
     pub path: String,
     pub text: String,
 }
@@ -887,6 +892,9 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
     for raw in raw_files {
         let mut test = false;
         let mut lib = None;
+        let mut directory = false;
+        // `lib:` 和 `libdir:` 是同一个库的两种编译产物，同一行不能同时写
+        let mut lib_kind: Option<bool> = None;
         let mut scope = LibScope::Compile;
         let mut formatted = false;
         let mut open = false;
@@ -896,7 +904,25 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
             match attr.split_once(':') {
                 Some(("root", "test")) => test = true,
                 Some(("root", "main")) => test = false,
-                Some(("lib", name)) if !name.is_empty() => lib = Some(name.to_owned()),
+                Some(("lib", name)) if !name.is_empty() => {
+                    if lib_kind.replace(false) == Some(true) {
+                        return Err(format!(
+                            "第 {} 行: `lib:` 和 `libdir:` 不能同时使用",
+                            raw.line
+                        ));
+                    }
+                    lib = Some(name.to_owned());
+                }
+                Some(("libdir", name)) if !name.is_empty() => {
+                    if lib_kind.replace(true) == Some(false) {
+                        return Err(format!(
+                            "第 {} 行: `lib:` 和 `libdir:` 不能同时使用",
+                            raw.line
+                        ));
+                    }
+                    lib = Some(name.to_owned());
+                    directory = true;
+                }
                 Some(("scope", "compile")) => scope = LibScope::Compile,
                 Some(("scope", "provided")) => scope = LibScope::Provided,
                 Some(("scope", "runtime")) => scope = LibScope::Runtime,
@@ -943,6 +969,7 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
             libs.push(LibFile {
                 lib,
                 scope,
+                dir: directory,
                 path: path.clone(),
                 text: text.clone(),
             });
@@ -1122,12 +1149,26 @@ mod tests {
         assert_eq!(scenario.libs[0].lib, "tools");
         assert_eq!(scenario.libs[0].scope, LibScope::Test);
         assert_eq!(scenario.libs[0].path, "/org/lib/Tool.java");
+        assert!(!scenario.libs[0].dir);
         assert!(parse_scenario(
             "a/b",
             "a",
             "//- /A.java root:nowhere\nclass A {}\n//? diag none\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn parses_class_directory_libraries() {
+        let scenario = parse_scenario(
+            "a/b",
+            "a",
+            "//- /kotlin/Tool.java libdir:kotlin\npackage kotlin;\npublic class Tool {}\n//- /app/Main.java\npackage app;\nclass Main { /*@m*/ }\n//? complete m lacks Tool\n",
+        )
+        .unwrap();
+        assert_eq!(scenario.libs.len(), 1);
+        assert_eq!(scenario.libs[0].lib, "kotlin");
+        assert!(scenario.libs[0].dir);
     }
 
     #[test]
@@ -1172,6 +1213,24 @@ mod tests {
             "//- /B.java before\nclass B {}\n//- /A.java\nclass A {}\n//? diag none\n"
         )
         .is_err());
+    }
+
+    /// `lib:` 和 `libdir:` 描述同一个库的两种编译产物，同一行同时写（任何顺序）都要拒绝。
+    #[test]
+    fn rejects_mixed_lib_and_libdir() {
+        for attrs in ["lib:tools libdir:tools", "libdir:tools lib:tools"] {
+            let text = format!(
+                "//- /org/lib/Tool.java {attrs}\npackage org.lib;\npublic class Tool {{}}\n"
+            );
+            let result = parse_scenario("s/x", "s", &text);
+            assert!(result.is_err(), "{attrs}: {result:?}");
+        }
+        assert!(parse_scenario(
+            "s/x",
+            "s",
+            "//- /org/lib/Tool.java libdir:tools\npackage org.lib;\npublic class Tool {}\n//- /app/Main.java\npackage app;\nclass Main {}\n//? diag none\n"
+        )
+        .is_ok());
     }
 
     #[test]

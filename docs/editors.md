@@ -375,6 +375,81 @@ open the sources, and hover documentation and parameter names update. An explici
 attachment replaces the previous one and survives project reimport within the same
 server session.
 
+### `java-analyzer/replaceLibraries`
+
+Replace the external libraries the server owns for each project. It is meant for
+compiled classes that are not part of the build-system class path: the compiled
+Kotlin output of OpenIDEA's Kotlin bridge, annotation-processor output, or any
+class-file directory or jar an editor keeps in sync. The analysis is language-neutral;
+no source files are parsed.
+
+```jsonc
+// Parameters
+{
+  "projects": [
+    {
+      "uri": "file:///work/app",              // module root, or any path in the module
+      "libraries": [
+        { "path": "/work/.openidea/kotlin/main", "test": false },
+        { "path": "/work/.openidea/kotlin/test", "test": true },
+        { "path": "/work/libs/extra.jar" }
+      ]
+    }
+  ]
+}
+// Result
+{
+  "changed": 1,
+  "projects": 1,
+  "libraries": 3,
+  "missing": [],
+  "unresolved": []
+}
+```
+
+- The request is a **full snapshot**, not an incremental update. Projects omitted
+  from `projects`, or libraries omitted from a project's `libraries`, are removed
+  from the server's owned set. `{ "projects": [] }` withdraws everything. Libraries
+  contributed by Maven, Gradle, `java-analyzer.toml` or workspace sources are not
+  affected.
+- A path may be a jar or a directory of class files; directories are read
+  recursively, including nested packages. Paths must be absolute; a `file:` URI is
+  also accepted. A missing path is kept in the snapshot but contributes no classes
+  and is listed in `missing`; send the snapshot again after the build produces it.
+- Class directories are not cached on disk: every request re-reads them, so a
+  client that rebuilds into the same directory only has to resend the snapshot.
+  When the classes and their summaries did not change, the response is
+  `changed: 0` and the server does not rebuild the class path or refresh
+  diagnostics. Publishing a fresh directory per build also works.
+- A class that exists both in workspace sources and in a managed directory
+  resolves to the workspace source. Passing `target/classes` next to `src` is
+  therefore safe: the source declaration wins.
+- `test: true` puts a library on the module's test class path: `projectClasspath`
+  with `scope: "test"` includes it, `runtime` does not. For now, name resolution
+  sees all class-path entries regardless of `test`; the flag controls the runtime
+  class path and future scope filtering.
+- The analysis class path is shared by the whole workspace: a library added for one
+  module can be resolved from any module. The per-project mapping controls the
+  runtime class path (`projectClasspath`) and leaves room for scope-aware
+  resolution later.
+- The project `uri` resolves like `projectClasspath`: a module root, a source file
+  or any path inside a module. A URI outside every module is listed in `unresolved`
+  and does not fail the whole request.
+- The snapshot is kept in memory and reapplied after project reimport within the
+  same server session; it is not written to disk. Send it again after the server
+  restarts. Only entries added by this request are replaced; attached sources and
+  workspace sources stay.
+- `changed` is the number of modules whose owned library set changed; when the
+  snapshot is identical but a directory's classes changed, it is `1`. The server
+  refreshes diagnostics and semantic tokens after a change, so open files see the
+  new APIs; an unchanged snapshot does not trigger a refresh.
+- Requests wait for project import and support `$/cancelRequest`. Relative library
+  paths return `InvalidParams`; a project URI that does not belong to a module is
+  reported in `unresolved`, not as an error.
+- `java-analyzer dap` imports the project on its own and does not see this in-memory
+  snapshot. When launching with extra libraries, pass the paths from
+  `projectClasspath` as `classPaths`.
+
 ### `java-analyzer/projectClasspath`
 
 Get a module's runtime or test class path and JDK to launch an application or tests.

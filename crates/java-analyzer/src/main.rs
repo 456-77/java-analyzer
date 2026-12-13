@@ -11,6 +11,7 @@ mod config;
 mod global_state;
 mod handlers;
 mod library_files;
+mod library_snapshot;
 mod lsp_ext;
 mod project_classpath;
 mod proto;
@@ -384,6 +385,7 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::SpringConfigAssociations as lsp::request::Request>::METHOD,
                 <lsp_ext::SourceOrigin as lsp::request::Request>::METHOD,
                 <lsp_ext::AttachSources as lsp::request::Request>::METHOD,
+                <lsp_ext::ReplaceLibraries as lsp::request::Request>::METHOD,
                 <lsp_ext::ExtractInterfaceInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::ExtractInterface as lsp::request::Request>::METHOD,
                 <lsp_ext::ChangeSignatureInfo as lsp::request::Request>::METHOD,

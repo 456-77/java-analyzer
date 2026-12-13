@@ -58,6 +58,10 @@ pub(crate) fn load_or_index(container: &dyn ClassContainer) -> Vec<ClassSummary>
 
 fn cache_path(container: &dyn ClassContainer) -> Option<PathBuf> {
     let path = container.path();
+    // 目录的 mtime 只在增删条目时变化，替换同名 class 文件不会；目录索引又很便宜，不缓存
+    if path.is_dir() {
+        return None;
+    }
     let meta = fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
 

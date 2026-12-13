@@ -122,6 +122,7 @@ impl Client {
             "java-analyzer/springConfigAssociations",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
+            "java-analyzer/replaceLibraries",
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
             "java-analyzer/findUsages",
@@ -1856,6 +1857,15 @@ fn goto_implementation_descends_through_library_classes() {
     );
 
     client.shutdown();
+}
+
+/// 写一个 class 文件目录（编译输出），条目名用 `/` 分隔。
+fn write_class_dir(root: &Path, entries: &[(&str, Vec<u8>)]) {
+    for (name, bytes) in entries {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
 }
 
 /// 语义 token 解码成 `(文本, 修饰符位)`。
@@ -6197,5 +6207,569 @@ fn spring_config_associations_changed_is_coalesced() {
         }),
     );
     client.wait_notification("java-analyzer/springConfigAssociationsChanged", |_| true);
+    client.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 外部库快照（编译好的 Kotlin 等）
+// ---------------------------------------------------------------------------
+
+const KOTLIN_USER: &str = "package app;\n\npublic class KotlinUser {\n    int read() {\n        return KotlinHelper.id();\n    }\n}\n";
+
+fn replace_libraries_params(
+    project: &TempProject,
+    libraries: &[(&Path, bool)],
+    unresolved: Option<Url>,
+) -> Value {
+    let mut projects = vec![json!({
+        "uri": Url::from_file_path(&project.root).unwrap(),
+        "libraries": libraries
+            .iter()
+            .map(|(path, test)| json!({ "path": path.display().to_string(), "test": test }))
+            .collect::<Vec<_>>(),
+    })];
+    if let Some(uri) = unresolved {
+        projects.push(json!({ "uri": uri, "libraries": [] }));
+    }
+    json!({ "projects": projects })
+}
+
+#[test]
+fn replace_libraries_adds_class_directories_and_withdraws_them() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+    ]);
+    let main_dir = project.path("build/kotlin-classes");
+    let test_dir = project.path("build/kotlin-test-classes");
+    let missing_dir = project.path("build/not-built");
+    write_class_dir(
+        &main_dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    write_class_dir(
+        &test_dir,
+        &[(
+            "app/KotlinTestHelper.class",
+            class_bytes_with_static_method("app/KotlinTestHelper", "testId", "()I"),
+        )],
+    );
+    let unresolved: Url =
+        Url::from_file_path(std::env::temp_dir().join("java-analyzer-unresolved-module")).unwrap();
+
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let user_url = project.url("src/app/KotlinUser.java");
+    client.open(&user_url, KOTLIN_USER);
+
+    let definition = |client: &mut Client| {
+        client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": user_url },
+                "position": position_of(KOTLIN_USER, "KotlinHelper", 0, 1),
+            }),
+        )
+    };
+    let before = definition(&mut client);
+    assert!(
+        before.is_null()
+            || before
+                .as_array()
+                .is_some_and(|locations| locations.is_empty()),
+        "{before}"
+    );
+
+    let result = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(
+            &project,
+            &[(&main_dir, false), (&test_dir, true), (&missing_dir, false)],
+            Some(unresolved.clone()),
+        ),
+    );
+    assert_eq!(result["changed"], 1, "{result}");
+    assert_eq!(result["projects"], 1, "{result}");
+    assert_eq!(result["libraries"], 3, "{result}");
+    assert_eq!(
+        result["missing"],
+        json!([missing_dir.display().to_string()]),
+        "{result}"
+    );
+    assert_eq!(
+        result["unresolved"].as_array().unwrap().len(),
+        1,
+        "{result}"
+    );
+    // 同一份快照重复发送是幂等的
+    let again = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(
+            &project,
+            &[(&main_dir, false), (&test_dir, true), (&missing_dir, false)],
+            Some(unresolved.clone()),
+        ),
+    );
+    assert_eq!(again["changed"], 0, "{again}");
+
+    let mut found = Value::Null;
+    for () in polling() {
+        found = definition(&mut client);
+        if found
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let location = &found.as_array().unwrap()[0];
+    let raw = location["targetUri"]
+        .as_str()
+        .or_else(|| location["uri"].as_str())
+        .unwrap_or_else(|| panic!("没有定义位置: {found}"));
+    let stub = Url::parse(raw).unwrap().to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int id()"), "{text}");
+
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": raw }));
+    assert_eq!(
+        origin["archive"],
+        json!(Url::from_file_path(&main_dir).unwrap()),
+        "{origin}"
+    );
+    assert_eq!(origin["entry"], "app/KotlinHelper.class", "{origin}");
+
+    // 编辑器打开着生成的桩文件：撤回之后它的声明也要从分析里消失
+    client.open(&Url::from_file_path(&stub).unwrap(), &text);
+
+    let class_paths = |client: &mut Client, scope: &str| -> Vec<PathBuf> {
+        let result = client.request_raw(
+            "java-analyzer/projectClasspath",
+            json!({ "uri": user_url, "scope": scope }),
+        );
+        result["classPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| PathBuf::from(path.as_str().unwrap()))
+            .collect()
+    };
+    let runtime = class_paths(&mut client, "runtime");
+    assert!(runtime.contains(&main_dir), "{runtime:?}");
+    assert!(!runtime.contains(&test_dir), "{runtime:?}");
+    assert!(!runtime.contains(&missing_dir), "{runtime:?}");
+    let test = class_paths(&mut client, "test");
+    assert!(test.contains(&main_dir), "{test:?}");
+    assert!(test.contains(&test_dir), "{test:?}");
+    assert!(!test.contains(&missing_dir), "{test:?}");
+
+    // 空快照撤回全部外部库；磁盘上的 class 文件还在，但不再参与分析
+    let withdrawn = client.request_raw("java-analyzer/replaceLibraries", json!({ "projects": [] }));
+    assert_eq!(withdrawn["changed"], 1, "{withdrawn}");
+    assert_eq!(withdrawn["projects"], 0, "{withdrawn}");
+    assert_eq!(withdrawn["libraries"], 0, "{withdrawn}");
+    let after = definition(&mut client);
+    assert!(
+        after.is_null()
+            || after
+                .as_array()
+                .is_some_and(|locations| locations.is_empty()),
+        "{after}"
+    );
+    assert!(!class_paths(&mut client, "runtime").contains(&main_dir));
+    client.shutdown();
+}
+
+#[test]
+fn replace_libraries_survives_project_reimport() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+    ]);
+    let main_dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &main_dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    let result = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&main_dir, false)], None),
+    );
+    assert_eq!(result["changed"], 1, "{result}");
+
+    // 改模块名触发重新导入；快照按模块根重新挂上
+    std::fs::write(
+        project.path("java-analyzer.toml"),
+        "[[module]]\nname = \"renamed\"\nsources = [\"src\"]\n",
+    )
+    .unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [ { "uri": project.url("java-analyzer.toml"), "type": 2 } ] }),
+    );
+
+    let mut module = String::new();
+    let mut paths = Vec::new();
+    for () in polling() {
+        let result = client.request_raw(
+            "java-analyzer/projectClasspath",
+            json!({ "uri": project.url("src/app/KotlinUser.java"), "scope": "runtime" }),
+        );
+        if result["module"] == "renamed" {
+            module = result["module"].as_str().unwrap().to_owned();
+            paths = result["classPaths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| PathBuf::from(path.as_str().unwrap()))
+                .collect();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(module, "renamed");
+    assert!(paths.contains(&main_dir), "{paths:?}");
+
+    // 撤回也只需要在当前工程模型上生效
+    let withdrawn = client.request_raw("java-analyzer/replaceLibraries", json!({ "projects": [] }));
+    assert_eq!(withdrawn["changed"], 1, "{withdrawn}");
+    client.shutdown();
+}
+
+/// 定义结果为空（`null` 或空数组）。
+fn definition_is_empty(result: &Value) -> bool {
+    result.is_null()
+        || result
+            .as_array()
+            .is_some_and(|locations| locations.is_empty())
+}
+
+/// 定义结果的第一个位置。
+fn definition_uri(result: &Value) -> Url {
+    definition_uri_opt(result).unwrap_or_else(|| panic!("没有定义位置: {result}"))
+}
+
+fn definition_uri_opt(result: &Value) -> Option<Url> {
+    let item = result.as_array()?.first()?;
+    let raw = item["targetUri"]
+        .as_str()
+        .or_else(|| item["uri"].as_str())?;
+    Url::parse(raw).ok()
+}
+
+/// 反复请求定义，直到 `accept` 接受结果。
+fn wait_definition(
+    client: &mut Client,
+    url: &Url,
+    text: &str,
+    needle: &str,
+    accept: impl Fn(&Value) -> bool,
+) -> Value {
+    for () in polling() {
+        let result = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(text, needle, 0, 0),
+            }),
+        );
+        if accept(&result) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("等待 `{needle}` 的定义超时");
+}
+
+const REBUILT_USER: &str = "package app;\n\npublic class RebuiltUser {\n    int read() {\n        return Rebuilt.id();\n    }\n}\n";
+
+#[test]
+fn replace_libraries_reindexes_a_rebuilt_directory() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+        ("src/app/RebuiltUser.java", REBUILT_USER),
+    ]);
+    let dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let rebuilt_url = project.url("src/app/RebuiltUser.java");
+    client.open(&rebuilt_url, REBUILT_USER);
+
+    let snapshot = |client: &mut Client| {
+        client.request_raw(
+            "java-analyzer/replaceLibraries",
+            replace_libraries_params(&project, &[(&dir, false)], None),
+        )
+    };
+    let first = snapshot(&mut client);
+    assert_eq!(first["changed"], 1, "{first}");
+    // 目录没有磁盘缓存：同一份快照会重新读一遍目录，内容没变时不重建类路径
+    let same = snapshot(&mut client);
+    assert_eq!(same["changed"], 0, "{same}");
+    let before = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": rebuilt_url },
+            "position": position_of(REBUILT_USER, "Rebuilt.id", 0, 0),
+        }),
+    );
+    // 目录里还没有 Rebuilt：不会解析到库文件
+    assert!(
+        definition_uri_opt(&before).is_none_or(|uri| uri == rebuilt_url),
+        "{before}"
+    );
+
+    // 客户端在同一个目录里重新构建：类集合变了，必须重新索引并刷新
+    std::fs::remove_file(dir.join("app/KotlinHelper.class")).unwrap();
+    write_class_dir(
+        &dir,
+        &[(
+            "app/Rebuilt.class",
+            class_bytes_with_static_method("app/Rebuilt", "id", "()I"),
+        )],
+    );
+    let rebuilt = snapshot(&mut client);
+    assert_eq!(rebuilt["changed"], 1, "{rebuilt}");
+    let found = wait_definition(
+        &mut client,
+        &rebuilt_url,
+        REBUILT_USER,
+        "Rebuilt.id",
+        |result| definition_uri_opt(result).is_some_and(|uri| uri != rebuilt_url),
+    );
+    let stub = definition_uri(&found).to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int id()"), "{text}");
+    client.shutdown();
+}
+
+const DUP_SOURCE: &str = "package app;\n\npublic class Dup {\n    public static int fromSource() {\n        return 1;\n    }\n}\n";
+
+const DUP_USER: &str = "package app;\n\npublic class DupUser {\n    int readSource() {\n        return Dup.fromSource();\n    }\n\n    int readDir() {\n        return OnlyInDir.fromDir();\n    }\n}\n";
+
+#[test]
+fn replace_libraries_prefers_workspace_source_over_a_managed_directory() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Dup.java", DUP_SOURCE),
+        ("src/app/DupUser.java", DUP_USER),
+    ]);
+    let dir = project.path("target/classes");
+    write_class_dir(
+        &dir,
+        &[
+            (
+                "app/Dup.class",
+                class_bytes_with_static_method("app/Dup", "fromDir", "()I"),
+            ),
+            (
+                "app/OnlyInDir.class",
+                class_bytes_with_static_method("app/OnlyInDir", "fromDir", "()I"),
+            ),
+        ],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    let user_url = project.url("src/app/DupUser.java");
+    client.open(&user_url, DUP_USER);
+    // 等工程导入：源码里的 Dup 能解析
+    wait_definition(
+        &mut client,
+        &user_url,
+        DUP_USER,
+        "Dup.fromSource",
+        |result| !definition_is_empty(result),
+    );
+
+    let result = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&dir, false)], None),
+    );
+    assert_eq!(result["changed"], 1, "{result}");
+
+    // 同名类在源码和受管目录里都有（客户端传 target/classes）：解析到源码
+    let found = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": user_url },
+            "position": position_of(DUP_USER, "Dup.fromSource", 0, 0),
+        }),
+    );
+    assert_eq!(
+        definition_uri(&found),
+        project.url("src/app/Dup.java"),
+        "{found}"
+    );
+
+    // 只在目录里的类仍然从目录解析
+    let found = wait_definition(&mut client, &user_url, DUP_USER, "OnlyInDir", |result| {
+        !definition_is_empty(result)
+    });
+    let stub = definition_uri(&found).to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int fromDir()"), "{text}");
+    client.shutdown();
+}
+
+const CONTAINER_USER: &str = "package app;\n\nimport api.OnlyB;\n\npublic class ContainerUser {\n    Object read() {\n        return OnlyB.get();\n    }\n}\n";
+
+/// 快照顺序变了之后，打开着的库文件的容器下标也要跟着变：否则文件里的同名类会解析到
+/// 另一个容器的副本。
+#[test]
+fn replace_libraries_recomputes_container_of_open_library_files() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/ContainerUser.java", CONTAINER_USER),
+    ]);
+    let a = project.path("lib/a.jar");
+    let b = project.path("lib/b.jar");
+    write_jar(
+        &a,
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &b,
+        &[
+            (
+                "api/Same.class",
+                class_bytes_with_static_method("api/Same", "id", "()J"),
+            ),
+            (
+                "api/OnlyB.class",
+                class_bytes_with_static_method("api/OnlyB", "get", "()Lapi/Same;"),
+            ),
+        ],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let url = project.url("src/app/ContainerUser.java");
+    client.open(&url, CONTAINER_USER);
+    wait_until_loaded(&mut client, &project);
+    let replace = |client: &mut Client, libraries: &[&Path]| {
+        let libraries: Vec<(&Path, bool)> = libraries.iter().map(|path| (*path, false)).collect();
+        client.request_raw(
+            "java-analyzer/replaceLibraries",
+            replace_libraries_params(&project, &libraries, None),
+        )
+    };
+    let first = replace(&mut client, &[&a, &b]);
+    assert_eq!(first["changed"], 1, "{first}");
+
+    // OnlyB 只在 b.jar 里：跳转打开的桩文件来自容器 1（b）
+    let found = wait_definition(&mut client, &url, CONTAINER_USER, "OnlyB.get", |result| {
+        !definition_is_empty(result)
+    });
+    let stub_url = definition_uri(&found);
+    let stub_text = std::fs::read_to_string(stub_url.to_file_path().unwrap()).unwrap();
+    assert!(stub_text.contains("Same"), "{stub_text}");
+    client.open(&stub_url, &stub_text);
+
+    // 顺序反过来：b 从容器 1 变成 0
+    let second = replace(&mut client, &[&b, &a]);
+    assert_eq!(second["changed"], 1, "{second}");
+
+    // 打开的桩文件里的 Same 仍然解析到 b 的副本（long），而不是 a 的（int）
+    let same = wait_definition(&mut client, &stub_url, &stub_text, "Same", |result| {
+        !definition_is_empty(result)
+    });
+    let same_url = definition_uri(&same);
+    let text = std::fs::read_to_string(same_url.to_file_path().unwrap()).unwrap();
+    assert!(text.contains("long id()"), "{text}");
+    client.shutdown();
+}
+
+/// 只在快照里的 jar 挂上源码包之后，打开类应该读源码包而不是生成桩代码。
+#[test]
+fn attach_sources_applies_to_snapshot_only_libraries() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+    ]);
+    let main_dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &main_dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let source = "package app;\n/** real source */\npublic class KotlinHelper { public static int id() { return 1; } }\n";
+    write_jar(
+        &project.path("build/kotlin-sources.jar"),
+        &[("app/KotlinHelper.java", source.as_bytes().to_vec())],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let user_url = project.url("src/app/KotlinUser.java");
+    client.open(&user_url, KOTLIN_USER);
+
+    let replaced = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&main_dir, false)], None),
+    );
+    assert_eq!(replaced["changed"], 1, "{replaced}");
+    let attached = client.request_raw(
+        "java-analyzer/attachSources",
+        json!({
+            "archive": main_dir.to_string_lossy(),
+            "sources": project.url("build/kotlin-sources.jar"),
+        }),
+    );
+    assert_eq!(attached["attached"], true, "{attached}");
+
+    let found = wait_definition(
+        &mut client,
+        &user_url,
+        KOTLIN_USER,
+        "KotlinHelper",
+        |result| !definition_is_empty(result),
+    );
+    let target = definition_uri(&found);
+    let text = std::fs::read_to_string(target.to_file_path().unwrap()).unwrap();
+    assert!(text.contains("real source"), "{text}");
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": target }));
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("build/kotlin-sources.jar")),
+        "{origin}"
+    );
     client.shutdown();
 }

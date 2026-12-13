@@ -83,6 +83,7 @@ File separators take optional attributes.
 | `//- /app/Service.java` | File in the main source root. `root:main` is also accepted. |
 | `//- /app/ServiceTest.java root:test` | File in the test source root. |
 | `//- /org/testing/Checks.java lib:test-support scope:test` | Compile this source into a dependency jar. Scopes are `compile` (the default), `provided`, `runtime` and `test`. |
+| `//- /kotlin/Tool.java libdir:kotlin` | Compile this source into a class-file directory instead of a jar, for example to model compiled Kotlin output. |
 | `//- /app/Service.java formatted` | Expect this entire text after formatting the preceding file at the same path. For code already formatted, repeat its contents. |
 | `//- /app/Service.java before` | Supply the same file's original text for a simulated editor edit, for example to establish the old declaration for `change_signature`. |
 | `//- /org/core/Repo.java lib:core open` | Compile a library source file and open it in the analyzer as library source, as after navigation. Markers can be used in the opened file. |

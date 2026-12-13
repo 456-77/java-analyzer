@@ -94,6 +94,60 @@ pub struct AttachSourcesResult {
     pub sources: Option<Url>,
 }
 
+/// `java-analyzer/replaceLibraries`：替换服务器拥有的外部库快照（编译好的 Kotlin 类、
+/// 注解处理器输出等）。完整替换：这次没列出的项目不再拥有外部库，空数组表示全部撤回。
+/// 快照在工程重新导入后仍然保留，客户端在服务器重启后重新发一次。
+pub enum ReplaceLibraries {}
+
+impl lsp_types::request::Request for ReplaceLibraries {
+    type Params = ReplaceLibrariesParams;
+    type Result = ReplaceLibrariesResult;
+    const METHOD: &'static str = "java-analyzer/replaceLibraries";
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesParams {
+    #[serde(default)]
+    pub projects: Vec<ReplaceLibrariesProject>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesProject {
+    /// 模块根，或者模块里的任意文件 / 目录
+    pub uri: Url,
+    #[serde(default)]
+    pub libraries: Vec<ReplaceLibrariesLibrary>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesLibrary {
+    /// 绝对路径或 `file:` URI；jar，或者递归包含 class 文件的目录
+    pub path: String,
+    /// 只用于测试代码；省略时为 `false`
+    #[serde(default)]
+    pub test: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceLibrariesResult {
+    /// 外部库集合发生变化的模块数
+    pub changed: u32,
+    /// 对应到模块的项目数
+    pub projects: u32,
+    /// 加入类路径的不同库路径数
+    pub libraries: u32,
+    /// 请求里还不存在的路径（构建产物可能还没生成）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// 不属于任何模块的项目 URI
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<Url>,
+}
+
 /// `java-analyzer/springBeanMarkers`：一个已打开文件里的全部 Spring 注入关系，两个方向一次给出，
 /// 供编辑器画行侧图标（不用每个注入点各发一次 `textDocument/implementation`）。
 pub enum SpringBeanMarkers {}

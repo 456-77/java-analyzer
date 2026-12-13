@@ -1,7 +1,7 @@
-//! class 文件的来源：jar、JDK 的 `ct.sym`、JDK 的 `lib/modules`（jimage）。
+//! class 文件的来源：jar、class 文件目录、JDK 的 `ct.sym`、JDK 的 `lib/modules`（jimage）。
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -254,6 +254,126 @@ impl JarContainer {
             Some(buf)
         })
         .flatten()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// class 文件目录
+// ---------------------------------------------------------------------------
+
+/// 一个目录里的 class 文件，例如 Kotlin 的 `build/classes/kotlin/main`、Maven 的
+/// `target/classes` 或注解处理器的输出目录。目录里的其他文件按资源读取。
+pub struct DirContainer {
+    path: PathBuf,
+}
+
+impl DirContainer {
+    pub fn new(path: PathBuf) -> DirContainer {
+        DirContainer { path }
+    }
+
+    /// `entry`（`a/b/C.class`、`META-INF/x`，开头的 `/` 会被忽略）→ 目录里的相对路径。
+    /// 拒绝 `..` 和空段，不让请求读到目录外面。
+    fn relative_path(entry: &str) -> Option<PathBuf> {
+        let entry = entry.replace('\\', "/");
+        let mut path = PathBuf::new();
+        for part in entry.trim_start_matches('/').split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
+            }
+            path.push(part);
+        }
+        Some(path)
+    }
+
+    fn class_file(&self, binary_name: &str) -> Option<PathBuf> {
+        let mut relative = Self::relative_path(binary_name)?;
+        relative.set_extension("class");
+        Some(self.path.join(relative))
+    }
+}
+
+/// 递归收集 `dir` 下的 class 文件。目录不存在是文档化的正常情况（空目录），返回
+/// `Ok(())`；别的读取 / 遍历错误往上抛，由调用方提示，不能把不完整的扫描当成完整的。
+fn collect_classes(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        // 不跟随目录符号链接：编译输出里几乎不会出现，跟随还可能绕成环
+        if kind.is_dir() {
+            collect_classes(root, &path, out)?;
+            continue;
+        }
+        if !kind.is_file() || path.extension().is_none_or(|ext| ext != "class") {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(name) = relative.to_str() else {
+            continue;
+        };
+        let name = name.replace(std::path::MAIN_SEPARATOR, "/");
+        let Some(name) = name.strip_suffix(".class") else {
+            continue;
+        };
+        if !name.starts_with("META-INF/") && is_indexable_class(name) {
+            out.push(name.to_owned());
+        }
+    }
+    Ok(())
+}
+
+impl ClassContainer for DirContainer {
+    fn display_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn class_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        // 读不完整时仍然返回已经读到的类，但必须提示：快照重发会把没读到的类当成删除
+        if let Err(err) = collect_classes(&self.path, &self.path, &mut names) {
+            tracing::warn!("无法读取目录 {}: {err}", self.path.display());
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+        fs::read(self.class_file(binary_name)?).ok()
+    }
+
+    fn for_each_class(&self, f: &mut dyn FnMut(&str, &[u8])) {
+        for name in self.class_names() {
+            if let Some(bytes) = self.read_class(&name) {
+                f(&name, &bytes);
+            }
+        }
+    }
+
+    fn read_resource(&self, entry: &str) -> Option<Vec<u8>> {
+        fs::read(self.path.join(Self::relative_path(entry)?)).ok()
+    }
+
+    fn modules(&self) -> Vec<ModuleDescriptor> {
+        let Ok(bytes) = fs::read(self.path.join("module-info.class")) else {
+            return Vec::new();
+        };
+        parse_module(&bytes).into_iter().collect()
     }
 }
 
