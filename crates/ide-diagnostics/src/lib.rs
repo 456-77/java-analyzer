@@ -5218,6 +5218,136 @@ class Main {
         );
     }
 
+    /// #590：接收者参数的类型 / 名字要和所在的类（构造器是外层类）一致，静态方法不能有。
+    #[test]
+    fn receiver_parameter_type_and_name_are_checked() {
+        let diags = check(
+            r#"
+class Outer1 { class Inner { Inner(Outer1 Outer1.this, int x) {} } }
+class Outer2 { class Inner { Inner(Inner this, int x) {} } }
+class Outer3 { void m(int this) {} }
+class Outer4 { static void m(Outer4 this) {} }
+class Outer5 { class Inner { void m(Outer5 this) {} } }
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::StaticContext
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (DiagnosticCode::InvalidDeclaration, "Inner"),
+                (DiagnosticCode::InvalidDeclaration, "this"),
+                (DiagnosticCode::InvalidDeclaration, "int"),
+                (DiagnosticCode::StaticContext, "this"),
+                (DiagnosticCode::InvalidDeclaration, "Outer5"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #590：静态嵌套类没有外层实例，构造器的接收者不能用 `Outer.this` 限定。
+    #[test]
+    fn static_nested_constructor_receiver_is_not_an_enclosing_instance() {
+        let diags = check("class O9 { static class S { S(O9 O9.this) {} } }");
+        let found: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::StaticContext
+                )
+            })
+            .map(|(code, text)| (code.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(found, [("static-context", "this")], "{diags:?}");
+    }
+
+    /// #590：合法的接收者参数写法不能被误报。
+    #[test]
+    fn accepts_legal_receiver_parameters() {
+        let diags = check(
+            r#"
+class Outer { class Inner { Inner(Outer Outer.this, int x) {} } }
+class Plain { void m(Plain this) {} }
+class Nested { class Inner { void m(Inner this) {} } }
+interface Iface { default void m(Iface this) {} }
+class Generic<T> {
+    class Inner { Inner(Generic<T> Generic.this) {} }
+    void m(Generic<T> this) {}
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::StaticContext
+                )
+            })
+            .collect();
+        assert!(found.is_empty(), "{diags:?}");
+    }
+
+    /// #590：顶层类的构造器不能有接收者参数（javac: receiver parameter not applicable
+    /// for constructor of top-level class）。
+    #[test]
+    fn top_level_constructor_has_no_receiver_parameter() {
+        let diags = check("class Top { Top(Top this) {} }");
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidDeclaration)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Top this"], "{diags:?}");
+    }
+
+    /// #589：普通局部变量声明上的注解要求 `@Target` 有 `LOCAL_VARIABLE` 或 `TYPE_USE`，
+    /// 只有 `TYPE` 不能放行；局部类声明仍然接受 `TYPE`。
+    #[test]
+    fn local_variable_declaration_rejects_type_only_annotation() {
+        let diags = check(
+            r#"
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Target;
+
+@Target(ElementType.TYPE) @interface TypeOnly {}
+@Target(ElementType.TYPE_USE) @interface UseOnly {}
+@Target(ElementType.LOCAL_VARIABLE) @interface LocalOnly {}
+
+class Main {
+    void f() {
+        @TypeOnly int a = 0;
+        @TypeOnly var b = 0;
+        @TypeOnly int[] c = new int[0];
+        @TypeOnly final int d = 0, e = 0;
+        @UseOnly int ok1 = 0;
+        @LocalOnly int ok2 = 0;
+        @TypeOnly class Local {}
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["TypeOnly", "TypeOnly", "TypeOnly", "TypeOnly"],
+            "{diags:?}"
+        );
+    }
+
     #[test]
     fn annotation_element_value_type_mismatches() {
         let diags = check(
@@ -10997,6 +11127,53 @@ class Outer {
                 .any(|(code, _)| *code == DiagnosticCode::ConstructorPrologue),
             "{diags:?}"
         );
+    }
+
+    /// #591：序言里声明的局部类 / 匿名类体读外层实例字段，也是在构造前捕获正在构造的实例。
+    #[test]
+    fn constructor_prologue_nested_class_captures() {
+        let diags = check(
+            r#"
+class A { A(int x) {} }
+class B1 extends A { int f; B1() { Object o = new Object() { int g = f; }; super(1); } }
+class B2 extends A { int f; B2() { Object o = new Object() { void m() { f++; } }; super(1); } }
+class B3 extends A { int f; B3() { Object o = new Object() { void m() { B3.this.f++; } }; super(1); } }
+class B4 extends A { int f; B4() { class L { void g() { f++; } } Object o = new L(); super(1); } }
+class B5 extends A { int f; B5() { class L { int g = f; } Object o = new L(); super(1); } }
+class B6 extends A { int f; B6() { class L { int g() { Runnable r = () -> f++; } } Object o = new L(); super(1); } }
+class B7 extends A { int f; B7() { class L { int g() { return B7.this.f; } } Object o = new L(); super(1); } }
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["f", "f", "this", "f", "f", "f", "this"],
+            "{diags:?}"
+        );
+    }
+
+    /// #591：嵌套类自己的成员、局部变量和静态成员，以及嵌套类的 `this` 都不算引用正在
+    /// 构造的实例。
+    #[test]
+    fn constructor_prologue_nested_class_legal_shapes() {
+        let diags = check(
+            r#"
+class A { A(int x) {} }
+class C1 extends A { int f; C1() { class L { int f; int g() { return f; } } Object o = new L(); super(1); } }
+class C2 extends A { int f; C2() { class L { void g() { int f = 0; Runnable r = () -> System.out.println(f); } } Object o = new L(); super(1); } }
+class C3 extends A { int f; C3() { Object o = new Object() { int g = this.hashCode(); }; super(1); } }
+class C4 extends A { static int s; C4() { class L { int g() { return s; } } Object o = new L(); super(1); } }
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .collect();
+        assert!(found.is_empty(), "{diags:?}");
     }
 
     /// `Current.this` 引用正在构造的实例；`Outer.this` 指外层实例，合法。

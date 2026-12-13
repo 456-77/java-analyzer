@@ -5843,7 +5843,7 @@ fn constructor_prologue(
         return;
     };
     for stmt in &statements[..idx] {
-        walk_prologue(db, class, result, out, stmt.syntax(), false);
+        walk_prologue(db, class, result, out, stmt.syntax(), false, false);
     }
     // 显式调用的实参也在序言里：`super(f)` 读字段同样非法，`super((f = 1))` 可以赋值
     let Some(ast::Stmt::ExprStmt(call_stmt)) = statements.get(idx) else {
@@ -5853,13 +5853,15 @@ fn constructor_prologue(
         return;
     };
     if let Some(args) = call.arg_list() {
-        walk_prologue(db, class, result, out, args.syntax(), false);
+        walk_prologue(db, class, result, out, args.syntax(), false, false);
     }
 }
 
 /// 遍历序言里的一个节点，检查对正在构造的实例的引用。
 ///
-/// 嵌套类 / 匿名类有自己的实例，跳过；lambda 不隔开 `this`，继续走（捕获实例成员同样非法）。
+/// lambda 不隔开 `this`，继续走（捕获实例成员同样非法）。局部类 / 匿名类有自己的实例，
+/// 里面的 `this` / `super` 不是正在构造的实例，但读外层实例成员仍然是在构造前捕获它，
+/// 继续按简单名检查（[`in_class`]）。
 fn walk_prologue(
     db: &dyn Db,
     class: ClassId,
@@ -5867,14 +5869,19 @@ fn walk_prologue(
     out: &mut Vec<Diagnostic>,
     node: &SyntaxNode,
     in_lambda: bool,
+    in_class: bool,
 ) {
     match node.kind() {
-        // 嵌套类 / 匿名类有自己的实例：里面的 this 不是正在构造的实例，外层实例也已经可用
-        SyntaxKind::CLASS_BODY => (),
+        // 局部类 / 匿名类的类体：实例成员仍可能引用正在构造的外层实例
+        SyntaxKind::CLASS_BODY => {
+            for child in node.children() {
+                walk_prologue(db, class, result, out, &child, in_lambda, true);
+            }
+        }
         // lambda 不隔开 this：lambda 体里引用实例成员同样捕获正在构造的实例
         SyntaxKind::LAMBDA_EXPR => {
             for child in node.children() {
-                walk_prologue(db, class, result, out, &child, true);
+                walk_prologue(db, class, result, out, &child, true, in_class);
             }
         }
         SyntaxKind::ASSIGN_EXPR => {
@@ -5883,28 +5890,44 @@ fn walk_prologue(
                 .as_ref()
                 .and_then(|a| a.op_token())
                 .is_some_and(|op| op.kind() == SyntaxKind::EQ);
-            if plain && !in_lambda {
+            // 给正在构造的类的字段赋值只在构造器自己的（非嵌套类）序言里合法
+            if plain && !in_lambda && !in_class {
                 if let Some(lhs) = assign.and_then(|a| a.lhs()) {
                     if prologue_field_assignment(db, class, result, out, lhs.syntax()) {
                         // 目标是允许的字段赋值：只检查右边
                         if let Some(rhs) = ast::AssignExpr::cast(node.clone()).and_then(|a| a.rhs())
                         {
-                            walk_prologue(db, class, result, out, rhs.syntax(), in_lambda);
+                            walk_prologue(
+                                db,
+                                class,
+                                result,
+                                out,
+                                rhs.syntax(),
+                                in_lambda,
+                                in_class,
+                            );
                         }
                         return;
                     }
                 }
             }
             for child in node.children() {
-                walk_prologue(db, class, result, out, &child, in_lambda);
+                walk_prologue(db, class, result, out, &child, in_lambda, in_class);
             }
         }
         SyntaxKind::THIS_EXPR => {
             if let Some(this) = ast::ThisExpr::cast(node.clone()) {
-                check_prologue_this(class, result, out, &this, in_lambda);
+                // 嵌套类里的 `this` 是嵌套类实例；限定的 `Class.this` 仍要看限定符
+                if !(in_class && this.qualifier().is_none()) {
+                    check_prologue_this(class, result, out, &this, in_lambda && !in_class);
+                }
             }
         }
         SyntaxKind::SUPER_EXPR => {
+            // 嵌套类里的 `super` 是嵌套类自己的父类型
+            if in_class {
+                return;
+            }
             let qualified =
                 ast::SuperExpr::cast(node.clone()).is_some_and(|sup| sup.qualifier().is_some());
             // 不带限定的 super 在 lambda 之外已经由 early_references 报
@@ -5921,10 +5944,12 @@ fn walk_prologue(
             let access = ast::FieldAccess::cast(node.clone());
             match access.as_ref().and_then(|a| a.receiver()) {
                 Some(ast::Expr::ThisExpr(this)) => {
-                    check_prologue_this(class, result, out, &this, in_lambda)
+                    if !(in_class && this.qualifier().is_none()) {
+                        check_prologue_this(class, result, out, &this, in_lambda && !in_class)
+                    }
                 }
                 Some(ast::Expr::SuperExpr(sup)) => {
-                    if sup.qualifier().is_some() || in_lambda {
+                    if !in_class && (sup.qualifier().is_some() || in_lambda) {
                         if let Some(token) = node
                             .children_with_tokens()
                             .find(|token| token.kind() == SyntaxKind::SUPER_KW)
@@ -5934,9 +5959,15 @@ fn walk_prologue(
                     }
                 }
                 // 别的对象的字段可以读，只检查接收者
-                Some(receiver) => {
-                    walk_prologue(db, class, result, out, receiver.syntax(), in_lambda)
-                }
+                Some(receiver) => walk_prologue(
+                    db,
+                    class,
+                    result,
+                    out,
+                    receiver.syntax(),
+                    in_lambda,
+                    in_class,
+                ),
                 None => {}
             }
         }
@@ -5944,10 +5975,12 @@ fn walk_prologue(
             let call = ast::MethodCall::cast(node.clone());
             match call.as_ref().and_then(|c| c.receiver()) {
                 Some(ast::Expr::ThisExpr(this)) => {
-                    check_prologue_this(class, result, out, &this, in_lambda)
+                    if !(in_class && this.qualifier().is_none()) {
+                        check_prologue_this(class, result, out, &this, in_lambda && !in_class)
+                    }
                 }
                 Some(ast::Expr::SuperExpr(sup)) => {
-                    if sup.qualifier().is_some() || in_lambda {
+                    if !in_class && (sup.qualifier().is_some() || in_lambda) {
                         if let Some(token) = node
                             .children_with_tokens()
                             .find(|token| token.kind() == SyntaxKind::SUPER_KW)
@@ -5956,9 +5989,15 @@ fn walk_prologue(
                         }
                     }
                 }
-                Some(receiver) => {
-                    walk_prologue(db, class, result, out, receiver.syntax(), in_lambda)
-                }
+                Some(receiver) => walk_prologue(
+                    db,
+                    class,
+                    result,
+                    out,
+                    receiver.syntax(),
+                    in_lambda,
+                    in_class,
+                ),
                 // 不带接收者的调用：简单名，按隐式 this 检查
                 None => {
                     if let Some(name) = call.as_ref().and_then(|c| c.name_ref()) {
@@ -5968,7 +6007,7 @@ fn walk_prologue(
             }
             // 实参里的引用也要检查
             if let Some(args) = call.and_then(|c| c.arg_list()) {
-                walk_prologue(db, class, result, out, args.syntax(), in_lambda);
+                walk_prologue(db, class, result, out, args.syntax(), in_lambda, in_class);
             }
         }
         SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL => {
@@ -5976,7 +6015,7 @@ fn walk_prologue(
             if let Some(args) =
                 ast::ExplicitConstructorCall::cast(node.clone()).and_then(|call| call.arg_list())
             {
-                walk_prologue(db, class, result, out, args.syntax(), in_lambda);
+                walk_prologue(db, class, result, out, args.syntax(), in_lambda, in_class);
             }
         }
         SyntaxKind::NAME_REF => {
@@ -5989,7 +6028,7 @@ fn walk_prologue(
         }
         _ => {
             for child in node.children() {
-                walk_prologue(db, class, result, out, &child, in_lambda);
+                walk_prologue(db, class, result, out, &child, in_lambda, in_class);
             }
         }
     }

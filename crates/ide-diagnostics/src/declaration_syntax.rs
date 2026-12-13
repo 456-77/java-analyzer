@@ -1,7 +1,10 @@
 //! 声明上 javac 在语法分析或进入类时就拒绝、分析器的语法树照样接受的写法：重复的修饰符、没有返回
 //! 类型的方法（名字和所在类型不同的“构造器”）、方法和记录头参数表末尾多余的逗号、不在最后的变长
-//! 参数，以及类里既没有方法体也不是 abstract / native 的方法、有方法体的 native 方法。
+//! 参数、接收者参数的类型或名字和所在的类不一致，以及类里既没有方法体也不是 abstract / native
+//! 的方法、有方法体的 native 方法。
 
+use base_db::Db;
+use hir::{class_header, outer_class, ClassId};
 use rustc_hash::FxHashSet;
 use syntax::{
     ast::{self, AstNode},
@@ -75,6 +78,144 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                             "变长参数必须是最后一个参数",
                             "varargs parameter must be the last parameter"
                         ),
+                    );
+                }
+            }
+            SyntaxKind::PARAM => {
+                // 接收者参数 `Type this` / `Type Name.this`（JLS 8.4.1、8.8.1）
+                let Some(this_token) = node
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .find(|t| t.kind() == SyntaxKind::THIS_KW)
+                else {
+                    continue;
+                };
+                let Some(member) = node
+                    .parent()
+                    .filter(|p| p.kind() == SyntaxKind::PARAM_LIST)
+                    .and_then(|list| list.parent())
+                    .filter(|p| {
+                        matches!(
+                            p.kind(),
+                            SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+                        )
+                    })
+                else {
+                    continue;
+                };
+                let Some(param) = ast::Param::cast(node.clone()) else {
+                    continue;
+                };
+                let Some(class) = view.sema.enclosing_class(view.file, &node) else {
+                    continue;
+                };
+                let db = view.db;
+                let is_constructor = member.kind() == SyntaxKind::CONSTRUCTOR_DECL;
+                // 静态方法不能有接收者参数：javac 报 `this` 不能在静态上下文里引用
+                let static_member = member
+                    .children()
+                    .find_map(ast::ModifierList::cast)
+                    .is_some_and(|list| list.has(SyntaxKind::STATIC_KW));
+                if static_member {
+                    push(
+                        this_token.text_range(),
+                        DiagnosticCode::StaticContext,
+                        base_db::tr!(
+                            "静态上下文里不能引用 `this`",
+                            "non-static variable this cannot be referenced from a static context"
+                        ),
+                    );
+                    continue;
+                }
+                // 构造器的接收者是外层类；顶层类的构造器不能有接收者参数
+                let expected_class = if is_constructor {
+                    match hir::outer_class(db, class) {
+                        Some(outer) => outer,
+                        None => {
+                            push(
+                                node.text_range(),
+                                DiagnosticCode::InvalidDeclaration,
+                                base_db::tr!(
+                                    "顶层类的构造器不能有接收者参数",
+                                    "receiver parameter not applicable for constructor of top-level class"
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    class
+                };
+                let expected = hir::this_ty(db, expected_class);
+                let actual = param
+                    .ty()
+                    .map(|ty| view.sema.resolve_type(view.file, &ty))
+                    .unwrap_or(hir::Ty::Unknown);
+                // 类型没解析出来时报不了“不一致”，交给 unresolved-type
+                if !actual.contains_unknown() && !receiver_type_matches(&actual, &expected) {
+                    push(
+                        param
+                            .ty()
+                            .map_or_else(|| node.text_range(), |ty| ty.syntax().text_range()),
+                        DiagnosticCode::InvalidDeclaration,
+                        if is_constructor {
+                            base_db::tr!(
+                                "接收者类型和外层类不一致",
+                                "the receiver type does not match the enclosing outer class type"
+                            )
+                        } else {
+                            base_db::tr!(
+                                "接收者类型和所在类不一致",
+                                "the receiver type does not match the enclosing class type"
+                            )
+                        },
+                    );
+                }
+                let expected_name =
+                    hir::class_header(db, expected_class).map(|data| data.name.clone());
+                let qualifier = node
+                    .children()
+                    .find(|child| child.kind() == SyntaxKind::NAME_REF);
+                // 静态嵌套类没有外层实例：`S(O9 O9.this)` 里的 `O9.this` 在静态上下文里
+                let lacks_outer_instance = qualifier.as_ref().is_some_and(|qualifier| {
+                    qualifier_lacks_enclosing_instance(db, class, &qualifier.text().to_string())
+                });
+                if lacks_outer_instance {
+                    push(
+                        this_token.text_range(),
+                        DiagnosticCode::StaticContext,
+                        base_db::tr!(
+                            "静态上下文里不能引用 `this`",
+                            "non-static variable this cannot be referenced from a static context"
+                        ),
+                    );
+                }
+                let name_mismatch = !lacks_outer_instance
+                    && expected_name.is_some_and(|name| {
+                        let found = qualifier.as_ref().map(|q| q.text().to_string());
+                        if is_constructor {
+                            // 内部类的构造器必须写成 `Outer Outer.this`
+                            found.as_deref() != Some(name.as_str())
+                        } else {
+                            // 方法可以只写 `this`；写了限定名就要和所在类同名
+                            found.is_some_and(|found| found != name)
+                        }
+                    });
+                if name_mismatch {
+                    push(
+                        qualifier.map_or_else(|| this_token.text_range(), |q| q.text_range()),
+                        DiagnosticCode::InvalidDeclaration,
+                        if is_constructor {
+                            base_db::tr!(
+                                "接收者名字和外层类不一致",
+                                "the receiver name does not match the enclosing outer class type"
+                            )
+                        } else {
+                            base_db::tr!(
+                                "接收者名字和所在类不一致",
+                                "the receiver name does not match the enclosing class type"
+                            )
+                        },
                     );
                 }
             }
@@ -154,6 +295,39 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
             _ => {}
         }
     }
+}
+
+/// 限定名是不是指向一个在静态上下文里拿不到实例的外层类（`static class S` 里的 `O.this`）。
+fn qualifier_lacks_enclosing_instance(db: &dyn Db, class: ClassId, name: &str) -> bool {
+    let mut current = Some(class);
+    let mut crossed_static = false;
+    while let Some(site) = current {
+        let Some(data) = class_header(db, site) else {
+            return false;
+        };
+        if site != class && data.name == name {
+            return crossed_static;
+        }
+        // 从静态类往外走的时候没有外层实例
+        if data.flags.is_static() {
+            crossed_static = true;
+        }
+        current = outer_class(db, site);
+    }
+    false
+}
+
+/// 接收者类型是否就是声明处的类（自己的类型实参要一致；外层的实参不参与比较）。
+fn receiver_type_matches(actual: &hir::Ty, expected: &hir::Ty) -> bool {
+    let (hir::Ty::Class(actual_class, actual_args), hir::Ty::Class(expected_class, expected_args)) =
+        (actual, expected)
+    else {
+        return actual == expected;
+    };
+    if actual_class != expected_class || actual_args.len() < expected_args.len() {
+        return false;
+    }
+    actual_args[..expected_args.len()] == expected_args[..]
 }
 
 /// 成员所在的类型声明，匿名类是 `new` 表达式或枚举常量。

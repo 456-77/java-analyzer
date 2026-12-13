@@ -82,7 +82,16 @@ fn declaration_site(owner: &SyntaxNode) -> Option<AnnotationSite> {
                 .is_some_and(|p| p.kind() == SyntaxKind::FOR_INIT);
             if for_init {
                 AnnotationSite::new(T::LOCAL_VARIABLE | DECL_TYPE_USE, true)
+            } else if owner.children().any(|c| {
+                matches!(
+                    c.kind(),
+                    SyntaxKind::PRIMITIVE_TYPE | SyntaxKind::CLASS_TYPE | SyntaxKind::ARRAY_TYPE
+                )
+            }) {
+                // 已经写全了类型和声明符：就是局部变量声明，不能再按“可能在建局部类”放过
+                AnnotationSite::new(T::LOCAL_VARIABLE | DECL_TYPE_USE, true)
             } else {
+                // 只有注解、类型还没写：保留 `TYPE`，免得正在写局部类时误报
                 AnnotationSite::new(T::LOCAL_VARIABLE | T::TYPE | DECL_TYPE_USE, false)
             }
         }
@@ -169,6 +178,7 @@ mod tests {
     @Ctor A() {}
     @Void void f(@Param String s) {
         @Local int y = 0;
+        @LocalClass class L {}
         try {} catch (@Catch RuntimeException e) {}
         for (@Each String e : list) {}
         List<@Use String> l;
@@ -200,10 +210,8 @@ mod tests {
                 certain: true
             }
         );
-        assert_eq!(
-            site("Local").accepts,
-            T::LOCAL_VARIABLE | T::TYPE | T::TYPE_USE
-        );
+        assert_eq!(site("Local").accepts, T::LOCAL_VARIABLE | T::TYPE_USE);
+        assert_eq!(site("LocalClass").accepts, T::TYPE | T::TYPE_USE);
         assert_eq!(site("Each").accepts, T::LOCAL_VARIABLE | T::TYPE_USE);
         assert_eq!(site("Catch").accepts, T::PARAMETER | T::TYPE_USE);
         assert_eq!(
