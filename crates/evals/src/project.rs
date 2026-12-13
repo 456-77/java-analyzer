@@ -147,11 +147,17 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
     for (code, count) in &by_code {
         println!("    {code}: {count}");
     }
-    for (message, _) in errors.iter().take(50) {
+    // `JA_EVAL_LIST_ALL=1` 列出全部错误，新旧版本逐条对比时用
+    let shown = if std::env::var_os("JA_EVAL_LIST_ALL").is_some() {
+        errors.len()
+    } else {
+        50
+    };
+    for (message, _) in errors.iter().take(shown) {
         println!("      {message}");
     }
-    if errors.len() > 50 {
-        println!("      ……还有 {} 条", errors.len() - 50);
+    if errors.len() > shown {
+        println!("      ……还有 {} 条", errors.len() - shown);
     }
     Ok(errors.len() <= max_errors)
 }
