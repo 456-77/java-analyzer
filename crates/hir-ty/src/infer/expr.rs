@@ -2528,9 +2528,9 @@ impl InferCtx<'_> {
                 if expected.is_none() && ty.contains_unknown() {
                     let receiver = used_as_receiver(call);
                     if receiver || self.without_target(call.syntax()) {
-                        let n_args = call.arg_list().map_or(0, |list| list.args().count());
+                        let constraining = constraining_args(call.arg_list());
                         let standalone =
-                            match resolved.finish_standalone(db, &resolved.sig.ret, n_args) {
+                            match resolved.finish_standalone(db, &resolved.sig.ret, &constraining) {
                                 Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => {
                                     (*bound).clone()
                                 }
@@ -3181,8 +3181,8 @@ impl InferCtx<'_> {
                     }
                 }
                 let ty = if standalone && expected.is_none() {
-                    let n_args = args.args().count();
-                    resolved.finish_standalone(db, &generic, n_args)
+                    let constraining = constraining_args(Some(args.clone()));
+                    resolved.finish_standalone(db, &generic, &constraining)
                 } else {
                     resolved.finish_ty(db, &generic, expected)
                 };
@@ -7794,4 +7794,17 @@ fn method_ref_types_versioned(db: &dyn base_db::Db, receiver: &Ty, target: Optio
         .into_iter()
         .chain(target.cloned())
         .any(|ty| matches!(ty, Ty::Class(c, _) if hir_def::has_versioned_copy(db, c)))
+}
+
+/// 每个实参能不能约束泛型方法的类型参数：`null` 字面量不能（`id(null)` 是 `Object`）。
+fn constraining_args(args: Option<ast::ArgList>) -> Vec<bool> {
+    args.map(|list| {
+        list.args()
+            .map(|arg| {
+                !matches!(&arg, ast::Expr::Literal(literal)
+                    if literal.kind() == Some(SyntaxKind::NULL_KW))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }

@@ -581,15 +581,27 @@ impl Call {
     /// 没有目标类型的调用（结果被当作接收者、作为 `var` 的初始值或者不被使用）里，`ty`
     /// 定下来的类型：和 javac 一样，没有约束、只剩上界的类型参数取它声明的上界，没有上界时
     /// 取 `Object`（`List.of()` 是 `List<Object>`，`id(null)` 是 `Object`，`new ArrayList<>()`
-    /// 是 `ArrayList<Object>`）。`null` 实参不给类型参数任何约束，和形参里没出现一样处理。
-    pub fn finish_standalone(&self, db: &dyn Db, ty: &Ty, _n_args: usize) -> Ty {
+    /// 是 `ArrayList<Object>`）。`constraining[i]` 说第 i 个实参能不能约束类型参数：`null`
+    /// 实参不给任何约束，和形参里没出现一样处理；其余实参（比如还没定下来的 lambda）对应的
+    /// 类型参数留给后面的推断。
+    pub fn finish_standalone(&self, db: &dyn Db, ty: &Ty, constraining: &[bool]) -> Ty {
         let mut inference = self.inference.clone();
         inference.incorporate_bounds(db, &self.receiver_subst);
         let mut bindings = inference.bindings;
+        let formals: Vec<Ty> = constraining
+            .iter()
+            .enumerate()
+            .filter(|(_, constraining)| **constraining)
+            .map(|(idx, _)| raw_param(self, idx))
+            .collect();
         for owner in &self.inference.owners {
             for idx in 0..n_type_params_of(db, *owner, &self.sig) {
                 let id = TypeParamId { owner: *owner, idx };
-                if bindings.contains(id) {
+                if bindings.contains(id)
+                    || formals
+                        .iter()
+                        .any(|formal| formal.mentions_params_where(&|p| p == id))
+                {
                     continue;
                 }
                 let bounds = type_param_bounds(db, id);
