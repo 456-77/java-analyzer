@@ -1354,8 +1354,6 @@ pub fn spring_config_associations(
     })
 }
 
-/// AOP 目标常在别的文件：每个文件只取一次文本和行索引。
-type AopTargetDocs = std::collections::HashMap<FileId, Option<(Url, Doc)>>;
 /// 把分析层的 AOP 目标转成 LSP 位置，按 order / URI / 范围排序后去重。
 /// `springAopMarkers`（`toAdvice`）和 `springAopAdvised` 共用。
 fn aop_targets(
