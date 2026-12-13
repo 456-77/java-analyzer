@@ -15,7 +15,7 @@ class Main {
     Map.Entry<String, Integer> ok2;
     Main.Inner ok3;
     java.util.Map.Entry<String, String> ok4;
-    /*@root_missing*/unknown.pkg.Thing missingRoot;
+    unknown./*@root_missing*/pkg.Thing missingRoot;
     ArrayList<String> ok6;
 
     void run() {

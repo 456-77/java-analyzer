@@ -2744,10 +2744,9 @@ fn names_non_constant(
             if field_flags(db, *field).is_some_and(|flags| !flags.is_final()) {
                 return true;
             }
-            // class 文件里的 final 字段没有 `ConstantValue` 就不是常量变量。源码里的 final
-            // 字段求不出值时不下结论（求值器不认识的写法不等于不是常量）。
-            hir::class_source_file(db, field.class).is_none()
-                && hir::field_constant(db, *field).is_none()
+            // 常量变量要么是 class 文件里带 `ConstantValue` 的 final 字段，要么是源码里能求出
+            // 值的 final 字段。只看 `final` 不够：`static final int X = 初始化方法()` 不是常量。
+            hir::field_constant(db, *field).is_none()
         }
         Some(Resolution::Local(local)) => {
             let data = result.local(*local);

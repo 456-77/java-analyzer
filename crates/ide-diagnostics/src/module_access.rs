@@ -46,16 +46,26 @@ fn named_module(db: &dyn Db, graph: &ModuleGraph, module: ModuleId) -> Option<Sm
 }
 
 /// 文件确定在匿名模块里：它在某个工程模块的主源码根下，而这个工程模块没有
-/// `module-info.java`。测试源码根、库文件等说不准的情况返回 `false`。
+/// `module-info.java`；或者它不在任何源码根下，而工作区里根本没有 `module-info.java`。
+/// 测试源码根、库文件等说不准的情况返回 `false`。
 pub(crate) fn in_unnamed_module(db: &dyn Db, file: SourceFile) -> bool {
-    let Some(module) = main_module_of(db, file) else {
+    let Some(entry) = base_db::file_entry(db, file.file_id(db)) else {
         return false;
     };
     let graph = hir::module_graph(db);
-    let has_module_info = graph.iter().any(|info| {
-        info.source
-            .is_some_and(|source| main_module_of(db, source) == Some(module))
-    });
+    let has_module_info = match entry.kind {
+        FileKind::Workspace {
+            module: Some(module),
+            root: SourceRootKind::Main,
+        } => graph.iter().any(|info| {
+            info.source
+                .is_some_and(|source| main_module_of(db, source) == Some(module))
+        }),
+        FileKind::Workspace { module: None, .. } => {
+            graph.iter().any(|info| info.source.is_some())
+        }
+        _ => return false,
+    };
     !has_module_info
 }
 
