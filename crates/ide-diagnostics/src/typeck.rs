@@ -5309,6 +5309,27 @@ fn inner_superclass_enclosing_instance(
     if qualifier_class != required || has_enclosing_instance(db, class, required) {
         return;
     }
+    // 只有隐式的或不带限定的 `super(...)` 需要外层实例：每个构造器都用 `o.super(...)`
+    // 或 `this(...)` 时没有问题
+    let unqualified_super = |ctor: &ast::ConstructorDecl| {
+        match ctor.body().and_then(|block| first_explicit_call(&block)) {
+            None => true,
+            Some(call) => {
+                call.is_super()
+                    && call
+                        .target()
+                        .is_some_and(|target| target.syntax().text() == "super")
+            }
+        }
+    };
+    let mut ctors = decl
+        .body()
+        .into_iter()
+        .flat_map(|body| body.syntax().children().filter_map(ast::ConstructorDecl::cast).collect::<Vec<_>>())
+        .peekable();
+    if ctors.peek().is_some() && !ctors.any(|ctor| unqualified_super(&ctor)) {
+        return;
+    }
     let written = class_ty.syntax().text().to_string();
     out.push(error(
         ty.syntax().text_range(),
