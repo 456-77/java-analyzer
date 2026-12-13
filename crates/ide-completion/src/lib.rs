@@ -221,6 +221,12 @@ pub fn completions(
         ContextKind::JavadocMember { ty } => javadoc::javadoc_members(&mut acc, &ctx, ty),
     }
 
+    // 光标前是完整的引用类型表达式时（`task instanceo|`、`task ins|`），`instanceof` 也是
+    // 合法的关键字。`.` 之后（成员访问）和基本类型后面不给。
+    if ctx.preceding_expr_ty().is_some_and(|ty| ty.is_reference()) {
+        acc.add_keyword(&ctx, "instanceof");
+    }
+
     let mut items = acc.items;
     // 类型位置上，类型按它在本文件里被写成类型的次数排序（只当静态调用限定符用的类，
     // 比如 `Math.max(...)` 里的 `Math`，在声明的类型位置上很少出现）

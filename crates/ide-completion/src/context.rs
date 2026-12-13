@@ -955,6 +955,27 @@ impl<'a> CompletionContext<'a> {
         (!ty.is_unknown() && ty != Ty::Void).then_some(ty)
     }
 
+    /// 光标前紧挨着的完整表达式的类型。
+    ///
+    /// 光标处的代码通常是残缺的：`if (task instanceo| CheckTask)` 会解析成 `task` 表达式
+    /// 加 `instanceo CheckTask` 局部变量声明，只看假树会以为这里是类型位置。原树里
+    /// `task` 仍然是表达式：从光标前的 token 往回找以它结尾的表达式并取类型，就能判断
+    /// 这里能不能写 `instanceof`。
+    pub(crate) fn preceding_expr_ty(&self) -> Option<Ty> {
+        let token =
+            syntax::algo::non_trivia_token_before(&self.original_root, self.source_range.start())?;
+        // `.` / `::` 之后是成员访问或方法引用，不是完整的表达式
+        if matches!(token.kind(), SyntaxKind::DOT | SyntaxKind::COLON_COLON) {
+            return None;
+        }
+        let end = token.text_range().end();
+        let expr = token.parent_ancestors().find_map(|node| {
+            let expr = ast::Expr::cast(node)?;
+            (expr.syntax().text_range().end() == end).then_some(expr)
+        })?;
+        self.sema.type_of_expr(self.file, &expr)
+    }
+
     /// 由内到外的各层类（光标在局部类 / 匿名类里时从它们开始）。
     pub(crate) fn enclosing_classes(&self) -> Vec<ClassId> {
         let mut res = Vec::new();

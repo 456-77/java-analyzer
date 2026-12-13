@@ -19,11 +19,72 @@ fn labels(items: &[CompletionItem]) -> Vec<&str> {
     items.iter().map(|item| item.label.as_str()).collect()
 }
 
+fn has_keyword(items: &[CompletionItem], keyword: &str) -> bool {
+    items
+        .iter()
+        .any(|item| item.label == keyword && item.kind == CompletionItemKind::Keyword)
+}
+
 fn find<'a>(items: &'a [CompletionItem], label: &str) -> &'a CompletionItem {
     items
         .iter()
         .find(|item| item.label == label)
         .unwrap_or_else(|| panic!("没有候选 `{label}`，实际: {:?}", labels(items)))
+}
+
+/// 条件里完整写出了一个引用类型的表达式之后（`task instanceo`、`task ins`），
+/// `instanceof` 是关键字候选；右操作数的类型写没写都一样。
+#[test]
+fn instanceof_keyword_after_reference_expression() {
+    for condition in [
+        // 完整前缀
+        "task instanceo$0 CheckTask",
+        // 短前缀
+        "task ins$0 CheckTask",
+        // 还没有右操作数的类型
+        "task instanceo$0",
+        // 嵌套条件
+        "task != null && task instanceo$0 CheckTask",
+    ] {
+        let items = complete(&format!(
+            "class CheckTask {{}}\nclass Main {{\n    void f(Object task) {{\n        if ({condition}) {{}}\n    }}\n}}\n"
+        ));
+        assert!(
+            has_keyword(&items, "instanceof"),
+            "{condition}: {:?}",
+            labels(&items)
+        );
+    }
+}
+
+/// `task.ins|`：成员访问之后不给 `instanceof`。
+#[test]
+fn instanceof_keyword_not_after_member_access() {
+    let items = complete(
+        r#"
+class Main {
+    void f(Object task) {
+        task.ins$0
+    }
+}
+"#,
+    );
+    assert!(!has_keyword(&items, "instanceof"), "{:?}", labels(&items));
+}
+
+/// 基本类型后面不能写 `instanceof`（模式匹配之外的写法 javac 不接受）。
+#[test]
+fn instanceof_keyword_not_after_primitive() {
+    let items = complete(
+        r#"
+class Main {
+    void f(int count) {
+        if (count instanceo$0) {}
+    }
+}
+"#,
+    );
+    assert!(!has_keyword(&items, "instanceof"), "{:?}", labels(&items));
 }
 
 #[test]
