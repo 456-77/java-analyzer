@@ -4559,6 +4559,9 @@ fn switch_patterns_cover(
                         sub_rows.push(row[1..].to_vec());
                     }
                 }
+                // 记录类是 final 的，能枚举；枚举不出叶子的类（`Object`、非 sealed 的接口）
+                // 不可能被一个记录模式覆盖
+                CoveragePattern::Record(..) if matches!(ty, Ty::Class(..)) => {}
                 CoveragePattern::Record(..) => return None,
             }
         }
@@ -4666,6 +4669,84 @@ fn enum_covered(db: &dyn Db, class: ClassId, constants: &[String]) -> bool {
 enum NestedCoverage {
     Any,
     Type(Ty),
+}
+
+/// 记录模式是否无条件匹配它的类型：每个子模式都是 `var` / 不带类型限制的绑定，这里只认
+/// "子模式的类型正好是组件的声明类型"这一种，其它情形按不确定处理。
+fn record_pattern_is_total(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    pattern: &ast::RecordPattern,
+) -> Option<bool> {
+    let ty = sema.resolve_type(file, &pattern.ty()?);
+    let Ty::Class(class, _) = &ty else {
+        return None;
+    };
+    let data = class_data(sema.db, *class)?;
+    let components: Vec<_> = data
+        .fields
+        .iter()
+        .filter(|f| !f.flags.is_static())
+        .collect();
+    let subs: Vec<ast::Pattern> = pattern.patterns().collect();
+    if components.len() != subs.len() {
+        return None;
+    }
+    for (idx, sub) in subs.iter().enumerate() {
+        match sub {
+            ast::Pattern::UnnamedPattern(_) => {}
+            ast::Pattern::TypePattern(type_pattern) => {
+                let written = type_pattern.ty()?;
+                if written.syntax().text() == "var" {
+                    continue;
+                }
+                let sub_ty = sema.resolve_type(file, &written);
+                let component_ty = hir::field_ty(
+                    sema.db,
+                    hir::FieldId {
+                        class: *class,
+                        idx: data
+                            .fields
+                            .iter()
+                            .position(|f| std::ptr::eq(f, components[idx]))?
+                            as u32,
+                    },
+                );
+                if sub_ty.contains_unknown() || component_ty.contains_unknown() {
+                    return None;
+                }
+                // 基本类型的组件：子模式的类型只要是精确转换的目标就无条件匹配（`double x` 对 `int x`）
+                if matches!(sub_ty, Ty::Primitive(_)) || matches!(component_ty, Ty::Primitive(_)) {
+                    match is_unconditional(sema.db, &component_ty, &sub_ty) {
+                        Some(true) => continue,
+                        other => return other,
+                    }
+                }
+                // 子模式的类型不比组件类型宽时可能匹配不上；涉及泛型时不下结论
+                if sub_ty != component_ty && !is_subtype(sema.db, &component_ty, &sub_ty) {
+                    return if is_plain(sema.db, &sub_ty) && is_plain(sema.db, &component_ty) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                }
+            }
+            ast::Pattern::RecordPattern(_) => return None,
+        }
+    }
+    Some(true)
+}
+
+/// 类型里不含类型参数、通配符和未知部分，可以直接比较。
+fn is_plain(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Primitive(_) | Ty::Void => true,
+        Ty::Class(class, args) => {
+            args.is_empty() && class_header(db, *class).is_some_and(|d| d.type_params.is_empty())
+        }
+        Ty::Array(element) => is_plain(db, element),
+        _ => false,
+    }
 }
 
 /// 记录模式的记录类和各分量模式。分量里再嵌套记录模式时返回 `None`（嵌套记录模式的
