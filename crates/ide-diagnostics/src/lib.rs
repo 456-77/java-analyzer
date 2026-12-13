@@ -872,6 +872,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::InvalidPattern,
                 ),
+                InferDiagnosticKind::RecordPatternNotRecord { ty } => (
+                    base_db::tr!(
+                        "解构模式只能用在记录类上，`{ty}` 不是记录类",
+                        "deconstruction patterns can only be applied to records, {ty} is not a record"
+                    ),
+                    DiagnosticCode::InvalidPattern,
+                ),
                 InferDiagnosticKind::NewTypeVariable { ty } => (
                     base_db::tr!(
                         "不能实例化类型变量 `{ty}`：`new` 后面需要类类型",
@@ -14481,6 +14488,217 @@ class Main {
 }
 "#;
         assert_eq!(duplicates(clean), Vec::<String>::new());
+    }
+
+    /// issue #603：解构模式只能用在记录类上，普通类和枚举都不行（嵌套的记录模式里也一样）。
+    #[test]
+    fn record_pattern_type_must_be_record() {
+        let diags = check(
+            r#"
+class NRPoint { }
+class NR1 { boolean m(Object o) { return o instanceof NRPoint(int i); } }
+class NR2 { int m(Object o) { return switch (o) { case NRPoint(int i) -> i; default -> 0; }; } }
+record NRBox(NRPoint p) { }
+class NR3 { boolean m(Object o) { return o instanceof NRBox(NRPoint(int i)); } }
+enum NREnum { A }
+class NR4 { boolean m(Object o) { return o instanceof NREnum(var x); } }
+"#,
+        );
+        let invalid: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidPattern)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            ["NRPoint", "NRPoint", "NRPoint", "NREnum"],
+            "{diags:?}"
+        );
+    }
+
+    /// issue #604：参数化的记录模式也要做“安全转换”检查，原始类型、类型变量和通配符
+    /// 捕获都不能直接匹配具体类型实参；安全的参数化模式不能误报。
+    #[test]
+    fn record_pattern_requires_safe_cast() {
+        let diags = check(
+            r#"
+record PRBox<T>(T t) { }
+class PR1 { boolean m(Object o) { return o instanceof PRBox<String>(String s); } }
+class PR2 { boolean m(Object o) { return o instanceof PRBox<String>(var s); } }
+class PR3 { <T> boolean m(T t) { return t instanceof PRBox<T>(var x); } }
+class PR4 { boolean m(PRBox<? extends String> b) { return b instanceof PRBox<String>(String s); } }
+class PR5<T> {
+    boolean m(PRBox<String> b, PRBox<?> w, PRBox<? extends CharSequence> c) {
+        return b instanceof PRBox<String>(String s)
+            || b instanceof PRBox<? extends CharSequence>(CharSequence s)
+            || w instanceof PRBox(var x)
+            || c instanceof PRBox(CharSequence s);
+    }
+}
+record Bounded<T extends Number>(T value) { }
+class PR6 { boolean m(Object o) { return o instanceof Bounded<? extends Number>(var v); } }
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "PRBox<String>",
+                "PRBox<String>",
+                "PRBox<T>",
+                "PRBox<String>"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// issue #606：记录组件是 sealed 类型时，嵌套类型模式（`Root(A _)`）按组件组合
+    /// 覆盖也要算穷尽；只覆盖一个子类型时仍然报未穷尽。
+    #[test]
+    fn nested_type_patterns_in_record_switch_are_exhaustive() {
+        let diags = check(
+            r#"
+sealed interface NE1 permits NE1A, NE1B { }
+record NE1A() implements NE1 { }
+record NE1B() implements NE1 { }
+record NE1Root(NE1 b) { }
+class NE1X { int m(NE1Root r) { return switch (r) { case NE1Root(NE1A _) -> 1; case NE1Root(NE1B _) -> 2; }; } }
+sealed interface NE2 permits NE2A, NE2B { }
+final class NE2A implements NE2 { }
+final class NE2B implements NE2 { }
+record NE2Root(NE2 b) { }
+class NE2X { int m(NE2Root r) { return switch (r) { case NE2Root(NE2A _) -> 1; case NE2Root(NE2B _) -> 2; }; } }
+sealed interface NE3 permits NE3A, NE3B, NE3C { }
+record NE3A() implements NE3 { }
+record NE3B() implements NE3 { }
+record NE3C() implements NE3 { }
+record NE3Root(NE3 b) { }
+class NE3X { int m(NE3Root r) { return switch (r) { case NE3Root(NE3A _) -> 1; case NE3Root(NE3B _) -> 2; case NE3Root(NE3C _) -> 3; }; } }
+sealed interface NE4 permits NE4A, NE4B { }
+record NE4A() implements NE4 { }
+record NE4B() implements NE4 { }
+record NE4Root(NE4 a, NE4 b) { }
+class NE4X { int m(NE4Root r) { return switch (r) { case NE4Root(NE4A _, NE4A _) -> 1; case NE4Root(NE4A _, NE4B _) -> 2; case NE4Root(NE4B _, NE4A _) -> 3; case NE4Root(NE4B _, NE4B _) -> 4; }; } }
+class NE5X { int m(NE1Root r) { return switch (r) { case NE1Root(NE1A _) -> 1; }; } }
+class NE6X { int m(Object o) { return switch (o) { case NE1Root(NE1A _) -> 1; case NE1Root(NE1B _) -> 2; }; } }
+"#,
+        );
+        let non_exhaustive: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(non_exhaustive, ["switch", "switch"], "{diags:?}");
+    }
+
+    /// issue #607：记录模式的分量子模式也会支配后面的标签。
+    #[test]
+    fn nested_record_patterns_are_dominated() {
+        let diags = check(
+            r#"
+record NDObj() { }
+record NDRoot(Object o) { }
+class ND1 { int m(NDRoot r) { return switch (r) { case NDRoot(Object o) -> 1; case NDRoot(NDObj()) -> 2; }; } }
+sealed interface NDB permits NDB1, NDB2 { }
+record NDB1() implements NDB { }
+record NDB2() implements NDB { }
+record NDBRoot(NDB b) { }
+class ND2 { int m(NDBRoot r) { return switch (r) { case NDBRoot(NDB b) -> 1; case NDBRoot(NDB1 _) -> 2; }; } }
+record NDOther() { }
+record NDObject() { }
+record NDRoot2(Object o) { }
+class ND3 { int m(NDRoot2 r) { return switch (r) { case NDRoot2(Object o) -> 1; case NDRoot2(NDOther _) -> 2; }; } }
+class ND4 { int m(NDRoot2 r) { return switch (r) { case NDRoot2(NDObject _) -> 1; case NDRoot2(NDOther _) -> 2; }; } }
+"#,
+        );
+        let dominated: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DominatedCase)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            dominated,
+            ["NDRoot(NDObj())", "NDBRoot(NDB1 _)", "NDRoot2(NDOther _)"],
+            "{diags:?}"
+        );
+    }
+
+    /// issue #608：switch 表达式的结果要和赋值、`yield`、返回、强制转换和条件表达式的
+    /// 目标类型比较。
+    #[test]
+    fn switch_expression_results_are_checked_against_target() {
+        let diags = check(
+            r#"
+class ST1 { int m(int x) { int y = switch (x) { default -> "s"; }; return y; } }
+class ST2 { int m(int x) { int y = switch (x) { default -> { yield "s"; } }; return y; } }
+class ST3 { String m(int x) { return switch (x) { default -> 1; }; } }
+class ST4 { int m(int x) { int y = (switch (x) { default -> "s"; }); return y; } }
+class ST5 { int m(int x) { int y; y = switch (x) { default -> "s"; }; return y; } }
+class ST6 { int m(int x) { return (int) (switch (x) { default -> "s"; }); } }
+class ST7 { int m(int x) { return true ? switch (x) { default -> "s"; } : 0; } }
+class ST8 { int m(int x) { int y = switch (x) { default -> 1; }; return y; } }
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches.len(), 7, "{diags:?}");
+    }
+
+    /// issue #619：条件不是常量表达式的循环可能正常结束，之后的模式变量不算确定匹配；
+    /// 字面量 `true` 的死循环仍然算。
+    #[test]
+    fn non_constant_loop_condition_does_not_match_pattern_variable() {
+        let diags = check(
+            r#"
+class PS1 {
+    static void n(Object o, int x) {
+        if (!(o instanceof String s)) { while (x == 0 || true) { } }
+        s.length();
+    }
+    static void ok(Object o) {
+        if (!(o instanceof String s)) { while (true) { } }
+        s.length();
+    }
+    static void ok2(Object o) {
+        if (!(o instanceof String s)) { for (;;) { } }
+        s.length();
+    }
+}
+"#,
+        );
+        let unresolved: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedName)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unresolved, ["s"], "{diags:?}");
+    }
+
+    /// issue #649：重复的 case 标签在常量折叠之后比较，命名的常量、算术表达式和字符串
+    /// 常量的结果也要参与。
+    #[test]
+    fn duplicate_case_labels_after_constant_folding() {
+        let diags = check(
+            r#"
+class CA { static final int A = 1; void m(int x) { switch (x) { case A: break; case 1: break; } } }
+class CB { void m(int x) { switch (x) { case 1 + 1: break; case 2: break; } } }
+class CC { static final String A = "a"; void m(String x) { switch (x) { case A: break; case "a": break; } } }
+class CD { static final int A = 1; void m(int x) { switch (x) { case A: break; case 2: break; } } }
+"#,
+        );
+        let duplicates: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["1", "2", "\"a\""], "{diags:?}");
     }
 
     /// issue #318：记录模式的规则（JLS 14.30.3）。嵌套模式的个数、组件的类型、

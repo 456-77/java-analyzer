@@ -5057,6 +5057,8 @@ impl InferCtx<'_> {
             | ast::Expr::BinaryExpr(_)
             | ast::Expr::UnaryExpr(_)
             | ast::Expr::ArrayCreationExpr(_) => true,
+            // switch 表达式各分支的结果独立推断，类型不依赖目标类型
+            ast::Expr::SwitchExpr(_) => true,
             ast::Expr::ParenExpr(paren) => {
                 paren.expr().is_some_and(|e| self.has_target_free_type(&e))
             }
@@ -6040,6 +6042,97 @@ impl InferCtx<'_> {
                 false
             }
             _ => true,
+        }
+    }
+
+    /// 记录模式（`o instanceof Box<String>(...)`）的类型也要求是安全转换（JLS 14.30.3）。
+    /// 目标类型不可具体化（带具体类型实参）时，只有源类型能证明类型实参对得上才算检查过；
+    /// 原始类型、类型变量、通配符捕获等都会让转换变成未经检查的。
+    pub(super) fn check_record_pattern_castable(&mut self, range: TextRange, from: &Ty, to: &Ty) {
+        if self.suppress_unresolved || from.contains_unknown() || to.contains_unknown() {
+            return;
+        }
+        // 转换根本不可能时 `check_castable` 已经报过，不再报未经检查
+        if self.cast_is_impossible(from, to) {
+            return;
+        }
+        let Ty::Class(to_class, to_args) = to else {
+            return;
+        };
+        if !self.hierarchy_is_reliable(*to_class) {
+            return;
+        }
+        let db = self.db;
+        // `?` / `? extends Object` 和无界通配符等价；`? extends B` 里的 `B` 正好是类型
+        // 参数声明的上界时也一样（`Bounded<T extends Number>` 对 `Bounded<? extends Number>`）。
+        let is_unbounded = |idx: usize, arg: &Ty| match arg {
+            Ty::Wildcard(Wildcard::Unbounded) => true,
+            Ty::Wildcard(Wildcard::Extends(bound)) => {
+                bound
+                    .as_class()
+                    .is_some_and(|class| class.binary_name(db) == "java/lang/Object")
+                    || type_param_bounds(
+                        db,
+                        hir_def::TypeParamId {
+                            owner: GenericOwner::Class(*to_class),
+                            idx: idx as u32,
+                        },
+                    )
+                    .iter()
+                    .any(|declared| declared == &**bound)
+            }
+            _ => false,
+        };
+        if to_args.is_empty()
+            || to_args
+                .iter()
+                .enumerate()
+                .all(|(idx, arg)| is_unbounded(idx, arg))
+        {
+            return;
+        }
+        let unchecked = match from {
+            // 类型变量：上界已经能证明是目标的子类型时是检查过的（`T extends Box<String>`）
+            Ty::TypeParam(_) => !is_subtype(db, from, to),
+            Ty::Class(from_class, from_args) => {
+                if !self.hierarchy_is_reliable(*from_class) {
+                    return;
+                }
+                if is_subtype(db, from, to) {
+                    // 继承链上经过原始类型时，类型实参是擦除后的，运行时检查不了
+                    crate::subtype::involves_raw(db, from)
+                } else if from_class.binary_name(db) == "java/lang/Object" {
+                    true
+                } else if is_subtype(db, to, from) {
+                    // 向下转换：把目标类型投影到源类型的类上，比较投影后的类型实参。
+                    // 源类型的实参是通配符、或者和目标实参不同时是未经检查的
+                    let Some(Ty::Class(_, projected)) =
+                        crate::subtype::find_super_keeping_raw(db, to, *from_class)
+                    else {
+                        return;
+                    };
+                    if projected.len() != from_args.len() {
+                        return;
+                    }
+                    !from_args
+                        .iter()
+                        .zip(projected.iter())
+                        .all(|(source, target)| cast_arg_checked(db, source, target))
+                } else {
+                    // 两个类不相干但转换可能（接口和类）：目标带具体类型实参，检查不了
+                    true
+                }
+            }
+            _ => return,
+        };
+        if unchecked {
+            self.diagnostic(
+                range,
+                InferDiagnosticKind::InstanceofPatternUnchecked {
+                    from: from.display(self.db),
+                    to: to.display(self.db),
+                },
+            );
         }
     }
 
@@ -7629,6 +7722,27 @@ fn has_object_arg(db: &dyn base_db::Db, ty: &Ty) -> bool {
         Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
             has_object_arg(db, bound)
         }
+        _ => false,
+    }
+}
+
+/// 向下转换里源类型的类型实参能否证明目标类型实参：完全相同，或者源类型是能把目标
+/// 类型实参包含进去的通配符。源类型是 `? extends X` / `? super X` 而目标更具体时不行。
+fn cast_arg_checked(db: &dyn base_db::Db, source: &Ty, target: &Ty) -> bool {
+    if source == target {
+        return true;
+    }
+    match (source, target) {
+        (Ty::Wildcard(Wildcard::Extends(a)), Ty::Wildcard(Wildcard::Extends(b))) => {
+            is_subtype(db, a, b)
+        }
+        (Ty::Wildcard(Wildcard::Super(a)), Ty::Wildcard(Wildcard::Super(b))) => {
+            is_subtype(db, b, a)
+        }
+        (Ty::Wildcard(_), _) => false,
+        (_, Ty::Wildcard(Wildcard::Unbounded)) => true,
+        (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, source, bound),
+        (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, bound, source),
         _ => false,
     }
 }

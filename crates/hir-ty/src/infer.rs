@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use base_db::{Db, SourceFile};
 use hir_def::{
-    class_data, class_decl_file, class_header, file_scope, lower_type, source_map, ClassId,
-    ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId, TypeScope,
+    class_data, class_decl_file, class_header, file_scope, local_class_owner, lower_type,
+    source_map, ClassId, ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId,
+    TypeScope,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -408,6 +409,10 @@ pub enum InferDiagnosticKind {
     RecordPatternArity {
         required: String,
         found: String,
+    },
+    /// 记录模式的类型不是记录类（`o instanceof String(s)`）
+    RecordPatternNotRecord {
+        ty: String,
     },
     /// `new T()`：用类型变量创建实例（JLS 15.9 要求类型是类类型）
     NewTypeVariable {
@@ -1487,9 +1492,10 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断；
+        // lambda、方法引用、条件表达式等的类型取决于上下文，不在这里判断；
         // 括号不改变表达式的类型，看剥掉括号后的那个表达式。一元表达式（`~0`、`-1`）
-        // 的类型也是独立确定的，同样能下结论。
+        // 的类型也是独立确定的，同样能下结论。switch 表达式的结果类型由各分支独立
+        // 推出（见 `infer_value_inner`），也要和赋值 / 返回 / 强转的目标比较。
         // `this` / `Outer.this` 的类型来自声明（JLS 15.8.3、15.8.4），和目标类型无关。
         if !matches!(
             inner,
@@ -1505,6 +1511,7 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::ArrayAccess(_)
                 | ast::Expr::ThisExpr(_)
                 | ast::Expr::SuperExpr(_)
+                | ast::Expr::SwitchExpr(_)
         ) {
             return;
         }
@@ -2712,6 +2719,7 @@ impl<'a> InferCtx<'a> {
                 // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
                 let mut components: Vec<Ty> = Vec::new();
                 let mut is_record = false;
+                let mut not_record = false;
                 if let Ty::Class(class, args) = &record_ty {
                     if let Some(data) = class_data(self.db, *class) {
                         if data.kind == ClassKind::Record {
@@ -2743,6 +2751,8 @@ impl<'a> InferCtx<'a> {
                                     .subst(&subst)
                                 })
                                 .collect();
+                        } else {
+                            not_record = true;
                         }
                     }
                 }
@@ -2766,6 +2776,8 @@ impl<'a> InferCtx<'a> {
                             },
                         );
                     }
+                    // 参数化的记录模式同样不允许未经检查的转换（JLS 14.30.3、5.5）
+                    self.check_record_pattern_castable(type_range, matched, &record_ty);
                     if nested.len() != components.len() {
                         let required = components
                             .iter()
@@ -2782,6 +2794,21 @@ impl<'a> InferCtx<'a> {
                             InferDiagnosticKind::RecordPatternArity { required, found },
                         );
                     }
+                } else if not_record
+                    && !self.suppress_unresolved
+                    // 局部类的解析可能把已经离开作用域的同名类当成候选（`{ class Point {} }`
+                    // 之后的 `Point` 应解析到外层的记录），这种地方不下结论
+                    && !matches!(
+                        &record_ty,
+                        Ty::Class(class, _) if local_class_owner(self.db, *class).is_some()
+                    )
+                {
+                    self.diagnostic(
+                        type_range,
+                        InferDiagnosticKind::RecordPatternNotRecord {
+                            ty: record_ty.display(self.db),
+                        },
+                    );
                 }
                 for (i, sub) in nested.into_iter().enumerate() {
                     let component = components.get(i).cloned().unwrap_or(Ty::Unknown);
