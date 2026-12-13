@@ -384,11 +384,27 @@ fn render_class(db: &dyn Db, id: ClassId, args: &[Ty], qualified: bool, out: &mu
 fn render_class_name(db: &dyn Db, id: ClassId, qualified: bool, out: &mut String) {
     if qualified {
         out.push_str(&id.qualified_name(db));
-    } else {
-        // 成员类显示成 `Map.Entry`
+        return;
+    }
+    // 成员类显示成 `Map.Entry`。按声明的嵌套链拼名字：二进制名里的 `$` 也可能是标识符
+    // 自己的字符（`Foo$Bar` 是顶层类）。
+    let mut names = Vec::new();
+    let mut current = Some(id);
+    while let Some(class) = current {
+        let Some(data) = class_header(db, class) else {
+            names.clear();
+            break;
+        };
+        names.push(data.name.to_string());
+        current = hir_def::outer_class(db, class);
+    }
+    if names.is_empty() {
         let binary = id.binary_name(db);
         let tail = binary.rsplit('/').next().unwrap_or(&binary);
-        out.push_str(&tail.replace('$', "."));
+        out.push_str(tail);
+    } else {
+        names.reverse();
+        out.push_str(&names.join("."));
     }
 }
 

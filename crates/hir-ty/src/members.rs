@@ -64,20 +64,33 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
     None
 }
 
+/// 简单名查字段的结果：唯一定位到一个声明，或者从不同的父类型继承来了同名字段（歧义）。
+pub enum InheritedField {
+    None,
+    One(FieldCandidate),
+    /// 多个声明都继承到了，谁也不隐藏谁（JLS §8.3、§6.5.5.1）。
+    Ambiguous,
+}
+
 /// 类 `receiver` 的类体里用简单名能看到的字段 `name`（JLS §8.3）：自己声明的，或者继承来的。
 ///
 /// 父类型自己声明了同名字段时，它隐藏更上层的同名字段：如果这个声明继承不到（私有的，
 /// 或者包私有而这条路径上有别的包的类），沿这条路径就什么也继承不到，接口常量可以从别的
 /// 路径继承来（`C extends P implements I`，`P` 的私有 `x` 不挡 `I.x`）。拿不到修饰符的照常继承。
-pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
+///
+/// 不同的父类型各带进一个同名字段时 javac 报歧义（`class C extends A implements I`，
+/// 两边都有 `x`），这里把这种情况和"没找到"分开。
+pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> InheritedField {
     let Ty::Class(class, _) = receiver else {
-        return lookup_field(db, receiver, name);
+        return lookup_field(db, receiver, name).map_or(InheritedField::None, InheritedField::One);
     };
     let class = *class;
     // (类型, 路径上的类是否都和 `class` 同包)
     let mut queue: VecDeque<(Ty, bool)> = VecDeque::new();
     queue.push_back((Subst::capture_receiver(db, receiver), true));
     let mut seen: FxHashSet<(ClassId, bool)> = FxHashSet::default();
+    // 找到的声明；同一声明经多条路径到达时只算一个
+    let mut found: Vec<FieldCandidate> = Vec::new();
     while let Some((ty, same_path)) = queue.pop_front() {
         let Ty::Class(current, args) = &ty else {
             continue;
@@ -96,13 +109,14 @@ pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCa
                     hir_def::Visibility::Package => same_path && same_package(db, *current, class),
                     _ => true,
                 });
-            if inherited {
+            if inherited && !found.iter().any(|field| field.id == id) {
                 let subst = Subst::for_member_access(db, *current, args);
-                return Some(FieldCandidate {
+                found.push(FieldCandidate {
                     id,
                     ty: field_ty(db, id).subst(&subst),
                 });
             }
+            // 这个声明（能不能继承到都一样）挡住了它自己的父类型
             continue;
         }
         let same_path = same_path && same_package(db, *current, class);
@@ -111,7 +125,11 @@ pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCa
             queue.push_back((sup.subst(&subst), same_path));
         }
     }
-    None
+    match found.len() {
+        0 => InheritedField::None,
+        1 => InheritedField::One(found.swap_remove(0)),
+        _ => InheritedField::Ambiguous,
+    }
 }
 
 /// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现。

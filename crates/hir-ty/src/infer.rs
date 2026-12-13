@@ -308,6 +308,10 @@ pub enum InferDiagnosticKind {
     AmbiguousImport {
         name: Name,
     },
+    /// 简单名从不同的父类型继承来了同名字段（JLS §8.3、§6.5.5.1）
+    AmbiguousField {
+        name: Name,
+    },
     /// lambda 的形参个数和目标函数式接口的方法对不上
     LambdaArity {
         target: String,

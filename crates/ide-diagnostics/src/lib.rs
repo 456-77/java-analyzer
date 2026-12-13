@@ -105,6 +105,8 @@ pub enum DiagnosticCode {
     AmbiguousCall,
     /// 两条按需静态导入带进不同的同名成员
     AmbiguousImport,
+    /// 简单名从不同的父类型继承来了同名字段
+    AmbiguousField,
     TypeArgOutOfBounds,
     BadOperand,
     DuplicateVariable,
@@ -144,6 +146,8 @@ pub enum DiagnosticCode {
     InvalidRecordConstructor,
     /// `var` 当类型声明的名字、写在不能用 `var` 的类型位置
     IllegalVar,
+    /// 把受限标识符（`yield`）当作普通方法名不加限定地调用
+    RestrictedIdentifier,
     /// lambda 的形参混用省略类型、`var` 和写明类型的写法
     InvalidLambdaParameters,
     SealedSubtype,
@@ -322,6 +326,7 @@ impl DiagnosticCode {
             DiagnosticCode::ArgumentMismatch => "argument-mismatch",
             DiagnosticCode::AmbiguousCall => "ambiguous-call",
             DiagnosticCode::AmbiguousImport => "ambiguous-import",
+            DiagnosticCode::AmbiguousField => "ambiguous-field",
             DiagnosticCode::TypeArgOutOfBounds => "type-arg-out-of-bounds",
             DiagnosticCode::BadOperand => "bad-operand",
             DiagnosticCode::DuplicateVariable => "duplicate-variable",
@@ -346,6 +351,7 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidCompactConstructor => "invalid-compact-constructor",
             DiagnosticCode::InvalidRecordConstructor => "invalid-record-constructor",
             DiagnosticCode::IllegalVar => "illegal-var",
+            DiagnosticCode::RestrictedIdentifier => "restricted-identifier",
             DiagnosticCode::InvalidLambdaParameters => "invalid-lambda-parameters",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
@@ -692,6 +698,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         "reference to {name} is ambiguous"
                     ),
                     DiagnosticCode::AmbiguousImport,
+                ),
+                InferDiagnosticKind::AmbiguousField { name } => (
+                    base_db::tr!(
+                        "引用 {name} 有歧义",
+                        "reference to {name} is ambiguous"
+                    ),
+                    DiagnosticCode::AmbiguousField,
                 ),
                 InferDiagnosticKind::LambdaArity {
                     target,
@@ -2885,6 +2898,53 @@ class F implements K { public void g() { K.super.g(); } }
         assert_eq!(codes, Vec::<(DiagnosticCode, &str)>::new(), "{diags:?}");
     }
 
+    /// #648：`Outer.super.x` 指的是外层类的父类，不能绕过字段隐藏；通过 `T.super.m(...)`
+    /// 的调用照常检查实参；类限定符不是外层类时不解析成员。
+    #[test]
+    fn qualified_super_member_lookup() {
+        let diags = check(
+            r#"
+class QA { int x = 1; }
+class QB extends QA {
+  String x = "b";
+  class Inner { void m() { int v = QB.super.x; } }
+}
+class RA { void foo(int x) {} }
+class RB extends RA {
+  void foo(String s) {}
+  class Inner { void m() { RB.super.foo("x"); } }
+}
+class TA { int foo(int x) { return x; } }
+class TB extends TA {
+  String foo(String s) { return s; }
+  class Inner { void m() { String s = TB.super.foo("x"); } }
+}
+interface IA { default int g(int x) { return x; } }
+interface IB extends IA { default String g(String s) { return s; } }
+class IC implements IB { void m() { IC.super.g(1); } }
+class JC implements IB { void m() { JC.super.g("x"); } }
+"#,
+        );
+        // 字段隐藏：`QB.super.x` 是 QA.x（int），不该报类型不匹配
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, text)| *code == DiagnosticCode::TypeMismatch
+                    && text.contains("QB.super")),
+            "{diags:?}"
+        );
+        let mismatches = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .count();
+        assert_eq!(mismatches, 2, "{diags:?}");
+        let enclosing = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .count();
+        assert_eq!(enclosing, 2, "{diags:?}");
+    }
+
     /// 按路径给 fixture 里的文件指定模块和源码根（没列出的都算模块 0 的 main 源码根），
     /// 让它们分属不同的 javac 编译上下文。
     fn assign_modules(fx: &mut test_fixture::Fixture, roots: &[(&str, u32, SourceRootKind)]) {
@@ -4349,6 +4409,33 @@ class Broken { void v = null; }
         assert_eq!(mismatches, ["null"; 6], "{diags:?}");
     }
 
+    /// #647：`null` 不能转换成基本类型，方法调用和构造器调用的实参也一样；引用类型形参
+    /// （包括包装类和数组）照常接受。
+    #[test]
+    fn null_argument_to_a_primitive_parameter() {
+        let diags = check(
+            r#"
+class NInt { void f(int a) {} void m() { f(null); } }
+class NBool { void f(boolean a) {} void m() { f(null); } }
+class NLong { void f(long a) {} void m() { f(null); } }
+class NChar { void f(char a) {} void m() { f(null); } }
+class NCtor { NCtor(int a) {} void m() { new NCtor(null); } }
+class Valid {
+    void f(Object a) {}
+    void g(Integer a) {}
+    void h(int[] a) {}
+    void m() { f(null); g(null); h(null); }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["f", "f", "f", "f", "NCtor"], "{diags:?}");
+    }
+
     /// 一元 `~` 只接受整型操作数（JLS §15.15.5），结果是一元数值提升后的 int / long。
     /// javac 对 `~1.5`、`~true`、`~"x"` 只报 bad operand，不会再连带报类型不匹配；
     /// `String s = ~0`、`int i = ~0L` 则是赋值类型错误（括号不改变结论）。
@@ -4959,6 +5046,28 @@ class Main {
         assert_eq!(
             expr_types(text, |e| matches!(e, ast::Expr::SwitchExpr(_))),
             ["long", "Main.P", "String", "Integer", "Number"]
+        );
+    }
+
+    /// #651：二进制名里的 `$` 只有表示嵌套类时才显示成 `.`；标识符自己带的 `$`
+    /// （`Foo$Bar`、`$Foo`、`Foo$`）原样保留。
+    #[test]
+    fn dollar_in_type_names_is_not_nesting() {
+        let text = r#"
+class Foo$Bar { }
+class D1 { void m() { Foo$Bar x = new Foo$Bar(); } }
+class A$B$C { }
+class D2 { void m() { A$B$C x = new A$B$C(); } }
+class $Foo { }
+class D3 { void m() { $Foo x = new $Foo(); } }
+class Foo$ { }
+class D4 { void m() { Foo$ x = new Foo$(); } }
+class Outer { static class Inner$X {} }
+class D5 { void m() { Outer.Inner$X x = new Outer.Inner$X(); } }
+"#;
+        assert_eq!(
+            expr_types(text, |e| matches!(e, ast::Expr::NewExpr(_))),
+            ["Foo$Bar", "A$B$C", "$Foo", "Foo$", "Outer.Inner$X"]
         );
     }
 
@@ -9555,6 +9664,77 @@ class TypeAmbiguous { Entry e; }
                 ("TypeAmbiguous", DiagnosticCode::UnresolvedType, "Entry"),
             ]
             .map(|(class, code, name)| { (format!("/app/{class}.java"), code, name.to_owned()) }),
+            "{errors:#?}"
+        );
+    }
+
+    /// #650：简单名从不同的父类型继承来同名字段时是歧义；两条单成员静态导入带进不同声明
+    /// 时也是歧义（JLS §7.5.3）。自己声明的同名字段、同一份声明经两条路径继承都不报。
+    #[test]
+    fn ambiguous_inherited_and_single_import_fields() {
+        let diags = check(
+            r#"
+class FA { int x = 1; }
+interface FI { int x = 2; }
+class FB extends FA implements FI { void m() { System.out.println(x); } }
+interface FC { int y = 1; }
+interface FD { int y = 2; }
+interface FE extends FC, FD { void m(); }
+class FF implements FE { public void m() { System.out.println(y); } }
+interface FG { int z = 1; }
+class FH { int z = 2; }
+class FI2 extends FH implements FG { void m() { System.out.println(z); } }
+class Own extends FA implements FI { int x = 3; void m() { System.out.println(x); } }
+"#,
+        );
+        let ambiguous: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AmbiguousField)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(ambiguous, ["x", "y", "z"], "{diags:?}");
+
+        let errors = errors_in_all_files(
+            r#"
+//- /lib/A.java
+package lib;
+public class A { public static int x = 1; }
+//- /lib/B.java
+package lib;
+public class B { public static int x = 2; }
+//- /lib/Base.java
+package lib;
+public class Base { public static int y = 1; }
+//- /lib/Sub1.java
+package lib;
+public class Sub1 extends Base { }
+//- /lib/Sub2.java
+package lib;
+public class Sub2 extends Base { }
+//- /app/Duplicate.java
+package app;
+import static lib.A.x;
+import static lib.B.x;
+class Duplicate { void m() { System.out.println(x); } }
+//- /app/SingleWins.java
+package app;
+import static lib.A.x;
+import static lib.B.*;
+class SingleWins { void m() { System.out.println(x); } }
+//- /app/SameDeclaration.java
+package app;
+import static lib.Sub1.y;
+import static lib.Sub2.y;
+class SameDeclaration { void m() { System.out.println(y); } }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [(
+                "/app/Duplicate.java".to_owned(),
+                DiagnosticCode::AmbiguousImport,
+                "x".to_owned()
+            )],
             "{errors:#?}"
         );
     }
@@ -14838,6 +15018,64 @@ class C { void also(A f) { Consumer<A> c = A::pm; } }
         );
     }
 
+    /// #609：方法 / 构造器引用解析到了声明但函数类型上不适用时（形参个数、接收者、返回类型、
+    /// 数组构造器、抽象类 / 内部类构造器、显式类型实参），javac 报 incompatible types。
+    #[test]
+    fn method_and_constructor_reference_applicability() {
+        let diags = check(
+            r#"
+class CR1 { java.util.function.Supplier<String> s = Object::new; }
+class CR2 { java.util.function.Supplier<String> s = StringBuilder::new; }
+class CR3 { java.util.function.Function<Integer,String> s = String::new; }
+class CR4 { java.util.function.Function<Integer,String> s = String[]::new; }
+class CR5 { java.util.function.Supplier<String[]> s = String[]::new; }
+class CR6 { java.util.function.Function<Integer,long[]> s = int[]::new; }
+class OuterCR { class Inner { } }
+class CRV1 { java.util.function.Supplier<OuterCR.Inner> s = OuterCR.Inner::new; }
+abstract class AbsCR { }
+class CRV2 { java.util.function.Supplier<AbsCR> s = AbsCR::new; }
+class MR1 { java.util.function.Function<Object,Integer> f = String::length; }
+class MR2 { java.util.function.Function<CharSequence,Integer> f = String::length; }
+class MRG { static <T> T id(T t) { return t; } }
+class MR3 { java.util.function.Function<String,Integer> f = MRG::<Integer>id; }
+class MRP { static void g(Runnable x) { } void m() { g(String::length); } }
+class CMP { static int compare(String a, String b) { return 0; } }
+class MRQ { static void g(Runnable x) { } void m() { g(CMP::compare); } }
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert_eq!(mismatches.len(), 13, "{diags:?}");
+
+        // 适用的写法保持安静：结果类型相容的构造器引用、接收者正好是第一个形参的实例方法
+        // 引用、参数为 int 的数组构造器、外层类实例里创建内部类。
+        let diags = check(
+            r#"
+import java.util.function.*;
+class Outer {
+    class Inner { }
+    Supplier<Inner> a = Inner::new;
+    void m() { Supplier<Outer.Inner> b = Outer.Inner::new; }
+}
+class Valid {
+    Supplier<Object> a = StringBuilder::new;
+    Supplier<String> b = String::new;
+    Function<String,Integer> c = String::length;
+    Function<Integer,String[]> d = String[]::new;
+    Function<Integer,int[]> e = int[]::new;
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+    }
+
     /// 泛型调用的结果作为实参时还会按形参调整类型实参：`of(sub, sub)` 能传给 `Box<Base>`；
     /// 调整也救不回来时（`Integer` 不是 `String` 的子类型）才报没有适用的方法。
     #[test]
@@ -16048,6 +16286,35 @@ class Y2 {
         };
         assert_eq!(found(8), Vec::<&str>::new());
         assert_eq!(found(13), Vec::<&str>::new());
+    }
+
+    /// #646：`yield` 是受限标识符，不加限定地调用同名方法（`yield()`）javac 拒绝；
+    /// `this.yield()` 和 Java 14 之前的普通标识符写法保持安静。
+    #[test]
+    fn unqualified_yield_method_call_is_restricted() {
+        let text = r#"
+class Y {
+    int yield() { return 1; }
+    void m() { int x = yield(); }
+    void n() { int x = this.yield(); }
+}
+"#;
+        for level in [14, 17, 25] {
+            let diags = check_fixture(test_fixture::fixture_with_level(text, level));
+            let restricted: Vec<_> = diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::RestrictedIdentifier)
+                .map(|(_, text)| text.as_str())
+                .collect();
+            assert_eq!(restricted, ["yield"], "level {level}: {diags:?}");
+        }
+        let diags = check_fixture(test_fixture::fixture_with_level(text, 13));
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::RestrictedIdentifier),
+            "{diags:?}"
+        );
     }
 
     /// switch 表达式里的真 yield 仍然按 Java 14 门控。

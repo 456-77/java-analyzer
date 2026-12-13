@@ -49,6 +49,31 @@ pub(crate) fn var_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     out.push(error(range, DiagnosticCode::IllegalVar, message));
                 }
             }
+            SyntaxKind::METHOD_CALL if level >= 14 => {
+                // `yield` 是受限标识符：不加限定地调用同名方法（`yield()`）javac 拒绝，
+                // 必须写成 `this.yield()` / `Type.yield()` / `super.yield()`。
+                let Some(call) = ast::MethodCall::cast(node.clone()) else {
+                    continue;
+                };
+                if call.receiver().is_some() {
+                    continue;
+                }
+                let Some(name) = call.name_ref() else {
+                    continue;
+                };
+                if name.text() != "yield" {
+                    continue;
+                }
+                out.push(error(
+                    name.syntax().text_range(),
+                    DiagnosticCode::RestrictedIdentifier,
+                    base_db::tr!(
+                        "不能这样使用受限标识符 `yield`；调用名为 `yield` 的方法要加接收者或类型名",
+                        "invalid use of a restricted identifier 'yield' (to invoke a method called yield, qualify the yield with a receiver or type name)"
+                    )
+                    .to_owned(),
+                ));
+            }
             SyntaxKind::LAMBDA_EXPR => {
                 if let Some((range, message)) = mixed_lambda_params(&node, level) {
                     out.push(error(

@@ -94,10 +94,39 @@ impl ClassId {
         }
     }
 
-    /// 点分的规范名：`java.util.Map.Entry`
+    /// 点分的规范名：`java.util.Map.Entry`。
+    ///
+    /// 二进制名里的 `$` 既可能是嵌套类的分隔符，也可能是标识符自己带的字符
+    /// （`Foo$Bar` 是顶层类）。按声明的嵌套链拼名字，只有拿不到类头时才退回按
+    /// 二进制名替换。
     pub fn qualified_name(self, db: &dyn Db) -> String {
-        self.binary_name(db).replace(['/', '$'], ".")
+        let binary = self.binary_name(db);
+        let Some(names) = nested_class_names(db, self) else {
+            return binary.replace(['/', '$'], ".");
+        };
+        let package = binary.rsplit_once('/').map(|(package, _)| package);
+        match package {
+            Some(package) if !package.is_empty() => {
+                format!("{}.{}", package.replace('/', "."), names)
+            }
+            _ => names,
+        }
     }
+}
+
+/// 类声明的嵌套链（从外到内）用点连接：`Outer.Inner$X`。
+///
+/// 拿不到某一层的类头时返回 `None`，调用方退回二进制名。
+fn nested_class_names(db: &dyn Db, class: ClassId) -> Option<String> {
+    let mut names = Vec::new();
+    let mut current = Some(class);
+    while let Some(class) = current {
+        let data = crate::class_header(db, class)?;
+        names.push(data.name.to_string());
+        current = crate::outer_class(db, class);
+    }
+    names.reverse();
+    Some(names.join("."))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
