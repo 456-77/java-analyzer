@@ -655,10 +655,40 @@ pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
     {
         return top.clone();
     }
+    let Some(minimal) = minimal_common_supertypes(db, tys) else {
+        return Ty::Unknown;
+    };
+    match minimal.as_slice() {
+        [only]
+            if hir_def::class_header(db, *only).is_some_and(|data| data.type_params.is_empty()) =>
+        {
+            Ty::class(*only)
+        }
+        _ => Ty::Unknown,
+    }
+}
+
+/// 最小上界是交集类型（擦除后）时，用它作为近似的推断结果：每个类型实参都是交集里每个
+/// 成员的子类型，适合继续做目标类型检查（`<T> T first(T a, T b)` 收 `String` 和 `Integer`）。
+pub fn lub_intersection(db: &dyn Db, tys: &[Ty]) -> Ty {
+    if tys.is_empty() || tys.iter().any(Ty::contains_unknown) {
+        return Ty::Unknown;
+    }
+    match minimal_common_supertypes(db, tys) {
+        Some(minimal) if !minimal.is_empty() => {
+            Ty::Intersection(minimal.into_iter().map(Ty::class).collect())
+        }
+        _ => Ty::Unknown,
+    }
+}
+
+/// 擦除后几个类的公共父类型里最具体的那些（可能不止一个：`String` 和 `Integer` 的
+/// `Serializable`、`Comparable` 等）。继承链解析不全时返回 `None`。
+fn minimal_common_supertypes(db: &dyn Db, tys: &[Ty]) -> Option<Vec<ClassId>> {
     let mut classes = Vec::with_capacity(tys.len());
     for ty in tys {
         let Ty::Class(class, _) = ty else {
-            return Ty::Unknown;
+            return None;
         };
         classes.push(*class);
     }
@@ -678,7 +708,7 @@ pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
         .iter()
         .all(|&class| with_supers(class).into_iter().all(resolved))
     {
-        return Ty::Unknown;
+        return None;
     }
     let common: Vec<ClassId> = with_supers(classes[0])
         .into_iter()
@@ -688,17 +718,15 @@ pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
                 .all(|&class| hir_def::is_subclass_of(db, class, sup))
         })
         .collect();
-    let mut minimal = common.iter().copied().filter(|&sup| {
-        !common
+    Some(
+        common
             .iter()
-            .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
-    });
-    match (minimal.next(), minimal.next()) {
-        (Some(only), None)
-            if hir_def::class_header(db, only).is_some_and(|data| data.type_params.is_empty()) =>
-        {
-            Ty::class(only)
-        }
-        _ => Ty::Unknown,
-    }
+            .copied()
+            .filter(|&sup| {
+                !common
+                    .iter()
+                    .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
+            })
+            .collect(),
+    )
 }

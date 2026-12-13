@@ -29,21 +29,40 @@ pub struct MethodCandidate {
     pub id: MethodId,
     /// 声明该方法的类的类型参数 → 接收者处的实参
     pub subst: Subst,
+    /// 接收者是这个类的原始类型（JLS §4.8）：成员的整个签名按擦除处理
+    pub raw: bool,
 }
 
 impl MethodCandidate {
     /// 代换后的形参类型。
     pub fn param_tys(&self, db: &dyn Db) -> Vec<Ty> {
-        method_sig(db, self.id)
-            .params
-            .iter()
-            .map(|p| p.subst(&self.subst))
-            .collect()
+        let sig = method_sig(db, self.id);
+        if self.raw {
+            return sig.params.iter().map(|p| p.erasure(db)).collect();
+        }
+        sig.params.iter().map(|p| p.subst(&self.subst)).collect()
     }
 
     pub fn ret_ty(&self, db: &dyn Db) -> Ty {
-        method_sig(db, self.id).ret.subst(&self.subst)
+        let ret = method_sig(db, self.id).ret.clone();
+        if self.raw {
+            ret.erasure(db)
+        } else {
+            ret.subst(&self.subst)
+        }
     }
+}
+
+/// 接收者 `class<args>` 是这个类的原始类型。
+fn raw_receiver(db: &dyn Db, class: ClassId, args: &[Ty]) -> bool {
+    class_header(db, class).is_some_and(|data| args.len() < data.type_params.len())
+}
+
+/// 原始接收者上的字段类型是否按擦除处理：静态字段不受影响（JLS §4.8 只擦除实例成员），
+/// `Box.names` 仍然是 `List<String>`。
+fn raw_field_erasure(db: &dyn Db, field: FieldId, class: ClassId, args: &[Ty]) -> bool {
+    raw_receiver(db, class, args)
+        && !crate::lower::field_flags(db, field).is_some_and(|flags| flags.is_static())
 }
 
 /// 在接收者类型及其父类型里找字段。
@@ -55,9 +74,15 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
         if let Some(idx) = field_named(db, *class, name) {
             let id = FieldId { class: *class, idx };
             let subst = Subst::for_member_access(db, *class, args);
+            let declared = field_ty(db, id);
             return Some(FieldCandidate {
                 id,
-                ty: field_ty(db, id).subst(&subst),
+                // 原始类型的成员类型整体擦除：`Box<T> next` 在原始 `Box` 上是 `Box`
+                ty: if raw_field_erasure(db, id, *class, args) {
+                    declared.erasure(db)
+                } else {
+                    declared.subst(&subst)
+                },
             });
         }
     }
@@ -111,9 +136,14 @@ pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> InheritedField
                 });
             if inherited && !found.iter().any(|field| field.id == id) {
                 let subst = Subst::for_member_access(db, *current, args);
+                let declared = field_ty(db, id);
                 found.push(FieldCandidate {
                     id,
-                    ty: field_ty(db, id).subst(&subst),
+                    ty: if raw_field_erasure(db, id, *current, args) {
+                        declared.erasure(db)
+                    } else {
+                        declared.subst(&subst)
+                    },
                 });
             }
             // 这个声明（能不能继承到都一样）挡住了它自己的父类型
@@ -146,6 +176,7 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
             continue;
         }
         let subst = Subst::for_member_access(db, *class, args);
+        let raw_receiver_class = raw_receiver(db, *class, args);
         for &idx in indices.iter() {
             let id = MethodId { class: *class, idx };
             let Some(method) = method_data(db, id) else {
@@ -157,6 +188,8 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
             let candidate = MethodCandidate {
                 id,
                 subst: subst.clone(),
+                // 静态方法通过类名调用，不受原始类型影响（`List.of` 照样推断元素类型）
+                raw: raw_receiver_class && !method.flags.is_static(),
             };
             let params = candidate.param_tys(db);
             let n_type_params = method_sig(db, id).n_type_params;
@@ -270,6 +303,7 @@ pub fn constructors(db: &dyn Db, class: ClassId, subst: &Subst) -> Vec<MethodCan
         .map(|&idx| MethodCandidate {
             id: MethodId { class, idx },
             subst: subst.clone(),
+            raw: false,
         })
         .collect()
 }
@@ -297,7 +331,11 @@ pub fn all_fields(db: &dyn Db, receiver: &Ty) -> Vec<FieldCandidate> {
             };
             res.push(FieldCandidate {
                 id,
-                ty: field_ty(db, id).subst(&subst),
+                ty: if raw_field_erasure(db, id, *class, args) {
+                    field_ty(db, id).erasure(db)
+                } else {
+                    field_ty(db, id).subst(&subst)
+                },
             });
         }
     }
@@ -316,6 +354,7 @@ pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
             continue;
         };
         let subst = Subst::for_member_access(db, *class, args);
+        let raw_receiver_class = raw_receiver(db, *class, args);
         for (idx, method) in data.methods.iter().enumerate() {
             if method.is_constructor
                 || (data.is_interface()
@@ -330,6 +369,7 @@ pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
                     idx: idx as u32,
                 },
                 subst: subst.clone(),
+                raw: raw_receiver_class && !method.flags.is_static(),
             };
             let key = (method.name.clone(), candidate.param_tys(db));
             if let Some((_, at)) = seen.iter().find(|(k, _)| *k == key) {
@@ -370,6 +410,7 @@ fn functional_candidate(db: &dyn Db, ty: &Ty, id: MethodId) -> MethodCandidate {
             return MethodCandidate {
                 id,
                 subst: Subst::empty(),
+                raw: false,
             }
         }
     };
@@ -385,6 +426,7 @@ fn functional_candidate(db: &dyn Db, ty: &Ty, id: MethodId) -> MethodCandidate {
     MethodCandidate {
         id,
         subst: Subst::for_class(db, id.class, args),
+        raw: raw_receiver(db, id.class, args),
     }
 }
 

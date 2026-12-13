@@ -395,6 +395,12 @@ pub enum InferDiagnosticKind {
         from: String,
         to: String,
     },
+    /// `instanceof` 后面不是可具体化的类型（`o instanceof List<String>`）：运行时的类型擦除
+    /// 之后没法检查（JLS §15.20.2）
+    InstanceofUnchecked {
+        from: String,
+        to: String,
+    },
     /// 记录模式的嵌套模式个数和记录的组件个数对不上
     RecordPatternArity {
         required: String,

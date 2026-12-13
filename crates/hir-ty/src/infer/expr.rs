@@ -1,11 +1,13 @@
 //! 表达式的推断。
 
+use base_db::Db;
 use hir_def::{
     all_supers, class_data, class_header, class_source_file, direct_supers, lookup_class,
-    lower_type, member_type, package_exists, resolve_qualified_class_from, resolve_simple_type,
-    ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name, PrimitiveType, TypeNs,
-    TypeParamId,
+    lower_type, member_type, package_exists, permitted_subclasses, resolve_qualified_class_from,
+    resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name,
+    PrimitiveType, TypeNs, TypeParamId,
 };
+use rustc_hash::FxHashSet;
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
@@ -1025,8 +1027,14 @@ impl InferCtx<'_> {
                 );
             }
         }
+        // `void.class` 的类型是 `Class<Void>`：类字面量里 `void` 也要装箱
+        let element = if inner == Ty::Void {
+            Ty::well_known(db, "java/lang/Void")
+        } else {
+            inner.boxed(db)
+        };
         match lookup_class(db, "java/lang/Class") {
-            Some(class) => Ty::class_with_args(class, vec![inner.boxed(db)]),
+            Some(class) => Ty::class_with_args(class, vec![element]),
             None => Ty::Unknown,
         }
     }
@@ -1578,8 +1586,18 @@ impl InferCtx<'_> {
                 // 基本类型的 instanceof 是较新的语言特性，只看引用类型
                 if matched.is_reference() && tested.is_reference() {
                     self.check_castable(operand, &matched, tested);
-                    if matches!(it.pattern(), Some(ast::Pattern::TypePattern(_))) {
-                        self.check_pattern_castable(operand, &matched, tested);
+                    match it.pattern() {
+                        Some(ast::Pattern::TypePattern(_)) => {
+                            self.check_pattern_castable(operand, &matched, tested)
+                        }
+                        // 没有类型模式时测试类型必须是可具体化的（JLS §15.20.2）：
+                        // `Object o; o instanceof List<String>` 在运行时检查不了类型实参
+                        None => {
+                            if let Some(range) = it.ty().map(|t| t.syntax().text_range()) {
+                                self.check_instanceof_reifiable(range, &matched, tested);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2829,6 +2847,21 @@ impl InferCtx<'_> {
                     && self.upper_bounds_incompatible(&erased(binding), &erased(required))
                 {
                     return Some((required.clone(), binding.clone()));
+                }
+            }
+            // 别的实参给出的下界也必须和这里的目标类型相容：合并不出单个类型时绑定保留的是
+            // 先到的那个下界（`<T> T first(T a, T b)` 收 `String`、`Integer` 时是 `String`），
+            // 目标类型只和它比较就漏掉了 `Integer` 不满足上界的情况
+            for (p, lower) in call.inference.lower_bounds.iter() {
+                if *p != param {
+                    continue;
+                }
+                let lower = lower.subst(&call.inference.bindings);
+                if lower.contains_unknown() || mentions_type_param(&lower) {
+                    continue;
+                }
+                if self.upper_bounds_incompatible(&lower, required) {
+                    return Some((required.clone(), lower));
                 }
             }
             // 目标类型会把它定成 `required`：声明的上界必须容得下它（`T extends Comparable<T>`
@@ -5549,6 +5582,67 @@ impl InferCtx<'_> {
             })
     }
 
+    /// sealed 接口 `iface` 允许的所有子类型里，没有一个能同时是 `target` 的子类型：
+    /// `iface` 和 `target` 不可能有共同的子类型（JLS §5.5 的转换前提）。允许集里出现
+    /// 不确定的后代（non-sealed 类型、层次结构解析不全）时不下结论，返回 `false`。
+    fn sealed_excludes_common_subtype(&self, iface: ClassId, target: ClassId) -> bool {
+        // 允许集是一张有向图：几个 sealed 接口可以共享同一个后代。每个类型只展开一次，
+        // 否则共享路径会让递归次数随层数指数增长。
+        let mut visited = FxHashSet::default();
+        self.sealed_excludes_common_subtype_at(iface, target, 0, &mut visited)
+    }
+
+    fn sealed_excludes_common_subtype_at(
+        &self,
+        iface: ClassId,
+        target: ClassId,
+        depth: u32,
+        visited: &mut FxHashSet<ClassId>,
+    ) -> bool {
+        let db = self.db;
+        if depth > 8 || !self.hierarchy_is_reliable(iface) || !self.hierarchy_is_reliable(target) {
+            return false;
+        }
+        // 不是 sealed 或者允许的子类型解析不全：后代无法穷举
+        let Some(permitted) = permitted_subclasses(db, iface) else {
+            return false;
+        };
+        for sub in permitted {
+            // 允许集是有向图：同一个后代可以从多个 sealed 接口到达，已经检查过就跳过
+            if !visited.insert(sub) {
+                continue;
+            }
+            if !self.hierarchy_is_reliable(sub) {
+                return false;
+            }
+            let Some(data) = class_header(db, sub) else {
+                return false;
+            };
+            if is_subtype(db, &Ty::class(sub), &Ty::class(target)) {
+                return false;
+            }
+            if data.is_interface() {
+                if data.flags.contains(Modifiers::SEALED) {
+                    if !self.sealed_excludes_common_subtype_at(sub, target, depth + 1, visited) {
+                        return false;
+                    }
+                } else {
+                    // non-sealed 接口：任何类都可以实现它，后代不限于 `permits`
+                    return false;
+                }
+            } else if data.flags.contains(Modifiers::SEALED) {
+                if !self.sealed_excludes_common_subtype_at(sub, target, depth + 1, visited) {
+                    return false;
+                }
+            } else if !data.flags.contains(Modifiers::FINAL) {
+                // non-sealed 类：它的后代只有从它派生这一条路，到这里已经确定到不了
+                // `target`。但 `target` 是接口时后代仍可能额外实现它，保守放过
+                return false;
+            }
+        }
+        true
+    }
+
     fn cast_is_impossible_at(&self, from: &Ty, to: &Ty, depth: u32) -> bool {
         let db = self.db;
         // 递归的类型（`T extends Comparable<T>`）不深究
@@ -5647,9 +5741,18 @@ impl InferCtx<'_> {
                 };
                 match (data_a.is_interface(), data_b.is_interface()) {
                     (false, false) => true,
-                    (true, false) => data_b.flags.is_final(),
-                    (false, true) => data_a.flags.is_final(),
-                    (true, true) => false,
+                    // 接口和类：类 final 时不可能有同时是两者的子类；接口 sealed 时只有
+                    // `permits` 里的子类型能实现它，允许集里没有能到达这个类的就也不可能
+                    (true, false) => {
+                        data_b.flags.is_final() || self.sealed_excludes_common_subtype(*a, *b)
+                    }
+                    (false, true) => {
+                        data_a.flags.is_final() || self.sealed_excludes_common_subtype(*b, *a)
+                    }
+                    (true, true) => {
+                        self.sealed_excludes_common_subtype(*a, *b)
+                            || self.sealed_excludes_common_subtype(*b, *a)
+                    }
                 }
             }
             _ => false,
@@ -5759,6 +5862,103 @@ impl InferCtx<'_> {
                 to: to.display(self.db),
             },
         );
+    }
+
+    /// 没有类型模式的 `instanceof`：测试类型必须可具体化（JLS §4.7、§15.20.2）。参数化
+    /// 类型只有在类型实参全是不带界的通配符（原始类型没有实参）时才可具体化；选择子的静态
+    /// 类型已经是测试类型的子类型时（Java 16 起）总是成立，不需要运行时检查类型实参。
+    fn check_instanceof_reifiable(&mut self, range: TextRange, from: &Ty, tested: &Ty) {
+        if self.suppress_unresolved
+            || self.is_reifiable(tested)
+            || is_subtype(self.db, from, tested)
+            || self.cast_is_impossible(from, tested)
+            || !self.cast_needs_unchecked(from, tested)
+        {
+            return;
+        }
+        self.diagnostic(
+            range,
+            InferDiagnosticKind::InstanceofUnchecked {
+                from: from.display(self.db),
+                to: tested.display(self.db),
+            },
+        );
+    }
+
+    /// 擦除后的转换需要未经检查的转换才能检查类型实参。操作数的类型带着具体类型实参、
+    /// 目标类型投影回操作数的类之后这些实参又完全对得上时（`List<String>` 到
+    /// `ArrayList<String>`），运行时的检查仍然安全，javac 接受。
+    fn cast_needs_unchecked(&self, from: &Ty, to: &Ty) -> bool {
+        let db = self.db;
+        // 数组转换按组件类型判断：`List<String>[]` 到 `ArrayList<String>[]` 的类型实参
+        // 在运行时仍然检查得了。`Object` 到参数化数组的递归会落到下面从 `Object`
+        // 向下转换的分支，仍然算未经检查。
+        if let (Ty::Array(from_element), Ty::Array(to_element)) = (from, to) {
+            return self.cast_needs_unchecked(from_element, to_element);
+        }
+        let (Ty::Class(from_class, from_args), Ty::Class(..)) = (from, to) else {
+            return true;
+        };
+        if from_args.is_empty() {
+            return true;
+        }
+        let Some(lifted) = crate::subtype::find_super_keeping_raw(db, to, *from_class) else {
+            return true;
+        };
+        let lifted_args = lifted.type_args();
+        if lifted_args.len() != from_args.len() {
+            return true;
+        }
+        // 一对类型实参可以安全比较：具体的类 / 数组 / 基本类型互相是对方的子类型，或者
+        // 是同一个当前作用域里的类型变量（`List<T>` 到 `ArrayList<T>`）。不同的类型变量
+        // 不能互换。
+        fn same_argument(db: &dyn Db, target: &Ty, source: &Ty) -> bool {
+            match (target, source) {
+                (Ty::TypeParam(a), Ty::TypeParam(b)) => a == b,
+                (Ty::Array(a), Ty::Array(b)) => same_argument(db, a, b),
+                (Ty::Class(_, target_args), Ty::Class(_, source_args))
+                    if target_args.len() == source_args.len() =>
+                {
+                    target_args
+                        .iter()
+                        .zip(source_args.iter())
+                        .all(|(target, source)| same_argument(db, target, source))
+                        && is_subtype(db, target, source)
+                        && is_subtype(db, source, target)
+                }
+                _ => {
+                    let concrete =
+                        |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_));
+                    concrete(target)
+                        && concrete(source)
+                        && is_subtype(db, target, source)
+                        && is_subtype(db, source, target)
+                }
+            }
+        }
+        !lifted_args
+            .iter()
+            .zip(from_args.iter())
+            .all(|(target, source)| same_argument(db, target, source))
+    }
+
+    /// 可具体化的类型（JLS §4.7）：运行时能完整检查的类型。类型未知时按可具体化处理。
+    fn is_reifiable(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Class(_, args) => args.iter().all(|arg| match arg {
+                // `? extends Object` 和无界通配符等价（javac 的 isUnbounded 也这么看）
+                Ty::Wildcard(Wildcard::Unbounded) => true,
+                Ty::Wildcard(Wildcard::Extends(bound)) => bound
+                    .as_class()
+                    .is_some_and(|class| class.binary_name(self.db) == "java/lang/Object"),
+                other => other.contains_unknown(),
+            }),
+            Ty::Array(element) => self.is_reifiable(element),
+            Ty::TypeParam(_) | Ty::Intersection(_) | Ty::Wildcard(Wildcard::Capture { .. }) => {
+                false
+            }
+            _ => true,
+        }
     }
 
     /// 交叉类型里重复的接口名（同一个接口出现两次，类型实参不同也算）。

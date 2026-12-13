@@ -842,6 +842,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
+                InferDiagnosticKind::InstanceofUnchecked { from, to } => (
+                    base_db::tr!(
+                        "`{from}` 不能安全地转换成 `{to}`：`instanceof` 后面需要可具体化的类型",
+                        "`{from}` cannot be safely cast to `{to}`: `instanceof` requires a reifiable type"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
                 InferDiagnosticKind::RecordPatternArity { required, found } => (
                     base_db::tr!(
                         "记录模式的嵌套模式个数不对：需要 {required}，实际是 {found}",
@@ -5552,6 +5559,31 @@ class Main {
         assert_eq!(found, ["\"s\"", "1.5", "null", "\"x\""], "{diags:?}");
     }
 
+    /// #594：注解元素的 `Class<? extends Lib>` 界来自声明（源码或 class 文件），
+    /// `String.class` 不满足；`Lib.class`、子类和 `Class<?>` 元素照旧接受。
+    #[test]
+    fn annotation_class_element_respects_the_declared_bound() {
+        let diags = check(
+            r#"
+class Lib {}
+class Sub extends Lib {}
+@interface Bound { Class<? extends Lib> value(); }
+@interface AnyClass { Class<?> value(); }
+
+@Bound(String.class) class Bad {}
+@Bound(Lib.class) class Good1 {}
+@Bound(Sub.class) class Good2 {}
+@AnyClass(String.class) class Good3 {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["String.class"], "{diags:?}");
+    }
+
     #[test]
     fn annotation_missing_default_value() {
         let diags = check(
@@ -7803,6 +7835,41 @@ class Main<T extends Number, U extends Number> {
         );
     }
 
+    /// #594：sealed 接口允许的子类型是穷举的。工作区里和它无关的类不能作为强制转换 /
+    /// `instanceof` 的目标（javac: incompatible types）；允许的子类型仍然可以。允许集里有
+    /// non-sealed 子类型时后代不穷举，不下结论。层次结构来自 class 文件时也一样
+    /// （`permits` 参与判断）。
+    #[test]
+    fn sealed_interface_rejects_unrelated_conversions() {
+        let diags = check(
+            r#"
+sealed interface Shape permits Circle {}
+final class Circle implements Shape {}
+
+sealed interface Open permits Mid {}
+non-sealed interface Mid extends Open {}
+final class Impl implements Mid {}
+
+class App {}
+
+class Main {
+    void f(Shape shape1, Shape shape2, Shape shape3, Open open) {
+        App a = (App) shape1;
+        boolean b = shape2 instanceof App;
+        Circle c = (Circle) shape3;
+        App d = (App) open;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["shape1", "shape2"], "{diags:?}");
+    }
+
     /// 向下转换到带通配符的参数化子类型合法：子类投影到父类后的类型实参是通配符，和源类型的
     /// 类型实参不可证明不同。投影后有一对具体类型实参不同才报。
     #[test]
@@ -8577,6 +8644,43 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(mismatches, ["strings", "\"s\""], "{diags:?}");
+    }
+
+    /// #596：没有类型模式的 `instanceof` 后面也需要可具体化的类型。`Object` 到
+    /// `List<String>` 在运行时检查不了类型实参（javac: cannot be safely cast）；原始类型、
+    /// 全是无界通配符、选择子本身就是测试类型的子类型时照旧接受。
+    #[test]
+    fn instanceof_requires_a_reifiable_test_type() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main {
+    void f(Object obj, List<String> strings) {
+        boolean a = obj instanceof List<String>;
+        boolean b = obj instanceof List<?>;
+        boolean c = obj instanceof List;
+        boolean d = obj instanceof List<String>[];
+        boolean e = obj instanceof List<? extends Object>;
+        boolean g = obj instanceof List<? extends String>;
+        boolean h = strings instanceof List<String>;
+        boolean i = strings instanceof ArrayList<String>;
+        System.out.println("" + a + b + c + d + e + g + h + i);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["List<String>", "List<String>[]", "List<? extends String>"],
+            "{diags:?}"
+        );
     }
 
     /// #276：`x instanceof T`（T 是类型变量）报在类型上，但操作数本身就是 T（或 T 的
@@ -12620,6 +12724,94 @@ class Main {
         );
     }
 
+    /// #596：多个实参给同一个类型参数不同的下界时，目标类型必须和每个下界都能同时满足。
+    /// `String s = first("s", 1)` 推断出的交集不满足 `String` 上界（javac: inferred type
+    /// does not conform to upper bound(s)）；目标是 `Object` 时照旧接受。
+    #[test]
+    fn generic_inference_checks_every_argument_bound_against_the_target() {
+        let diags = check(
+            r#"
+class Gen {
+    static <T> T first(T a, T b) { return a; }
+    static <T> T second(T a, T b) { return b; }
+}
+class Main {
+    void m() {
+        String a = Gen.first("s", Integer.valueOf(1));
+        String b = Gen.second("s", 1);
+        Object c = Gen.first("s", 1);
+        CharSequence d = Gen.first("s", 1);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "Gen.first(\"s\", Integer.valueOf(1))",
+                "Gen.second(\"s\", 1)",
+                "Gen.first(\"s\", 1)"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #596：原始类型接收者上的成员整体擦除（JLS §4.8）：`raw.map(x -> 1)` 的方法类型参数
+    /// 和类的类型参数都擦掉，结果是 `Object`；字段 `next` 声明成 `Box<T>`，在原始 `Box`
+    /// 上是原始 `Box`，不是 `Box<Object>`。javac 的签名是
+    /// `Object map(Function)` 和 `Box next`。
+    #[test]
+    fn raw_receiver_members_are_erased() {
+        let fx = fixture(
+            r#"
+class Box<T> {
+    public T value;
+    public Box<T> next;
+    public Box(T v) { this.value = v; this.next = this; }
+    public <R> R map(java.util.function.Function<? super T, ? extends R> f) { return null; }
+}
+class Main {
+    void m() {
+        Box raw = new Box("x");
+        var a = raw.map(x -> 1);
+        var b = raw.next;
+        var c = raw.value;
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["raw.map(x -> 1)", "raw.next", "raw.value"]);
+        assert_eq!(types, ["Object", "Box", "Object"], "{types:?}");
+    }
+
+    /// #598：`void.class` 的类型是 `Class<Void>`（`void` 在类字面量里装箱），其它基本类型
+    /// 的类字面量照旧是包装类。
+    #[test]
+    fn void_class_literal_is_boxed() {
+        let fx = fixture(
+            r#"
+class Main {
+    void m() {
+        var a = void.class;
+        var b = int.class;
+        var c = int[].class;
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["void.class", "int.class", "int[].class"]);
+        assert_eq!(
+            types,
+            ["Class<Void>", "Class<Integer>", "Class<int[]>"],
+            "{types:?}"
+        );
+    }
+
     /// #168：绑定的类型里带着类型变量时也要检查方法类型参数的上界。`Iterable<X>` 不可能是
     /// `Throwable`，`f(T extends Throwable)` 不适用；javac 三次都选 `f(Iterable<? extends E>)`。
     #[test]
@@ -16191,6 +16383,206 @@ class Legal implements AutoCloseable {
             )),
             "{diags:?}"
         );
+    }
+
+    /// #594：sealed 接口的允许集是有向图，几个 sealed 接口可以共享同一批后代。每个类型
+    /// 只展开一次，遍历次数与层次结构的大小成正比，不随共享路径指数增长。
+    #[test]
+    fn sealed_subtype_exclusion_visits_shared_subtrees_once() {
+        const LEVELS: usize = 8;
+        const WIDTH: usize = 16;
+        let mut source = String::new();
+        for level in 0..LEVELS {
+            for idx in 0..WIDTH {
+                let permitted: Vec<String> = if level + 1 < LEVELS {
+                    (0..WIDTH)
+                        .map(|next| format!("L{}_{next}", level + 1))
+                        .collect()
+                } else {
+                    (0..WIDTH).map(|leaf| format!("Leaf{leaf}")).collect()
+                };
+                source.push_str(&format!(
+                    "sealed interface L{level}_{idx} permits {} {{}}\n",
+                    permitted.join(", ")
+                ));
+            }
+        }
+        let last: Vec<String> = (0..WIDTH)
+            .map(|idx| format!("L{}_{idx}", LEVELS - 1))
+            .collect();
+        for idx in 0..WIDTH {
+            source.push_str(&format!(
+                "final class Leaf{idx} implements {} {{}}\n",
+                last.join(", ")
+            ));
+        }
+        source.push_str("class App {}\nclass Main { void f(L0_0 root) { App a = (App) root; } }\n");
+        let start = std::time::Instant::now();
+        let diags = check(&source);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "sealed traversal is not linear: {elapsed:?}"
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["root"], "{diags:?}");
+    }
+
+    /// #596：数组到数组的 `instanceof` 按组件类型判断能否安全转换。类型实参对得上的
+    /// `List<String>[]` 到 `ArrayList<String>[]` 合法；从 `Object` 到参数化数组仍然需要
+    /// 未经检查的转换。
+    #[test]
+    fn array_instanceof_conversions_use_component_types() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main {
+    void f(List<String>[] xs, Object obj) {
+        boolean a = xs instanceof ArrayList<String>[];
+        boolean b = obj instanceof List<String>[];
+        System.out.println("" + a + b);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["List<String>[]"], "{diags:?}");
+    }
+
+    /// #596：当前作用域里同一个类型变量作为类型实参时，向下转换仍然可以安全检查
+    /// （`List<T>` 到 `ArrayList<T>`）；不同的类型变量不能互换。
+    #[test]
+    fn instanceof_accepts_identical_type_variables() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main<T, U> {
+    boolean f(List<T> xs, List<T[]> arrays, List<List<T>> nested) {
+        boolean a = xs instanceof ArrayList<T>;
+        boolean b = arrays instanceof ArrayList<T[]>;
+        boolean c = nested instanceof ArrayList<List<T>>;
+        boolean d = xs instanceof ArrayList<U>;
+        return a || b || c || d;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["ArrayList<U>"], "{diags:?}");
+    }
+
+    /// #596：原始接收者上只擦除实例字段。静态字段 `Box.names` 的类型仍是
+    /// `List<String>`（JLS §4.8），实例字段 `value` 仍然擦成 `Object`。
+    #[test]
+    fn raw_receivers_do_not_erase_static_fields() {
+        let fx = fixture(
+            r#"
+import java.util.List;
+
+class Box<T> {
+    public T value;
+    public static List<String> names;
+}
+class Main {
+    void m(Box raw) {
+        var a = raw.names;
+        var b = Box.names;
+        var c = raw.value;
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["raw.names", "Box.names", "raw.value"]);
+        assert_eq!(
+            types,
+            ["List<String>", "List<String>", "Object"],
+            "{types:?}"
+        );
+    }
+
+    /// #596：后面的实参可以放宽已推出的交集：`A`、`B` 实现 `I` 和 `J`，`C` 只实现 `I`，
+    /// `pick(A, B, C)` 的 `T` 是 `I`（javac 接受赋给 `I`）。
+    #[test]
+    fn later_arguments_widen_an_inferred_intersection() {
+        let fx = fixture(
+            r#"
+class Main {
+    interface I {}
+    interface J {}
+    static class A implements I, J {}
+    static class B implements I, J {}
+    static class C implements I {}
+    static <T> T pick(T a, T b, T c) { return a; }
+    void m() {
+        var chosen = pick(new A(), new B(), new C());
+        I ok = pick(new A(), new B(), new C());
+        I ok2 = chosen;
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["chosen"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["Main.I"], "{types:?}");
+    }
+
+    /// #596：原始接收者上的显式类型实参被忽略（JLS §4.8）：`raw.<String>id("x")` 仍然
+    /// 解析到被擦除的 `<U> U id(U)`，返回 `Object`。
+    #[test]
+    fn explicit_type_arguments_on_a_raw_receiver_are_ignored() {
+        let fx = fixture(
+            r#"
+class Box<T> {
+    <U> U id(U x) { return x; }
+}
+class Main {
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void m() {
+        Box raw = new Box();
+        Object a = raw.<String>id("x");
+        var b = raw.<String>id("x");
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["raw.<String>id(\"x\")"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["Object"], "{types:?}");
+    }
+
+    /// 注解的类字面量参数：层次结构解析不全时（父类型缺失）子类型关系不可靠，宁可漏报；
+    /// 完全解析的无关类仍然报 `InvalidAnnotation`。
+    #[test]
+    fn annotation_class_argument_with_an_unresolved_hierarchy_is_indeterminate() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface A { Class<? extends Base> value(); }
+class Base {}
+class Sub extends MissingBase {}
+class Other {}
+@A(Sub.class) class Ok {}
+@A(Other.class) class Bad {}
+"#,
+        );
+        assert_eq!(diags, ["Other.class"]);
     }
 
     /// 局部 enum / interface 从 Java 16 开始才有；局部记录已经按 16 门控。

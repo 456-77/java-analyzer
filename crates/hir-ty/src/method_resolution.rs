@@ -15,7 +15,9 @@ use hir_def::{GenericOwner, MethodId, TypeParamId};
 use crate::{
     lower::{method_sig, type_param_bounds, MethodSig},
     members::{functional_method, MethodCandidate},
-    subtype::{find_super, find_super_keeping_raw, is_assignable, is_subtype, lub},
+    subtype::{
+        find_super, find_super_keeping_raw, is_assignable, is_subtype, lub, lub_intersection,
+    },
     ty::{Subst, Ty},
 };
 
@@ -64,6 +66,17 @@ pub struct Inference {
     /// 几个下界合并不出确定的单个类型的类型参数（方法引用返回 `String`、另一个实参是 `2`，
     /// 真正的解是交集类型）：绑定成 `Unknown`，后面的实参不再改写它
     pub conflicting: Vec<TypeParamId>,
+    /// 同一个类型参数由多个实参给出的下界（JLS §18.2.1）。绑定是在它们之间取最小上界，
+    /// 合并结果不唯一时至少保留着原来的绑定；目标类型检查要用这些下界一起判断
+    /// （`<T> T first(T a, T b)` 收 `String` 和 `Integer` 时 `T = String` 不成立）。
+    pub lower_bounds: Vec<(TypeParamId, Ty)>,
+    /// 实参给同一个类型参数的全部下界，包括第一个实参。后面的实参可能放宽已经推出的
+    /// 交集（`pick(A, B, C)` 里 `A`、`B` 实现 `I` 和 `J`，`C` 只实现 `I`，结果是 `I`），
+    /// 这时要从所有下界重新取最小上界。
+    pub argument_bounds: Vec<(TypeParamId, Ty)>,
+    /// 显式写出的类型实参定下来的类型参数（`Expl.<String>self(1)`）：实参只能拿来检查，
+    /// 不能再参与推断
+    pub fixed: Vec<TypeParamId>,
 }
 
 impl Inference {
@@ -75,6 +88,9 @@ impl Inference {
             from_raw: Vec::new(),
             upper_bounds: Vec::new(),
             conflicting: Vec::new(),
+            lower_bounds: Vec::new(),
+            argument_bounds: Vec::new(),
+            fixed: Vec::new(),
         }
     }
 
@@ -108,6 +124,7 @@ impl Inference {
     /// （`Class<?>` 这类不带信息的实参）或者还不完整，后面更具体的实参可以覆盖它。
     fn can_bind_from_arg(&self, param: TypeParamId) -> bool {
         self.owners.contains(&param.owner)
+            && !self.fixed.contains(&param)
             && !self.conflicting.contains(&param)
             && self
                 .bindings
@@ -121,6 +138,7 @@ impl Inference {
     pub fn add_lower_bound(&mut self, db: &dyn Db, param: TypeParamId, actual: &Ty) {
         if matches!(actual, Ty::Unknown | Ty::Null | Ty::Void)
             || !self.owners.contains(&param.owner)
+            || self.fixed.contains(&param)
             || self.conflicting.contains(&param)
         {
             return;
@@ -148,8 +166,13 @@ impl Inference {
             Ty::TypeParam(param) => {
                 if self.can_bind_from_arg(*param) {
                     // 类型实参不能是基本类型；通配符取它的界来近似捕获转换
-                    self.bindings
-                        .set(*param, actual.wildcard_bound(db).boxed(db));
+                    let bound = actual.wildcard_bound(db).boxed(db);
+                    self.bindings.set(*param, bound.clone());
+                    // 记下这个下界：后面的实参需要和它一起再取最小上界（`pick(A, B, C)`
+                    // 不能只在已经推出的交集上继续合并）
+                    if !bound.contains_unknown() && !mentions_type_param(&bound) {
+                        self.argument_bounds.push((*param, bound));
+                    }
                     if matches!(actual, Ty::Wildcard(_)) {
                         if !self.approximate.contains(param) {
                             self.approximate.push(*param);
@@ -165,6 +188,7 @@ impl Inference {
                         self.from_raw.retain(|p| p != param);
                     }
                 } else if self.owners.contains(&param.owner)
+                    && !self.fixed.contains(param)
                     && !self.approximate.contains(param)
                     && !self.from_raw.contains(param)
                 {
@@ -179,7 +203,25 @@ impl Inference {
                         return;
                     }
                     let actual = actual.wildcard_bound(db).boxed(db);
-                    let mut combined = lub(db, &[existing.clone(), actual.clone()]);
+                    if !actual.contains_unknown() {
+                        self.lower_bounds.push((*param, actual.clone()));
+                        self.argument_bounds.push((*param, actual.clone()));
+                    }
+                    // 从全部实参下界重新算一次最小上界：已经推出的交集（`I & J`）可能被
+                    // 后面的实参放宽（`C` 只实现 `I` 时结果是 `I`）。下界不全时退回
+                    // “已有绑定 + 当前实参”。
+                    let lower: Vec<Ty> = self
+                        .argument_bounds
+                        .iter()
+                        .filter(|(p, _)| p == param)
+                        .map(|(_, ty)| ty.clone())
+                        .collect();
+                    let inputs = if lower.len() >= 2 {
+                        lower
+                    } else {
+                        vec![existing.clone(), actual.clone()]
+                    };
+                    let mut combined = lub(db, &inputs);
                     // 两个装箱数值类型的 lub 是交集（`Integer` 和 `Long` 都有
                     // `Comparable`），推断时用公共父类 `Number`：数值方法都在它上面，
                     // 两个实参也都适用
@@ -189,6 +231,11 @@ impl Inference {
                         if let Some(class) = common_superclass(db, &existing, &actual) {
                             combined = class;
                         }
+                    }
+                    // 最小上界是交集：用擦除后的交集近似，实参仍然都能传进去，目标类型检查
+                    // 也能看出 `String` 和 `Integer` 不满足 `String` 上界
+                    if combined.is_unknown() {
+                        combined = lub_intersection(db, &inputs);
                     }
                     if !combined.contains_unknown() {
                         self.bindings.set(*param, combined);
@@ -669,6 +716,24 @@ struct Scored {
     params: Vec<Ty>,
 }
 
+/// 候选方法的有效签名。接收者是原始类型时成员签名整体擦除（JLS §4.8）：类型实参去掉，
+/// 方法自己的类型参数也去掉，`<R> R map(Function<? super T, ? extends R>)` 变成
+/// `Object map(Function)`。
+fn effective_sig(db: &dyn Db, candidate: &MethodCandidate) -> Arc<MethodSig> {
+    let sig = method_sig(db, candidate.id);
+    if !candidate.raw {
+        return sig;
+    }
+    Arc::new(MethodSig {
+        params: sig.params.iter().map(|p| p.erasure(db)).collect(),
+        ret: sig.ret.erasure(db),
+        throws: sig.throws.iter().map(|t| t.erasure(db)).collect(),
+        varargs: sig.varargs,
+        n_type_params: 0,
+        data: sig.data.clone(),
+    })
+}
+
 /// 在候选里选出要调用的方法。
 ///
 /// - `extra_owners`：除方法自身之外也待推断的类型参数所有者（菱形构造时是被构造的类）。
@@ -685,10 +750,13 @@ pub fn resolve_call(
     let mut fallback_arity_matches = false;
 
     for candidate in candidates {
-        let sig = method_sig(db, candidate.id);
+        let sig = effective_sig(db, candidate);
         // 显式写出的类型实参个数必须和方法的类型参数个数相同，否则这个方法不适用
-        // （JLS §15.12.2.1、§15.9.3）：`new <String> G(null)` 不会选 `<T, U> G(String)`
-        if !explicit_type_args.is_empty() && explicit_type_args.len() != sig.n_type_params as usize
+        // （JLS §15.12.2.1、§15.9.3）：`new <String> G(null)` 不会选 `<T, U> G(String)`。
+        // 原始类型的接收者上显式类型实参会被忽略（JLS §4.8），按声明处的类型参数个数检查。
+        let declared_type_params = method_sig(db, candidate.id).n_type_params;
+        if !explicit_type_args.is_empty()
+            && explicit_type_args.len() != declared_type_params as usize
         {
             continue;
         }
@@ -696,7 +764,8 @@ pub fn resolve_call(
         let mut owners = vec![method_owner];
         owners.extend_from_slice(extra_owners);
 
-        let explicit = !explicit_type_args.is_empty();
+        // 擦除后的候选没有自己的类型参数，显式类型实参不参与检查
+        let explicit = !explicit_type_args.is_empty() && !candidate.raw;
         let n = sig.params.len();
         let fixed_arity = args.len() == n;
         let variable_arity = sig.varargs && n > 0 && args.len() >= n - 1;
@@ -705,13 +774,12 @@ pub fn resolve_call(
             let mut inference = Inference::new(owners.clone());
             if explicit_type_args.len() == sig.n_type_params as usize {
                 for (idx, ty) in explicit_type_args.iter().enumerate() {
-                    inference.bindings.insert(
-                        TypeParamId {
-                            owner: method_owner,
-                            idx: idx as u32,
-                        },
-                        ty.clone(),
-                    );
+                    let param = TypeParamId {
+                        owner: method_owner,
+                        idx: idx as u32,
+                    };
+                    inference.bindings.insert(param, ty.clone());
+                    inference.fixed.push(param);
                 }
             }
             let mut call = Call {

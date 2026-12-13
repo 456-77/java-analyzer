@@ -9,7 +9,7 @@ use base_db::{Db, SourceFile};
 use hir::{
     class_header, field_constant, field_data, field_ty, is_assignable, lombok_onx_element,
     lookup_class, method_sig, resolve_type_path, ClassId, ClassKind, Definition, MethodData,
-    MethodId, Modifiers, PrimitiveType, Semantics, Ty, TypeNs,
+    MethodId, Modifiers, PrimitiveType, Semantics, Ty, TypeNs, Wildcard,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -17,7 +17,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use crate::{Diagnostic, DiagnosticCode, Severity};
+use crate::{hierarchy_is_resolved, Diagnostic, DiagnosticCode, Severity};
 
 pub(crate) fn annotation_use_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
     let text = file.text(db);
@@ -280,6 +280,11 @@ fn assignable(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
     if is_assignable(db, actual, expected) {
         return true;
     }
+    // 层次结构解析不全时（父类型缺失、来自还没加载的 jar）子类型关系不可靠，可能把本来的
+    // 子类当成不兼容：类字面量参数不下结论（宁可漏报）。别的类型照常检查。
+    if class_literal_hierarchy_unresolved(db, actual, expected) {
+        return true;
+    }
     // 常量收窄（JLS 5.2）：int / char 常量可以赋给 byte、short、char。
     // 值的范围不再细分：放不下的常量宁可漏报。
     matches!(
@@ -292,6 +297,50 @@ fn assignable(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
             Ty::Primitive(PrimitiveType::Byte | PrimitiveType::Short)
         )
     )
+}
+
+/// 两边都是 `Class<...>`、但组件类型（或它的上界）的继承链没解析全：`Class<Sub>` 能否
+/// 赋给 `Class<? extends Base>` 取决于 `Sub` 的父类型，解析不全时不能报不兼容。
+fn class_literal_hierarchy_unresolved(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
+    fn component<'a>(db: &dyn Db, ty: &'a Ty) -> Option<&'a Ty> {
+        match ty {
+            Ty::Class(class, args)
+                if args.len() == 1 && class.binary_name(db) == "java/lang/Class" =>
+            {
+                args.first()
+            }
+            _ => None,
+        }
+    }
+    match (component(db, actual), component(db, expected)) {
+        (Some(actual), Some(expected)) => {
+            !hierarchy_resolved_ty(db, actual) || !hierarchy_resolved_ty(db, expected)
+        }
+        _ => false,
+    }
+}
+
+/// 类型里出现的每个类的继承链都解析得了。`Class<Sub>` 这样的类字面量的赋值检查依赖
+/// `Sub` 和界类型的层次结构，解析不全时不能据此报不兼容。
+fn hierarchy_resolved_ty(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            hierarchy_is_resolved(db, *class)
+                && args.iter().all(|arg| hierarchy_resolved_ty(db, arg))
+        }
+        Ty::Array(element) => hierarchy_resolved_ty(db, element),
+        Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+            hierarchy_resolved_ty(db, bound)
+        }
+        Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            hierarchy_resolved_ty(db, upper)
+                && lower
+                    .as_ref()
+                    .is_none_or(|lower| hierarchy_resolved_ty(db, lower))
+        }
+        Ty::Intersection(parts) => parts.iter().all(|part| hierarchy_resolved_ty(db, part)),
+        _ => true,
+    }
 }
 
 fn mismatch_message(db: &dyn Db, actual: &Ty, expected: &Ty) -> String {
@@ -371,11 +420,33 @@ fn expr_ty(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<Ty> {
         ast::Expr::CastExpr(cast) => Some(ctx.sema.resolve_type(ctx.file, &cast.ty()?)),
         ast::Expr::NameExpr(name) => name_ty(ctx, &name.name_ref()?),
         ast::Expr::FieldAccess(field) => name_ty(ctx, &field.name_ref()?),
-        // `Foo.class` 的类型是 `Class<Foo>`；组件类型拿不到时用 ?，对赋值检查最宽松
-        ast::Expr::ClassLiteral(_) => lookup_class(ctx.db, "java/lang/Class")
-            .map(|class| Ty::class_with_args(class, vec![Ty::Unknown])),
+        ast::Expr::ClassLiteral(literal) => class_literal_ty(ctx, literal),
         _ => None,
     }
+}
+
+/// 类字面量 `Foo.class` / `int.class` 的类型 `Class<Foo>` / `Class<Integer>`。组件类型
+/// 拿不到时用 ?，对赋值检查最宽松。
+fn class_literal_ty(ctx: &Ctx<'_, '_>, literal: &ast::ClassLiteral) -> Option<Ty> {
+    let class = lookup_class(ctx.db, "java/lang/Class")?;
+    let inner = if let Some(ty) = literal.ty() {
+        ctx.sema.resolve_type(ctx.file, &ty)
+    } else {
+        // `Foo.class` / `a.b.Foo.class` 在表达式位置上是名字（NameExpr / FieldAccess）
+        let segments = crate::typeck::class_literal_segments(&literal.expr()?)?;
+        let scope = ctx.sema.type_scope(ctx.file, literal.syntax());
+        match resolve_type_path(ctx.db, &scope, &segments)? {
+            TypeNs::Class(class) => Ty::class(class),
+            TypeNs::TypeParam(param) => Ty::TypeParam(param),
+        }
+    };
+    // `void.class` 的类型是 `Class<Void>`：类字面量里的组件类型也要装箱
+    let element = if inner == Ty::Void {
+        Ty::well_known(ctx.db, "java/lang/Void")
+    } else {
+        inner.boxed(ctx.db)
+    };
+    Some(Ty::class_with_args(class, vec![element]))
 }
 
 fn literal_ty(db: &dyn Db, literal: &ast::Literal) -> Option<Ty> {

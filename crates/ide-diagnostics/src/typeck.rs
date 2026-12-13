@@ -8398,7 +8398,7 @@ fn repeatable_container(
 }
 
 /// `Foo` / `a.b.Foo` 表达式的各段名字。
-fn class_literal_segments(expr: &ast::Expr) -> Option<Vec<syntax::SmolStr>> {
+pub(crate) fn class_literal_segments(expr: &ast::Expr) -> Option<Vec<syntax::SmolStr>> {
     match expr {
         ast::Expr::NameExpr(it) => Some(vec![it.name_ref()?.text()]),
         ast::Expr::FieldAccess(it) => {
