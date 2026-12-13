@@ -1178,7 +1178,7 @@ fn add_super_builder(
     out.push(builder);
 }
 
-/// `@FieldNameConstants`：内部类 `Fields`，每个实例字段一个同名的字符串常量（`asEnum` 时是枚举）。
+/// `@FieldNameConstants`：内部类 `Fields`，每个符合条件的字段一个同名的字符串常量（`asEnum` 时是枚举）。
 fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassData> {
     let ann = &data.annotations;
     let bits = level(ann, "FieldNameConstants", "level")
@@ -1195,11 +1195,17 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
         .enumerate()
         .filter(|(idx, f)| {
             let list = input.annotations(*idx);
-            !f.flags.is_static()
+            if has_qualified(list, "FieldNameConstants.Exclude") {
+                return false;
+            }
+            // `@Include` 优先于其余规则：静态字段、`$` 开头的字段和枚举常量也能显式加入
+            if has_qualified(list, "FieldNameConstants.Include") {
+                return true;
+            }
+            !only_included
+                && !f.flags.is_static()
                 && !f.is_enum_constant()
                 && !f.name.starts_with('$')
-                && !has_qualified(list, "FieldNameConstants.Exclude")
-                && (!only_included || has_qualified(list, "FieldNameConstants.Include"))
         })
         .map(|(_, f)| f)
         .collect();
@@ -2315,6 +2321,25 @@ mod tests {
             methods_of(text, "MyEx"),
             ["<init>/0", "<init>/1", "<init>/1", "<init>/2"]
         );
+    }
+
+    #[test]
+    fn field_name_constants_includes_explicit_static_fields() {
+        // 静态字段默认跳过，`@Include` 显式加入；`@Exclude` 优先于 `@Include`
+        let text = "@lombok.experimental.FieldNameConstants class A { String name; static int plain; @FieldNameConstants.Include static int key; @FieldNameConstants.Include @FieldNameConstants.Exclude int both; }";
+        let fields = class_of(text, "Fields");
+        let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["name", "key"]);
+        assert_eq!(
+            fields.fields[1].constant,
+            Some(FieldConstant::Str("key".into()))
+        );
+
+        // `onlyExplicitlyIncluded`：只有 `@Include` 的字段，静态和实例都一样
+        let text = "@lombok.experimental.FieldNameConstants(onlyExplicitlyIncluded = true) class B { String plain; @FieldNameConstants.Include static String key; @FieldNameConstants.Include int instance; }";
+        let fields = class_of(text, "Fields");
+        let names: Vec<_> = fields.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["key", "instance"]);
     }
 
     #[test]

@@ -3587,6 +3587,43 @@ import lombok.*;
     }
 }
 
+/// `@FieldNameConstants.Include` 的静态字段也生成 `Fields` 常量，常量解析回字段声明。
+#[test]
+fn goto_definition_of_lombok_field_name_constants() {
+    let fx = fixture(
+        r#"
+//- /lombok/experimental/FieldNameConstants.java
+package lombok.experimental;
+public @interface FieldNameConstants {
+    boolean onlyExplicitlyIncluded() default false;
+    @interface Include {}
+    @interface Exclude {}
+}
+//- /app/Config.java
+package app;
+import lombok.experimental.FieldNameConstants;
+@FieldNameConstants
+public class Config {
+    @FieldNameConstants.Include
+    static String staticKey;
+    @FieldNameConstants.Include
+    String instance;
+}
+//- /app/Main.java
+package app;
+class Main {
+    String run() {
+        return Config.Fields.staticK$0ey + Config.Fields.instance;
+    }
+}
+"#,
+    );
+    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let nav = &result.info[0];
+    assert_eq!(nav.kind, SymbolKind::Field);
+    assert_eq!(slice(&fx, &nav.file, nav.focus_range), "staticKey");
+}
+
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);

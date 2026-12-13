@@ -42,6 +42,8 @@ import lombok.experimental.FieldNameConstants;
 public class Person {
     private String /*@name_field*/name;
     private int age;
+    @FieldNameConstants.Include
+    private static String /*@static_field*/staticName;
     @FieldNameConstants.Exclude
     private int internal;
 }
@@ -98,6 +100,7 @@ package app;
 class Main {
     String run(Person person, Person other) throws ParseException {
         String key = Person.Fields./*@name_const*/name;
+        String staticKey = Person.Fields./*@static_const*/staticName;
         switch (key) {
             case Person.Fields.age:
                 break;
@@ -117,6 +120,7 @@ class Main {
 }
 //? diag none
 //? def name_const -> name_field
+//? def static_const -> static_field
 //? complete fields has name age
 //? complete fields lacks internal
 //? diag only field-may-be-final
