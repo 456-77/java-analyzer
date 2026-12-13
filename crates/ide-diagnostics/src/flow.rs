@@ -293,17 +293,19 @@ impl Flow<'_> {
             };
             let targets_body = match label {
                 Some(label) => labels.iter().any(|l| *l == label.text()),
-                // 不带标签的跳转作用于最近的循环（`break` 还有 switch）
+                // 不带标签的跳转作用于最近的循环（`break` 还有 switch）。循环体直接就是
+                // 这条跳转语句时（`for (;;) break;`），跳转的目标就是这个循环本身。
                 None => {
                     !labeled_only
-                        && !node.ancestors().skip(1).take_while(|a| a != body).any(|a| {
-                            LOOPS.contains(&a.kind())
-                                || (!continues
-                                    && matches!(
-                                        a.kind(),
-                                        SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR
-                                    ))
-                        })
+                        && (node == *body
+                            || !node.ancestors().skip(1).take_while(|a| a != body).any(|a| {
+                                LOOPS.contains(&a.kind())
+                                    || (!continues
+                                        && matches!(
+                                            a.kind(),
+                                            SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR
+                                        ))
+                            }))
                 }
             };
             if targets_body {
@@ -340,8 +342,13 @@ impl Flow<'_> {
     }
 
     /// 同 [`Self::block`]，但可以指定进入块时是否可达（常量条件为假的循环体不可达）。
-    fn block_entry(&mut self, block: &ast::Block, mut reachable: bool) -> bool {
-        for stmt in block.statements() {
+    fn block_entry(&mut self, block: &ast::Block, reachable: bool) -> bool {
+        self.statements(block.statements(), reachable)
+    }
+
+    /// 按顺序分析一组语句，`reachable` 表示进入第一条语句时是否可达。返回最后能否正常结束。
+    fn statements(&mut self, stmts: impl Iterator<Item = ast::Stmt>, mut reachable: bool) -> bool {
+        for stmt in stmts {
             if !reachable {
                 // 局部类声明、空语句跟在后面不算错
                 if !matches!(
@@ -382,11 +389,27 @@ impl Flow<'_> {
         }
     }
 
-    /// 常量条件为假的循环体不可达（JLS §14.22）：报告体里第一条不可达的语句。
+    /// 常量条件为假的循环体不可达（JLS §14.22）：报告体里第一条不可达的语句。体是一个
+    /// 只有空语句 / 局部类声明的块时，javac 把整个块（`{`）当作不可达语句。
     fn unreachable_body(&mut self, body: &ast::Stmt) {
         match body {
             ast::Stmt::Block(block) => {
+                let before = self.out.len();
                 self.block_entry(block, false);
+                if self.out.len() == before {
+                    let range = block
+                        .syntax()
+                        .first_token()
+                        .map(|t| t.text_range())
+                        .unwrap_or_else(|| block.syntax().text_range());
+                    self.out.push(Diagnostic {
+                        range,
+                        message: base_db::tr!("不可达的语句", "Unreachable statement"),
+                        severity: Severity::Error,
+                        code: DiagnosticCode::UnreachableCode,
+                        unused: true,
+                    });
+                }
             }
             stmt => {
                 self.out.push(Diagnostic {
@@ -500,34 +523,32 @@ impl Flow<'_> {
                 }
             }
             ast::Stmt::SwitchStmt(switch) => {
-                // 分支里的块照常检查。没有 `default` 的普通 switch 可能一个分支都不进，
-                // 一定能正常结束；其余情形整体能否结束不精确建模
-                if !switch_may_match_nothing(switch.syntax()) {
-                    self.uncertain = true;
+                // 分支里的语句照常检查：`break` / `return` / `throw` 之后的语句不可达。
+                let Some(block) = switch.block() else {
+                    return true;
+                };
+                let cases: Vec<ast::SwitchCase> = block.cases().collect();
+                // 箭头分支互不贯穿，任意一个能正常结束，switch 之后就可到达
+                let mut arrow_completes = false;
+                // 冒号形式的分支按书写顺序贯穿，最后一组能否正常结束决定 switch 的出口
+                let mut last_group_completes: Option<bool> = None;
+                for case in &cases {
+                    let completes = self.statements(case.statements(), true);
+                    if case.is_arrow() {
+                        arrow_completes |= completes;
+                    } else {
+                        last_group_completes = Some(completes);
+                    }
                 }
-                let blocks: Vec<ast::Block> = switch
-                    .syntax()
-                    .descendants()
-                    .filter(|n| n.parent().is_some_and(|p| p.kind() != SyntaxKind::BLOCK))
-                    .filter_map(ast::Block::cast)
-                    .filter(|b| {
-                        // 只取直接属于这个 switch 的块（不进入 lambda、嵌套语句）
-                        b.syntax()
-                            .ancestors()
-                            .skip(1)
-                            .take_while(|a| a != switch.syntax())
-                            .all(|a| {
-                                !matches!(
-                                    a.kind(),
-                                    SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
-                                ) && !ast::Stmt::can_cast(a.kind())
-                            })
-                    })
-                    .collect();
-                for block in blocks {
-                    self.block(&block);
-                }
-                true
+                // 跳出这个 switch 的 `break`（标签写在这个 switch 上时也认得）
+                let labels = own_labels(switch.syntax());
+                let breaks = self.jumps_to(switch.syntax(), &labels, false, false);
+                // 没有 `default` 的普通 switch 可能一个分支都不进
+                cases.is_empty()
+                    || breaks
+                    || arrow_completes
+                    || last_group_completes == Some(true)
+                    || switch_may_match_nothing(switch.syntax())
             }
             _ => true,
         }
@@ -708,6 +729,20 @@ impl DefiniteAssignment<'_> {
     /// 按求值顺序走一遍表达式（或任何不含需要单独处理的语句的节点）。
     pub(crate) fn expr(&mut self, node: &SyntaxNode) {
         match node.kind() {
+            // lambda 体在声明处不执行，里面的赋值不算到外面；但 javac 仍然检查字段在
+            // lambda 体里的读取（外层此刻是否一定已赋值），所以按当前状态走一遍再还原。
+            SyntaxKind::LAMBDA_EXPR if self.reportable.is_some() => {
+                let Some(lambda) = ast::LambdaExpr::cast(node.clone()) else {
+                    return;
+                };
+                let saved = self.assigned;
+                if let Some(body) = lambda.body_block() {
+                    self.expr(body.syntax());
+                } else if let Some(body) = lambda.body_expr() {
+                    self.expr(body.syntax());
+                }
+                self.assigned = saved;
+            }
             SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => {}
             SyntaxKind::NAME_REF => {
                 if self.refs.contains(&node.text_range()) {
@@ -1638,6 +1673,12 @@ mod tests {
             [(DiagnosticCode::UnreachableCode, "g();".to_owned())]
         );
 
+        // 空体：javac 把整个块（`{`）当成不可达语句
+        let diags = flow("class A { void f() { while (false) { } g(); } void g() {} }");
+        assert_eq!(diags, [(DiagnosticCode::UnreachableCode, "{".to_owned())]);
+        let diags = flow("class A { void f() { while (false) { ; } g(); } void g() {} }");
+        assert_eq!(diags, [(DiagnosticCode::UnreachableCode, "{".to_owned())]);
+
         // 条件不是常量：循环体照常分析
         let ok = flow(
             "class A { void f(boolean c) { while (c) { g(); } for (; c; ) { g(); } } void g() {} }",
@@ -1659,6 +1700,85 @@ mod tests {
             "class A { void f() { if (false) { g(); } do { g(); } while (false); } void g() {} }",
         );
         assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    /// #644：循环体直接就是一条不带块的 `break` 时，它仍然会跳出这个循环。
+    #[test]
+    fn bare_break_body_completes_the_loop() {
+        let ok = flow("class A { void f() { for (;;) break; } }");
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let ok = flow("class A { int f() { while (true) break; return 1; } }");
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let diags = flow("class A { int f() { for (;;) break; } }");
+        assert_eq!(diags, [(DiagnosticCode::MissingReturn, "}".to_owned())]);
+
+        // 直接是 `continue` 时循环仍不会结束
+        let diags = flow("class A { void f() { while (true) continue; g(); } void g() {} }");
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "g();".to_owned())]
+        );
+    }
+
+    /// #635：switch 分支里跳转之后的语句不可达；所有分支都不正常结束时 switch 之后的
+    /// 语句也不可达。
+    #[test]
+    fn switch_case_reachability() {
+        let diags = flow(
+            "class A { void f(int x) { switch (x) { case 1: f(x); break; f(x); default: break; } } }",
+        );
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "f(x);".to_owned())]
+        );
+
+        let diags = flow(
+            "class A { void f(int x) { switch (x) { case 1: throw new RuntimeException(); f(x); default: break; } } }",
+        );
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "f(x);".to_owned())]
+        );
+
+        let diags = flow(
+            "class A { int f(int x) { switch (x) { case 1: return 0; default: return 1; } return 2; } }",
+        );
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "return 2;".to_owned())]
+        );
+
+        // 有 break 出口、或可能一个分支都不进时，switch 之后仍可达
+        let ok = flow(
+            "class A { int f(int x) { switch (x) { case 1: break; default: return 1; } return 2; } }",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let ok = flow("class A { int f(int x) { switch (x) { case 1: return 0; } return 2; } }");
+        assert!(ok.is_empty(), "{ok:?}");
+
+        // 箭头分支：任意一个能正常结束就可到达
+        let ok = flow(
+            "class A { int f(int x) { switch (x) { case 1 -> { } default -> { return 1; } } return 2; } }",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        let diags = flow(
+            "class A { int f(int x) { switch (x) { case 1 -> { return 0; } default -> { return 1; } } return 2; } }",
+        );
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "return 2;".to_owned())]
+        );
+
+        // 分支里的 `break` 之后仍然只报一条
+        let diags = flow(
+            "class A { void f(int x) { switch (x) { case 1: break; g(); g(); default: break; } } void g() {} }",
+        );
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnreachableCode, "g();".to_owned())]
+        );
     }
 
     #[test]

@@ -678,7 +678,9 @@ impl Checker<'_> {
     }
 
     /// try-with-resources 的资源在退出时隐含调用的 `close()` 声明的异常。
-    /// 资源的类型或 `close()` 确定不了时为 `None`。
+    /// 资源的类型或 `close()` 确定不了时为 `None`。类型变量取它上界里的 `close()`：
+    /// `<T extends AutoCloseable>` 要抛 `Exception`，`<T extends R>` 要抛 `R.close()`
+    /// 声明的异常。
     fn close_throws(&self, resource: &ast::Resource, result: &InferenceResult) -> Option<Vec<Ty>> {
         let ty = match resource.declarator().and_then(|d| d.name()) {
             Some(name) => result
@@ -688,24 +690,40 @@ impl Checker<'_> {
                 .expr()
                 .and_then(|e| result.type_of(e.syntax().text_range()).cloned()),
         };
-        let ty @ Ty::Class(..) = ty? else {
-            return None;
-        };
-        if ty.contains_unknown() {
+        self.close_throws_of(&ty?, 0)
+    }
+
+    fn close_throws_of(&self, ty: &Ty, depth: u32) -> Option<Vec<Ty>> {
+        // 循环上界（`<T extends U, U extends T>`）不建模
+        if depth > 16 {
             return None;
         }
-        let candidates: Vec<_> = lookup_methods(self.db, &ty, "close")
-            .into_iter()
-            .filter(|candidate| method_sig(self.db, candidate.id).params.is_empty())
-            .collect();
-        // 取最派生的那个声明（子类覆写时可以收窄 `throws`）
-        let most_derived = candidates.iter().find(|candidate| {
-            candidates.iter().all(|other| {
-                other.id.class == candidate.id.class
-                    || !is_subclass_of(self.db, other.id.class, candidate.id.class)
-            })
-        })?;
-        Some(method_sig(self.db, most_derived.id).throws.clone())
+        match ty {
+            Ty::TypeParam(id) => hir::type_param_bounds(self.db, *id)
+                .iter()
+                .find_map(|bound| self.close_throws_of(bound, depth + 1)),
+            Ty::Intersection(bounds) => bounds
+                .iter()
+                .find_map(|bound| self.close_throws_of(bound, depth + 1)),
+            Ty::Class(..) => {
+                if ty.contains_unknown() {
+                    return None;
+                }
+                let candidates: Vec<_> = lookup_methods(self.db, ty, "close")
+                    .into_iter()
+                    .filter(|candidate| method_sig(self.db, candidate.id).params.is_empty())
+                    .collect();
+                // 取最派生的那个声明（子类覆写时可以收窄 `throws`）
+                let most_derived = candidates.iter().find(|candidate| {
+                    candidates.iter().all(|other| {
+                        other.id.class == candidate.id.class
+                            || !is_subclass_of(self.db, other.id.class, candidate.id.class)
+                    })
+                })?;
+                Some(method_sig(self.db, most_derived.id).throws.clone())
+            }
+            _ => None,
+        }
     }
 
     /// 在匿名类 / 局部类里不带限定符（或用 `this.`）调用的方法，解析结果不可信：类体自己

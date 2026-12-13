@@ -977,7 +977,6 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     // 改变它，读了它的体都得重新检查）
     let mut known: Option<Arc<FxHashSet<String>>> = None;
 
-    let mut resolved_hierarchy: FxHashMap<hir::ClassId, bool> = FxHashMap::default();
     let mut resolved_names: FxHashMap<(hir::TypeScope, hir::Name), bool> = FxHashMap::default();
     for node in view.nodes() {
         let name_ref = if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
@@ -1052,28 +1051,8 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             continue;
         }
         let on_demand = hir::on_demand_import_candidates(db, file, &name);
-        // 外围各层类的继承链必须完整，否则名字可能是没解析出来的父类型的成员类型。
-        // 类自己的成员类型在类头里不参与解析，所以类头里的名字从外层类查起：否则类头里
-        // 解析不了的父类型（`implements Missing`）让自己的继承链不完整，从而永远不报。
-        let mut enclosing = if scope.in_class_header {
-            scope.class.and_then(|class| hir::outer_class(db, class))
-        } else {
-            scope.class
-        };
-        let mut reliable = true;
-        while let Some(class) = enclosing {
-            let ok = *resolved_hierarchy
-                .entry(class)
-                .or_insert_with(|| hierarchy_is_resolved(db, class));
-            if !ok {
-                reliable = false;
-                break;
-            }
-            enclosing = hir::outer_class(db, class);
-        }
-        if !reliable {
-            continue;
-        }
+        // 类体里的名字只按类体自己的作用域解析。父类型没解析出来时 javac 仍然报
+        // cannot find symbol（继承来的成员类型此时不可知，但按 javac 的行为不拿来兜底）。
         let ambiguous = if on_demand.len() > 1 {
             on_demand
         } else {
@@ -4588,6 +4567,72 @@ class Main {
             "String",
         ];
         assert_eq!(mismatches, expected, "{diags:?}");
+    }
+
+    /// #624：资源表达式只能引用 final / effectively final 变量；资源变量不能被重新赋值。
+    #[test]
+    fn try_resource_expression_must_be_final_variable() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable { public void close() { } }
+    static R make() { return new R(); }
+    R field = new R();
+    void bad(R[] a) {
+        try (make()) { }
+        try (a[0]) { }
+        try (this.field) { }
+        try ((a)) { }
+    }
+    void assigned() { try (R r = new R()) { r = null; } }
+    final R okField = new R();
+    void ok(R r) {
+        try (r) { }
+    }
+    void okField() { try (this.okField) { } }
+}
+"#,
+        );
+        let resources: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEffectivelyFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(resources, ["make()", "a[0]", "field", "(a)"], "{diags:?}");
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["r"], "{diags:?}");
+    }
+
+    /// #624：资源类型是类型变量时，`close()` 的受检异常按上界传播。
+    #[test]
+    fn try_resource_type_variable_close_throws() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable {
+        public void close() throws java.io.IOException { }
+    }
+    static class Quiet implements AutoCloseable { public void close() { } }
+    static <T extends AutoCloseable> void generic(T t) { try (T x = t) { } }
+    static <T extends R> void bounded(T t) { try (T x = t) { } }
+    static <T extends AutoCloseable> void expression(T t) { try (t) { } }
+    static <T extends Quiet> void quiet(T t) { try (T x = t) { } }
+    static <T extends AutoCloseable> void handled(T t) throws Exception {
+        try (T x = t) { }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled.len(), 3, "{diags:?}");
     }
 
     /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
@@ -8565,6 +8610,49 @@ class Main {
         assert_eq!(unresolved, ["Missing", "Nope"], "{diags:?}");
     }
 
+    /// #645：父类型解析不了时，类体里自己解析不了的类型名仍然要报（继承来的成员类型
+    /// 不应该成为沉默的理由）。
+    #[test]
+    fn unresolved_body_types_after_unresolved_supertype() {
+        let diags = check(
+            r#"
+class Base extends Missing {
+    Undefined u;
+    void m(Undefined2 p) {}
+}
+
+class Outer extends Missing {
+    class Inner {
+        Undefined3 u;
+    }
+}
+
+class Known { class Member {} }
+class UsesKnown extends Known {
+    Member ok;
+    Nope bad;
+}
+"#,
+        );
+        let unresolved: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                "Missing",
+                "Undefined",
+                "Undefined2",
+                "Missing",
+                "Undefined3",
+                "Nope"
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// 构造器访问检查：private 构造器在其他类里、包外 protected 构造器（普通 `new`，
     /// 不是声明匿名类）都要报；同包、匿名子类、public、外层类里的嵌套类不报。
     #[test]
@@ -11542,6 +11630,120 @@ class LocalAfterThis extends Base {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(assigns, ["fg", "ff", "f"], "{diags:?}");
+    }
+
+    /// #618：序言里先给 blank final 赋值、再 `this(...)` 委托时，被委托的构造器可能
+    /// 再赋一次，javac 报 "might already have been assigned"。
+    #[test]
+    fn blank_final_assigned_before_this_delegation() {
+        let diags = check(
+            r#"
+class Main {
+    static class Repro {
+        final int f;
+        Repro() { f = 1; this(2); }
+        Repro(int x) { f = x; }
+    }
+
+    static class CleanInitializerThenDelegate {
+        final int f;
+        { f = 1; }
+        CleanInitializerThenDelegate() { this(2); }
+        CleanInitializerThenDelegate(int x) { }
+    }
+
+    static class CleanDelegateOnly {
+        final int f;
+        CleanDelegateOnly() { this(1); }
+        CleanDelegateOnly(int x) { f = x; }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["this(2)"], "{diags:?}");
+    }
+
+    /// #628：构造器里的 lambda 给 blank final 字段赋值：lambda 可能不执行（字段仍未
+    /// 初始化），也可能执行多次（重复赋值），javac 两条都报。
+    #[test]
+    fn blank_final_assignment_in_constructor_lambda() {
+        let diags = check(
+            r#"
+class Main {
+    static class L1 {
+        final int x;
+        L1() { Runnable r = () -> { x = 1; }; }
+    }
+
+    static class ReadInside {
+        final int x;
+        ReadInside() { Runnable r = () -> { int y = x; }; x = 1; }
+    }
+
+    static class AssignedBeforeLambda {
+        final int x;
+        AssignedBeforeLambda() { x = 1; Runnable r = () -> { int y = x; }; }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["x"], "{diags:?}");
+        let uninit_fields: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uninit_fields, ["}"], "{diags:?}");
+        let uninit_reads: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uninit_reads, ["x"], "{diags:?}");
+    }
+
+    /// #636：构造器里通过别的实例给 final 字段赋值也是非法的，只有简单名 / `this.x` 例外。
+    #[test]
+    fn final_field_assignment_through_another_instance() {
+        let diags = check(
+            r#"
+class Main {
+    static class FF1 {
+        final int c;
+        FF1() { c = 1; }
+        FF1(FF1 o) { o.c = 2; }
+    }
+
+    static class FF2 {
+        final int c;
+        FF2() { c = 1; }
+        FF2(FF2 o) { FF2 x = o; x.c = 2; }
+    }
+
+    static class Clean {
+        final int c;
+        Clean() { this.c = 1; }
+        Clean(Clean o) { this(); }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["c", "c"], "{diags:?}");
     }
 
     /// lambda 写在没有目标类型的位置（运算符的操作数、调用的接收者）报；赋值、实参、返回值、

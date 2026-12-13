@@ -246,11 +246,16 @@ fn final_assignments(
             _ => {
                 let has_initializer = ast::VariableDeclarator::cast(declarator.clone())
                     .is_some_and(|d| d.initializer().is_some());
+                // try-with-resources 的资源是隐含 final 的，进入体时已经有值
+                let resource = declarator
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::RESOURCE);
                 (
-                    declarator
-                        .parent()
-                        .is_some_and(|p| has_final(&p) || is_lombok_val(db, &p)),
-                    has_initializer,
+                    resource
+                        || declarator
+                            .parent()
+                            .is_some_and(|p| has_final(&p) || is_lombok_val(db, &p)),
+                    resource || has_initializer,
                 )
             }
         };
@@ -804,6 +809,70 @@ fn not_effectively_final(
             name.text_range(),
             DiagnosticCode::NotEffectivelyFinal,
             message.to_owned(),
+        ));
+    }
+}
+
+/// try-with-resources 的表达式形式（JLS §14.20.3）：只能是对 final / effectively final
+/// 变量的引用（`x`、`this.x`、`C.x`），不能是调用、数组元素、`new` 或括号里的表达式；
+/// 字段必须声明为 `final`。局部变量是否 effectively final 由 [`not_effectively_final`]
+/// 负责，这里不重复报。
+fn resource_expressions(
+    db: &dyn Db,
+    body: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    for resource in body.descendants().filter_map(ast::Resource::cast) {
+        if resource.declarator().is_some() {
+            continue;
+        }
+        let Some(expr) = resource.expr() else {
+            continue;
+        };
+        let field_name = match &expr {
+            ast::Expr::NameExpr(name) => name.name_ref().filter(|name| {
+                matches!(
+                    result.resolution(name.syntax().text_range()),
+                    Some(Resolution::Field(_))
+                )
+            }),
+            ast::Expr::FieldAccess(access) => access.name_ref().filter(|name| {
+                matches!(
+                    result.resolution(name.syntax().text_range()),
+                    Some(Resolution::Field(_))
+                )
+            }),
+            // 其它写法都不是变量引用（括号也不行）
+            _ => {
+                out.push(error(
+                    expr.syntax().text_range(),
+                    DiagnosticCode::NotEffectivelyFinal,
+                    base_db::tr!(
+                        "try-with-resources 的资源必须是变量声明，或者是对 final / effectively final 变量的引用",
+                        "The try-with-resources resource must either be a variable declaration or an expression denoting a reference to a final or effectively final variable"
+                    ),
+                ));
+                continue;
+            }
+        };
+        let Some(name) = field_name else {
+            continue;
+        };
+        let Some(Resolution::Field(field)) = result.resolution(name.syntax().text_range()) else {
+            continue;
+        };
+        if field_flags(db, *field).is_some_and(|flags| flags.contains(Modifiers::FINAL)) {
+            continue;
+        }
+        out.push(error(
+            name.syntax().text_range(),
+            DiagnosticCode::NotEffectivelyFinal,
+            base_db::tr!(
+                "用作 try-with-resources 资源的变量 `{}` 既不是 final 也不是 effectively final",
+                "Variable `{}` used as a try-with-resources resource is neither final nor effectively final",
+                name.text()
+            ),
         ));
     }
 }
@@ -8661,6 +8730,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let node = file_body.node.clone();
         let result = file_body.result(view);
         final_assignments(db, sema, file, &node, &result, out);
+        resource_expressions(db, &node, &result, out);
         not_effectively_final(db, sema, file, &node, &result, out);
         member_access(db, sema, file, &node, &result, out);
         static_context(db, sema, file, &node, &result, out);

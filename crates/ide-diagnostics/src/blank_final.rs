@@ -79,6 +79,8 @@ pub(crate) struct MaybeAssigned<'a> {
     reset: Option<(TextRange, bool)>,
     /// 遇到 `this(...)` 时算作可能已赋值：blank final 字段由被委托的构造器负责
     delegation_assigns: bool,
+    /// lambda 体里的赋值算作可能重复：lambda 可能被调用多次（只用于 blank final 字段）
+    lambda_repeats: bool,
 }
 
 impl<'a> MaybeAssigned<'a> {
@@ -89,12 +91,18 @@ impl<'a> MaybeAssigned<'a> {
             contexts: Vec::new(),
             reset: None,
             delegation_assigns: false,
+            lambda_repeats: false,
         }
     }
 
     /// `this(...)` 委托之后算作可能已赋值（只用于 blank final 字段；局部变量不受委托影响）。
     pub(crate) fn delegation_assigns(&mut self) {
         self.delegation_assigns = true;
+    }
+
+    /// lambda 体里的赋值算作可能重复（只用于 blank final 字段；局部变量由捕获规则处理）。
+    pub(crate) fn repeat_in_lambda(&mut self) {
+        self.lambda_repeats = true;
     }
 
     /// 变量在 `range` 里的声明处重新开始：循环体里声明的局部变量每一轮都是新的。
@@ -283,7 +291,25 @@ impl<'a> MaybeAssigned<'a> {
             return state;
         }
         match node.kind() {
-            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => state,
+            // lambda 体在声明处不执行：外层的“是否可能已赋值”保持原样。但 blank final
+            // 字段在 lambda 体里的赋值可能随多次调用重复，进入时按“可能已赋值”分析。
+            SyntaxKind::LAMBDA_EXPR => {
+                if self.lambda_repeats {
+                    if let Some(lambda) = ast::LambdaExpr::cast(node.clone()) {
+                        let inner = MaybeState {
+                            reachable: state.reachable,
+                            assigned: true,
+                        };
+                        if let Some(body) = lambda.body_block() {
+                            self.any(body.syntax(), inner);
+                        } else if let Some(body) = lambda.body_expr() {
+                            self.expr(body.syntax(), inner);
+                        }
+                    }
+                }
+                state
+            }
+            SyntaxKind::CLASS_BODY => state,
             SyntaxKind::VARIABLE_DECLARATOR => {
                 let mut state = self.expr_children(node, state);
                 if let Some((range, initial)) = self.reset {
@@ -299,13 +325,17 @@ impl<'a> MaybeAssigned<'a> {
             SyntaxKind::BINARY_EXPR => self.binary(node, state),
             // switch 语句由 `stmt` 处理，switch 表达式出现在表达式位置
             SyntaxKind::SWITCH_EXPR => self.switch(node, state),
-            // `this(...)` 之后，被委托的构造器可能已经给字段赋过值
+            // `this(...)` 之后，被委托的构造器可能已经给字段赋过值；之前已经赋过值时，
+            // 这次委托也可能再赋一次（JLS §16.9）
             SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL => {
                 let mut state = self.expr_children(node, state);
-                if self.delegation_assigns
+                let delegation = self.delegation_assigns
                     && ast::ExplicitConstructorCall::cast(node.clone())
-                        .is_some_and(|call| !call.is_super())
-                {
+                        .is_some_and(|call| !call.is_super());
+                if delegation {
+                    if state.assigned {
+                        self.report(node.text_range());
+                    }
                     state.assigned = true;
                 }
                 state

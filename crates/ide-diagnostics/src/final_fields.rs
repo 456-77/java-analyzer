@@ -106,11 +106,9 @@ enum Context {
 }
 
 fn context_of(sema: &Semantics<'_>, file: SourceFile, target: &SyntaxNode) -> Context {
-    let mut in_lambda = false;
     let mut inner = target.clone();
     for ancestor in target.ancestors().skip(1) {
         match ancestor.kind() {
-            SyntaxKind::LAMBDA_EXPR => in_lambda = true,
             SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT => {
                 let is_static = match inner.kind() {
                     SyntaxKind::METHOD_DECL => return Context::Method,
@@ -121,9 +119,6 @@ fn context_of(sema: &Semantics<'_>, file: SourceFile, target: &SyntaxNode) -> Co
                     SyntaxKind::FIELD_DECL => has_modifier(&inner, SyntaxKind::STATIC_KW),
                     _ => return Context::Unknown,
                 };
-                if in_lambda {
-                    return Context::Unknown;
-                }
                 let class = (ancestor.kind() == SyntaxKind::CLASS_BODY)
                     .then(|| class_of_body(sema, file, &ancestor))
                     .flatten();
@@ -164,8 +159,9 @@ pub(crate) fn may_assign_final_field(
             if has_initializer(db, field)? {
                 return Some(false);
             }
-            // `Foo.X = ..`、`other.x = ..` 这些限定形式不判断
-            target_name(target)?.1.then_some(true)
+            // 只有简单名和 `this.x` 可以给本类的 blank final 字段赋值；`other.x`、`Foo.X`
+            // 等限定形式一律非法（匿名类 / 局部类的构造器已经在上面的类比较里排除了）
+            Some(target_name(target)?.1)
         }
     }
 }
@@ -485,6 +481,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
             let mut analysis = MaybeAssigned::new(&uses.assignments);
             // `this(...)` 委托之后 blank final 由被委托的构造器负责
             analysis.delegation_assigns();
+            analysis.repeat_in_lambda();
             let mut assigned = false;
             for (init_static, node) in &initializers {
                 if *init_static != is_static {
@@ -497,9 +494,15 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                     let Some(block) = ctor.body() else {
                         continue;
                     };
-                    // 序言里的赋值按书写顺序参与分析：`fg = x; super(x); fg = x + 1;` 的第二次
-                    // 赋值是重复；`this(...)` 由 MaybeAssigned 当作“可能已赋值”。
-                    analysis.run(block.syntax(), assigned);
+                    // 委托的构造器里实例初始化块不执行，序言里的赋值按书写顺序参与分析：
+                    // `fg = x; super(x); fg = x + 1;` 的第二次赋值是重复；`this(...)` 由
+                    // MaybeAssigned 当作“可能已赋值”。
+                    let start = if block_delegates(&block) {
+                        false
+                    } else {
+                        assigned
+                    };
+                    analysis.run(block.syntax(), start);
                 }
             }
             for &range in analysis.reports() {
