@@ -1,6 +1,6 @@
 //! 表达式：赋值 → 条件 / lambda → 二元（优先级爬升）→ 一元 / 强转 → 后缀 → 基本表达式。
 
-use super::{items, name, name_ref, patterns, statements, types};
+use super::{annotation, items, name, name_ref, patterns, statements, types};
 use crate::{
     parser::{CompletedMarker, Marker, Parser},
     SyntaxKind::{self, *},
@@ -298,12 +298,13 @@ fn primary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         p.bump_any();
         return Some(m.complete(p, LITERAL));
     }
-    if kind.is_primitive_type_keyword() || kind == VOID_KW {
+    // 以类型开头的写法：`@A String::length`、`String @A []::new`、`List<String>::new`
+    if kind == T![@] || kind.is_primitive_type_keyword() || kind == VOID_KW {
         return Some(type_expr(p));
     }
     match kind {
         IDENT => {
-            if matches!(p.nth(1), LT | L_BRACK | DOT) && at_type_in_expr(p) {
+            if at_type_in_expr(p) {
                 return Some(type_expr(p));
             }
             let m = p.start();
@@ -388,8 +389,15 @@ fn new_expr_rest(p: &mut Parser<'_>, m: Marker) -> CompletedMarker {
         types::type_arg_list(p);
     }
     types::type_no_array(p);
-    if p.at(T!['[']) {
-        while p.at(T!['[']) {
+    if p.at(T!['[']) || (p.at(T![@]) && p.nth(types::skip_annotations(p, 0)) == T!['[']) {
+        loop {
+            let j = types::skip_annotations(p, 0);
+            if p.nth(j) != T!['['] {
+                break;
+            }
+            while p.at(T![@]) {
+                annotation(p);
+            }
             let d = p.start();
             p.bump(T!['[']);
             if !p.at(T![']']) {

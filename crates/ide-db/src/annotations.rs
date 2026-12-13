@@ -29,7 +29,16 @@ pub fn annotation_site(annotation: &SyntaxNode) -> Option<AnnotationSite> {
     match parent.kind() {
         SyntaxKind::MODIFIER_LIST => {
             let owner = parent.parent()?;
-            declaration_site(&owner)
+            let site = declaration_site(&owner)?;
+            // 注解写在类型参数或限定类型之前时只是声明注解，不能同时当类型注解（JLS 9.7.4）：
+            // `@TU <T> String m()`、`@TU java.lang.String f`、`@TU Outer.Inner f`。
+            if declaration_type_has_prefix(&owner) {
+                return Some(AnnotationSite {
+                    accepts: site.accepts & !DECL_TYPE_USE,
+                    certain: site.certain,
+                });
+            }
+            Some(site)
         }
         SyntaxKind::ENUM_CONSTANT => AnnotationSite::new(T::FIELD | DECL_TYPE_USE, true),
         SyntaxKind::TYPE_PARAM => AnnotationSite::new(T::TYPE_PARAMETER | DECL_TYPE_USE, true),
@@ -37,9 +46,122 @@ pub fn annotation_site(annotation: &SyntaxNode) -> Option<AnnotationSite> {
         SyntaxKind::CLASS_TYPE
         | SyntaxKind::PRIMITIVE_TYPE
         | SyntaxKind::ARRAY_TYPE
-        | SyntaxKind::WILDCARD_TYPE => AnnotationSite::new(T::TYPE_USE, true),
+        | SyntaxKind::WILDCARD_TYPE => type_annotation_site(annotation, &parent),
         _ => None,
     }
+}
+
+/// 类型位置上的注解。紧挨着声明类型开头写的注解同时是那个声明的注解；
+/// 限定类型的非最后一段（`@A java.lang.String`、`java.@A lang.String`）javac 不接受。
+fn type_annotation_site(annotation: &SyntaxNode, ty: &SyntaxNode) -> Option<AnnotationSite> {
+    if ty.kind() == SyntaxKind::CLASS_TYPE
+        && ty
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::CLASS_TYPE)
+    {
+        // 限定类型里被注解的是非最后一段（包名或外层类型），类型注解不能写在这里。
+        return Some(AnnotationSite {
+            accepts: 0,
+            certain: true,
+        });
+    }
+    if ty.kind() == SyntaxKind::ARRAY_TYPE || ty.kind() == SyntaxKind::WILDCARD_TYPE {
+        return AnnotationSite::new(T::TYPE_USE, true);
+    }
+    // 限定类型（`java.util.@A List`）里写在后面的注解只能当类型注解；整段类型之前的注解
+    // 才在 `MODIFIER_LIST` 里、算声明注解。
+    if declared_type_is_qualified(ty) {
+        return AnnotationSite::new(T::TYPE_USE, true);
+    }
+    // 数组维度上的注解（`int @A []`）只能是类型注解；基本类型 / 类类型开头的注解可以是声明注解。
+    let Some(owner) = declared_type_owner(ty) else {
+        return AnnotationSite::new(T::TYPE_USE, true);
+    };
+    if !is_leading_annotation(annotation, ty) {
+        return AnnotationSite::new(T::TYPE_USE, true);
+    }
+    let site = declaration_site(&owner)?;
+    let accepts = if declaration_type_has_prefix(&owner) {
+        site.accepts & !DECL_TYPE_USE
+    } else {
+        site.accepts
+    };
+    Some(AnnotationSite {
+        accepts,
+        certain: site.certain,
+    })
+}
+
+/// 声明的类型前面有类型参数（`<T> @A String m()`）或类型是限定名时，开头的注解只能是声明注解。
+fn declaration_type_has_prefix(owner: &SyntaxNode) -> bool {
+    if matches!(
+        owner.kind(),
+        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+    ) && owner
+        .children()
+        .any(|c| c.kind() == SyntaxKind::TYPE_PARAM_LIST)
+    {
+        return true;
+    }
+    declared_type(owner).is_some_and(|ty| declared_type_is_qualified(&ty))
+}
+
+/// 声明里写明的类型（返回类型、字段类型、局部变量类型、形参类型等）。
+fn declared_type(owner: &SyntaxNode) -> Option<SyntaxNode> {
+    owner.children().find(|c| {
+        matches!(
+            c.kind(),
+            SyntaxKind::CLASS_TYPE
+                | SyntaxKind::PRIMITIVE_TYPE
+                | SyntaxKind::ARRAY_TYPE
+                | SyntaxKind::WILDCARD_TYPE
+        )
+    })
+}
+
+/// 类型是不是带 `.` 的限定名：`java.lang.String`、`Outer.Inner`。
+fn declared_type_is_qualified(ty: &SyntaxNode) -> bool {
+    let mut ty = ty.clone();
+    while ty.kind() == SyntaxKind::ARRAY_TYPE {
+        match ty.children().next() {
+            Some(inner) => ty = inner,
+            None => return false,
+        }
+    }
+    ty.kind() == SyntaxKind::CLASS_TYPE && ty.children().any(|c| c.kind() == SyntaxKind::CLASS_TYPE)
+}
+
+/// 注解是不是写在类型的最前面（`@A String` 里的 `@A`，不是 `String @A []` 里的）。
+fn is_leading_annotation(annotation: &SyntaxNode, ty: &SyntaxNode) -> bool {
+    if !annotation.parent().is_some_and(|p| p == *ty) {
+        return false;
+    }
+    !ty.children().any(|c| {
+        c.kind() == SyntaxKind::NAME_REF && c.text_range().start() < annotation.text_range().start()
+    })
+}
+
+/// 注解所在类型属于哪个声明（返回类型、字段类型、局部变量类型、形参 / 模式类型）。
+fn declared_type_owner(ty: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut top = ty.clone();
+    while top
+        .parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::ARRAY_TYPE)
+    {
+        top = top.parent()?;
+    }
+    let parent = top.parent()?;
+    matches!(
+        parent.kind(),
+        SyntaxKind::METHOD_DECL
+            | SyntaxKind::FIELD_DECL
+            | SyntaxKind::LOCAL_VAR_DECL
+            | SyntaxKind::PARAM
+            | SyntaxKind::RESOURCE
+            | SyntaxKind::TYPE_PATTERN
+            | SyntaxKind::RECORD_PATTERN
+    )
+    .then_some(parent)
 }
 
 fn declaration_site(owner: &SyntaxNode) -> Option<AnnotationSite> {
@@ -168,6 +290,40 @@ mod tests {
             .find(|a| a.name().is_some_and(|n| n.text() == name))
             .expect("找不到注解");
         annotation_site(annotation.syntax())
+    }
+
+    /// 类型开头的注解是否同时算声明注解，取决于类型是不是限定名、前面有没有类型参数。
+    #[test]
+    fn sites_of_type_positions() {
+        let text = r#"
+class B {
+    @Simple int simple;
+    @Qualified java.lang.String qualified;
+    java.lang.@Late String late;
+    int @Dim [] dims;
+    <X> @Generic X genericReturn() { return null; }
+    @Plain String plainReturn() { return null; }
+}
+"#;
+        let site = |name| site_of(text, name).unwrap();
+        assert_eq!(site("Simple").accepts, T::FIELD | T::TYPE_USE);
+        assert_eq!(site("Qualified").accepts, T::FIELD);
+        assert_eq!(
+            site("Late"),
+            AnnotationSite {
+                accepts: T::TYPE_USE,
+                certain: true
+            }
+        );
+        assert_eq!(
+            site("Dim"),
+            AnnotationSite {
+                accepts: T::TYPE_USE,
+                certain: true
+            }
+        );
+        assert_eq!(site("Generic").accepts, T::METHOD);
+        assert_eq!(site("Plain").accepts, T::METHOD | T::TYPE_USE);
     }
 
     #[test]

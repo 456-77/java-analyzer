@@ -208,6 +208,27 @@ fn check_arg_value(
     }
 }
 
+/// 注解元素的默认值也要能赋给元素类型（#622）。和普通元素值共用同一套赋值检查。
+pub(crate) fn check_default_value_type(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    expected: &Ty,
+    default: &ast::DefaultValue,
+    out: &mut Vec<Diagnostic>,
+) {
+    let ctx = Ctx { db, sema, file };
+    let value = if let Some(expr) = default.expr() {
+        AnnotationValue::Expr(expr)
+    } else {
+        let Some(annotation) = default.syntax().children().find_map(ast::Annotation::cast) else {
+            return;
+        };
+        AnnotationValue::Annotation(annotation)
+    };
+    check_value(&ctx, expected, &value, false, out);
+}
+
 /// 值能否赋给元素类型。数组元素允许省略花括号（单个值就是只含一项的数组），
 /// `{...}` 里的每一项按组件类型检查。
 fn check_value(
@@ -236,6 +257,20 @@ fn check_value(
     {
         return;
     }
+    if let AnnotationValue::Expr(expr) = value {
+        // 注解值只能是常量表达式：方法调用和 `new` 都不行（JLS 9.7.1）。
+        if matches!(expr, ast::Expr::MethodCall(_) | ast::Expr::NewExpr(_)) {
+            out.push(invalid(
+                expr.syntax().text_range(),
+                base_db::trs!(
+                    "注解值里不允许表达式",
+                    "expression not allowed as annotation value"
+                )
+                .to_owned(),
+            ));
+            return;
+        }
+    }
     if let AnnotationValue::Expr(ast::Expr::ArrayInitializer(init)) = value {
         out.push(invalid(
             init.syntax().text_range(),
@@ -263,6 +298,30 @@ fn check_value(
     let Some(actual) = value_ty(ctx, value) else {
         return;
     };
+    // 常量收窄要检查值的范围：`byte x() default 128` 放不下（#622）。
+    if let AnnotationValue::Expr(expr) = value {
+        if let Ty::Primitive(
+            primitive @ (PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char),
+        ) = expected
+        {
+            if let Some(value) = int_literal_value(expr) {
+                let fits = match primitive {
+                    PrimitiveType::Byte => (-128..=127).contains(&value),
+                    PrimitiveType::Short => (-32768..=32767).contains(&value),
+                    PrimitiveType::Char => (0..=65535).contains(&value),
+                    _ => true,
+                };
+                if fits {
+                    return;
+                }
+                out.push(invalid(
+                    expr.syntax().text_range(),
+                    mismatch_message(ctx.db, &actual, expected),
+                ));
+                return;
+            }
+        }
+    }
     if assignable(ctx.db, &actual, expected) {
         return;
     }
@@ -510,6 +569,41 @@ fn binary_ty(ctx: &Ctx<'_, '_>, binary: &ast::BinaryExpr) -> Option<Ty> {
     }
 }
 
+/// int 字面量（可以带一元正负号）的值，用于常量收窄的范围检查。
+fn int_literal_value(expr: &ast::Expr) -> Option<i128> {
+    match expr {
+        ast::Expr::ParenExpr(it) => int_literal_value(&it.expr()?),
+        ast::Expr::UnaryExpr(it) => {
+            let value = int_literal_value(&it.operand()?)?;
+            match it.op_token()?.kind() {
+                SyntaxKind::MINUS => Some(-value),
+                SyntaxKind::PLUS => Some(value),
+                _ => None,
+            }
+        }
+        ast::Expr::Literal(lit) => {
+            let token = lit.token()?;
+            if token.kind() != SyntaxKind::INT_LITERAL {
+                return None;
+            }
+            let text = token.text().replace('_', "");
+            let (digits, radix) = if let Some(hex) =
+                text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+            {
+                (hex, 16)
+            } else if let Some(bin) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+                (bin, 2)
+            } else if text.len() > 1 && text.starts_with('0') {
+                (&text[1..], 8)
+            } else {
+                (text.as_str(), 10)
+            };
+            i128::from_str_radix(digits, radix).ok()
+        }
+        _ => None,
+    }
+}
+
 fn is_string(db: &dyn Db, ty: &Ty) -> bool {
     matches!(ty, Ty::Class(class, _) if &*class.binary_name(db) == "java/lang/String")
 }
@@ -546,6 +640,86 @@ fn numeric_promote2(a: &Ty, b: &Ty) -> Option<Ty> {
     } else {
         b
     })
+}
+
+/// `@SafeVarargs` 只能写在变长参数的方法 / 构造器上；实例方法还必须 final 或 private
+/// （JLS 9.6.4.7）。
+pub(crate) fn safe_varargs_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
+    if !file.text(db).contains("SafeVarargs") {
+        return;
+    }
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let ctx = Ctx {
+        db,
+        sema: &sema,
+        file,
+    };
+    for annotation in root.descendants().filter_map(ast::Annotation::cast) {
+        let Some(class) = annotation_class(&ctx, &annotation) else {
+            continue;
+        };
+        if &*class.binary_name(db) != "java/lang/SafeVarargs" {
+            continue;
+        }
+        let Some(owner) = annotation.syntax().parent().and_then(|list| list.parent()) else {
+            continue;
+        };
+        let range = annotation.syntax().text_range();
+        let varargs = |params: Option<ast::ParamList>| {
+            params.is_some_and(|list| list.params().last().is_some_and(|param| param.is_varargs()))
+        };
+        match owner.kind() {
+            SyntaxKind::METHOD_DECL => {
+                let Some(method) = ast::MethodDecl::cast(owner.clone()) else {
+                    continue;
+                };
+                if !varargs(method.param_list()) {
+                    out.push(invalid(
+                        range,
+                        base_db::trs!(
+                            "非法的 @SafeVarargs：方法不是变长参数方法",
+                            "Invalid @SafeVarargs annotation. Method is not a varargs method."
+                        )
+                        .to_owned(),
+                    ));
+                    continue;
+                }
+                let modifiers = method.modifier_list();
+                let permitted = modifiers.is_some_and(|m| {
+                    m.has(SyntaxKind::STATIC_KW)
+                        || m.has(SyntaxKind::FINAL_KW)
+                        || m.has(SyntaxKind::PRIVATE_KW)
+                });
+                if !permitted {
+                    out.push(invalid(
+                        range,
+                        base_db::trs!(
+                            "非法的 @SafeVarargs：实例方法必须同时是 final 或 private",
+                            "Invalid @SafeVarargs annotation. Instance method is neither final nor private."
+                        )
+                        .to_owned(),
+                    ));
+                }
+            }
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                let Some(constructor) = ast::ConstructorDecl::cast(owner) else {
+                    continue;
+                };
+                if !varargs(constructor.param_list()) {
+                    out.push(invalid(
+                        range,
+                        base_db::trs!(
+                            "非法的 @SafeVarargs：构造器不是变长参数构造器",
+                            "Invalid @SafeVarargs annotation. Constructor is not a varargs constructor."
+                        )
+                        .to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn integral_promote2(a: &Ty, b: &Ty) -> Option<Ty> {

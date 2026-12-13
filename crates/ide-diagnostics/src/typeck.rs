@@ -8571,8 +8571,21 @@ fn annotation_element_checks(
             ));
         }
     }
+    // 注解元素的 throws 子句不合法（JLS 9.6.1）
+    if let Some(throws) = method.throws_clause() {
+        out.push(error(
+            throws.syntax().text_range(),
+            DiagnosticCode::InvalidAnnotation,
+            base_db::trs!(
+                "注解接口的元素不能声明 throws 子句",
+                "throws clause not allowed in @interface members"
+            )
+            .to_owned(),
+        ));
+    }
     if let Some(default) = method.default_value() {
         annotation_default_checks(&default, out);
+        crate::annotation_use::check_default_value_type(db, sema, file, &ty, &default, out);
     }
 }
 
@@ -8640,9 +8653,9 @@ fn annotation_value_checks(expr: &ast::Expr, out: &mut Vec<Diagnostic>) {
                 ));
             }
         }
-        ast::Expr::MethodCall(call) => {
+        ast::Expr::MethodCall(_) | ast::Expr::NewExpr(_) => {
             out.push(error(
-                call.syntax().text_range(),
+                expr.syntax().text_range(),
                 DiagnosticCode::InvalidAnnotation,
                 base_db::trs!(
                     "注解值里不允许表达式",
@@ -8720,6 +8733,31 @@ fn repeatable_declaration_checks(
                 DiagnosticCode::InvalidAnnotation,
                 message,
             ));
+        }
+        // 容器注解的保留策略不能比可重复注解的短（JLS 9.6.3）。只影响声明：
+        // javac 仍然认为重复使用是合法的，不在使用处再报。
+        if let (Some(repeated), Some(container_retention)) = (
+            declared_retention(db, class),
+            declared_retention(db, container),
+        ) {
+            if container_retention < repeated {
+                let repeated_name = class_header(db, class)
+                    .map(|data| data.name.to_string())
+                    .unwrap_or_default();
+                let container_name = class_header(db, container)
+                    .map(|data| data.name.to_string())
+                    .unwrap_or_default();
+                out.push(error(
+                    annotation.syntax().text_range(),
+                    DiagnosticCode::InvalidAnnotation,
+                    base_db::tr!(
+                        "包含注解接口（{}）的保留策略比可重复注解接口（{}）短",
+                        "retention of containing annotation interface ({}) is shorter than the retention of repeatable annotation interface ({})",
+                        container_name,
+                        repeated_name
+                    ),
+                ));
+            }
         }
     }
 }
@@ -8932,6 +8970,19 @@ fn repeatable_container_problems(
             repeated_name
         )];
     }
+    // 容器注解的 @Target 必须是可重复注解 @Target 的超集（JLS 9.6.3）。
+    if let Some(repeated_data) = class_header(db, repeated) {
+        let repeated_targets = repeated_data.annotation_targets();
+        let container_targets = container_data.annotation_targets();
+        if repeated_targets.0 & !container_targets.0 != 0 {
+            return vec![base_db::tr!(
+                "包含注解接口（{}）比可重复注解接口（{}）适用的目标更多",
+                "containing annotation interface ({}) is applicable to more targets than repeatable annotation interface ({})",
+                container_name,
+                repeated_name
+            )];
+        }
+    }
     // 其余元素都要有默认值。javac 对同一位置只留最后一条，这里也只报最后一个。
     if let Some((_, decl)) = annotation_type_decl_of(db, container) {
         if let Some(body) = decl
@@ -8960,6 +9011,42 @@ fn repeatable_container_problems(
         }
     }
     Vec::new()
+}
+
+/// 源码里注解类型声明的保留策略：`SOURCE` < `CLASS` < `RUNTIME`。没写 `@Retention` 时是
+/// `CLASS`；class 文件里的拿不到，返回 `None` 保守跳过。
+fn declared_retention(db: &dyn Db, class: ClassId) -> Option<u8> {
+    let data = class_header(db, class)?;
+    if !data.is_source {
+        return None;
+    }
+    let (file, decl) = annotation_type_decl_of(db, class)?;
+    let list = ast::TypeDecl::AnnotationTypeDecl(decl).modifier_list()?;
+    let scope = TypeScope::file(file);
+    for annotation in list.annotations() {
+        let Some(name) = annotation.name() else {
+            continue;
+        };
+        let Some(TypeNs::Class(retention)) = hir::resolve_type_path(db, &scope, &name.segments())
+        else {
+            continue;
+        };
+        if &*retention.binary_name(db) != "java/lang/annotation/Retention" {
+            continue;
+        }
+        let arg = annotation.arg_list()?.args().next()?;
+        let ast::Expr::FieldAccess(field) = arg.value_expr()? else {
+            return None;
+        };
+        let name = field.name_ref()?.text();
+        return match name.as_str() {
+            "SOURCE" => Some(0),
+            "CLASS" => Some(1),
+            "RUNTIME" => Some(2),
+            _ => None,
+        };
+    }
+    Some(1)
 }
 
 /// 注解名指向的注解类型。

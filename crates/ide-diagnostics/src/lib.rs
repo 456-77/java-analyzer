@@ -2189,6 +2189,9 @@ fn compute_diagnostics(
             timing::timed("annotation_use::annotation_use_diagnostics", || {
                 annotation_use::annotation_use_diagnostics(db, file, &mut res)
             });
+            timing::timed("annotation_use::safe_varargs_diagnostics", || {
+                annotation_use::safe_varargs_diagnostics(db, file, &mut res)
+            });
             timing::timed("lombok_rules::lombok_diagnostics", || {
                 lombok_rules::lombok_diagnostics(db, file, &mut res)
             });
@@ -5857,6 +5860,163 @@ class Main {
             found,
             ["TypeOnly", "TypeOnly", "TypeOnly", "TypeOnly"],
             "{diags:?}"
+        );
+    }
+
+    /// #621：类型位置上的注解也要按 `@Target` 检查；限定类型名只能在最后一段前写注解。
+    #[test]
+    fn annotation_targets_in_type_contexts() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface A { }
+class Q1 { @A java.lang.String f; }
+class Q2 { void m(@A java.lang.String s) { } }
+class Q3 { Object m() { return new @A java.lang.StringBuilder(); } }
+class Q4 { Object m(Object o) { return (@A java.lang.String) o; } }
+class Q5 { java.util.List<@A java.lang.String> l; }
+class Q6 { void m() throws @A java.io.IOException { } }
+class Q7 { void m() { @A java.lang.String s = null; } }
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["A", "A", "A", "A", "A", "A", "A"], "{diags:?}");
+
+        let ok = check(
+            r#"
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface A { }
+class Ok {
+    java.util.@A List<@A String> l;
+    void m(@A String s) { }
+}
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    /// #620：方法引用限定符、无绑定变量的 `instanceof` 和数组维度上可以写类型注解。
+    #[test]
+    fn type_annotations_in_method_refs_instanceof_and_dims() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+import java.util.List;
+import java.util.function.Function;
+@Target(ElementType.TYPE_USE) @interface A { }
+interface IntFunc<T> { T apply(int i); }
+class M {
+    Function<String, Integer> f = @A String::length;
+    Function<String, Integer> g = @A Integer::parseInt;
+    IntFunc<String[]> h = @A String[]::new;
+    IntFunc<String[]> i = String @A []::new;
+    int a @A [] = new int[1];
+    int[] b = new int @A [1];
+    boolean p(Object o) { return o instanceof @A String; }
+    boolean q(Object o) { return o instanceof @A String[]; }
+    boolean r(Object o) { return o instanceof @A List<?>; }
+    boolean s(Object o) { return o instanceof @A String x; }
+}
+"#,
+        );
+        assert!(
+            !diags.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::SyntaxError
+                    | DiagnosticCode::AnnotationNotApplicable
+                    | DiagnosticCode::TypeMismatch
+                    | DiagnosticCode::UnresolvedType
+            )),
+            "{diags:?}"
+        );
+    }
+
+    /// #621：`TYPE_PARAMETER` 注解不能用在类型实参或类型参数的上界上。
+    #[test]
+    fn type_parameter_annotation_in_type_context() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+import java.util.*;
+@Target(ElementType.TYPE_PARAMETER) @interface TP { }
+class P1 { List<@TP String> l; }
+class P2 { <T extends @TP Number> void m() { } }
+class P3 { java.util.function.Function<@TP String, @TP Integer> f; }
+class Ok<@TP T> { }
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["TP", "TP", "TP", "TP"], "{diags:?}");
+    }
+
+    /// #621：记录模式上不能写类型注解，嵌套组件模式上的注解仍然合法。
+    #[test]
+    fn annotations_on_record_patterns() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface A { }
+record R(String s) { }
+class P1 {
+    int m(Object o) {
+        return switch (o) {
+            case @A R(String s) -> 1;
+            default -> 0;
+        };
+    }
+    boolean n(Object o) { return o instanceof R(@A String s); }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidPattern)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["@A"], "{diags:?}");
+    }
+
+    /// #621：容器注解的 `@Target` 必须是可重复注解的超集，保留策略不能更短。
+    #[test]
+    fn repeatable_container_targets_and_retention() {
+        let messages = invalid_annotation_messages(
+            r#"
+import java.lang.annotation.*;
+@Repeatable(AC1.class) @Target(ElementType.METHOD) @interface A1 { }
+@Target(ElementType.FIELD) @interface AC1 { A1[] value(); }
+class RP1 { @A1 @A1 void m() { } }
+
+@Repeatable(AC2.class) @Retention(RetentionPolicy.RUNTIME) @interface A2 { }
+@Retention(RetentionPolicy.CLASS) @interface AC2 { A2[] value(); }
+class RP2 { @A2 @A2 void m() { } }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+//- /Retention.java
+package java.lang.annotation;
+public @interface Retention { RetentionPolicy value(); }
+//- /RetentionPolicy.java
+package java.lang.annotation;
+public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+"#,
+        );
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("适用")), "{messages:?}");
+        assert!(
+            messages.iter().any(|m| m.contains("可重复注解")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("保留策略")),
+            "{messages:?}"
         );
     }
 
@@ -11465,6 +11625,89 @@ enum E { X }
         assert_eq!(diags, ["f()", "null"]);
     }
 
+    /// #622：标量默认值也要能赋给元素类型，常量收窄要检查范围。
+    #[test]
+    fn annotation_default_value_types() {
+        let messages = invalid_annotation_messages(
+            r#"
+@interface D1 { int x() default "s"; }
+@interface D2 { String x() default 1; }
+@interface D3 { byte x() default 128; }
+@interface D4 { boolean x() default 1; }
+enum E1 { A }
+enum E2 { B }
+@interface D5 { E1 x() default E2.B; }
+@interface D6 { float x() default 1.0; }
+@interface Ok { byte b() default 1; char c() default 65; int[] a() default {1, 2}; }
+"#,
+        );
+        assert_eq!(messages.len(), 6, "{messages:?}");
+        assert!(messages
+            .iter()
+            .any(|m| m.contains("String") && m.contains("int")));
+        assert!(messages.iter().any(|m| m.contains("byte")), "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("float")), "{messages:?}");
+    }
+
+    /// #622：`Class<? extends X>` 元素不接受无关类的类字面量。
+    #[test]
+    fn annotation_bounded_class_literal() {
+        let messages = invalid_annotation_messages(
+            r#"
+@interface Cls { Class<? extends Number> value(); }
+@Cls(String.class) class X { }
+class Ok { @Cls(Integer.class) int f; }
+"#,
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("Class<String>"), "{messages:?}");
+    }
+
+    /// #622：注解值只能是常量表达式；`throws` 不能出现在注解元素上。
+    #[test]
+    fn annotation_element_value_restrictions() {
+        let diags = check(
+            r#"
+@interface An { String value(); }
+class AV1 { static String s() { return ""; } @An(s()) void m() {} }
+class AV2 { @An(new String()) void m() {} }
+@interface AM1 { int value() throws Exception; }
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["s()", "new String()", "throws Exception"],
+            "{diags:?}"
+        );
+    }
+
+    /// #640：`@SafeVarargs` 只能用在变长参数的方法 / 构造器上，实例方法还要 final 或 private。
+    #[test]
+    fn safe_varargs_declarations() {
+        let messages = messages_with_code(
+            r#"
+import java.util.List;
+class SV1 { @SafeVarargs public <T> List<T> f(T... a) { return null; } }
+class SV2 { @SafeVarargs public <T> List<T> g() { return null; } }
+class SV3 { @SafeVarargs SV3() {} }
+class SV4 { @SafeVarargs public final <T> List<T> ok(T... a) { return null; } }
+class SV5 { @SafeVarargs public SV5(int... a) {} }
+class SV6 { @SafeVarargs static <T> List<T> ok(T... a) { return null; } }
+class SV7 { @SafeVarargs private <T> List<T> ok(T... a) { return null; } }
+//- /SafeVarargs.java
+package java.lang;
+public @interface SafeVarargs { }
+"#,
+            DiagnosticCode::InvalidAnnotation,
+        );
+        assert_eq!(messages.len(), 3, "{messages:?}");
+    }
+
     /// #425：同一个声明上重复使用不是 @Repeatable 的注解。
     #[test]
     fn repeated_non_repeatable_annotations() {
@@ -15821,6 +16064,33 @@ class Main {
         assert_eq!(found(8), [mixed]);
     }
 
+    /// #611：`record`、`sealed`、`permits`、`yield` 不能当类型声明名或类型参数名；
+    /// 它们当字段 / 方法名仍然合法。
+    #[test]
+    fn restricted_type_names() {
+        let diags = check_fixture(test_fixture::fixture_with_level(
+            r#"
+class record { }
+interface sealed { }
+class permits { }
+class yield { }
+class RT1<sealed> { }
+class Ok { int record; int sealed; int permits; int yield; void record() { } }
+"#,
+            25,
+        ));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalVar)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["record", "sealed", "permits", "yield", "sealed"],
+            "{diags:?}"
+        );
+    }
+
     /// 只保留类型不匹配的诊断，返回诊断覆盖的源码文本。
     fn mismatches(text: &str) -> Vec<String> {
         check(text)
@@ -17470,6 +17740,29 @@ class Other {}
 "#,
         );
         assert_eq!(diags, ["Other.class"]);
+    }
+
+    /// #605：未命名变量必须有初值，`for` 的初始化部分也一样。
+    #[test]
+    fn unnamed_variables_need_initializer() {
+        let messages = messages_with_code(
+            r#"class UU1 { void m() { int _; } }
+class UU2 { void m() { final int _; } }
+class UU3 { void m() { for (int _; ; ) { break; } } }
+class UU4 { void m() { int _ = 1, _; } }
+class UU5 { void m() { int _, _; } }
+class UU6 { void m() { int \u005F; } }
+class UU7 { void m() { for (final int _; ; ) { break; } } }
+"#,
+            DiagnosticCode::SyntaxError,
+        );
+        assert_eq!(messages.len(), 8, "{messages:?}");
+        assert!(messages.iter().all(|m| m.contains('=')), "{messages:?}");
+        let ok = messages_with_code(
+            "class Ok { void m() { int _ = 1; for (int _ = 1; ; ) { break; } } }",
+            DiagnosticCode::SyntaxError,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
     }
 
     /// 局部 enum / interface 从 Java 16 开始才有；局部记录已经按 16 门控。

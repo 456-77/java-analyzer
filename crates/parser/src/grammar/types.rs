@@ -152,6 +152,21 @@ fn type_param(p: &mut Parser<'_>) {
     m.complete(p, TYPE_PARAM);
 }
 
+/// 变量名之后的数组维度：每个 `[]` 前可以有类型注解（JLS 8.3、14.4）。
+pub(super) fn dims(p: &mut Parser<'_>) {
+    loop {
+        let j = skip_annotations(p, 0);
+        if !(p.nth(j) == T!['['] && p.nth(j + 1) == T![']']) {
+            break;
+        }
+        while p.at(T![@]) {
+            annotation(p);
+        }
+        p.bump(T!['[']);
+        p.bump(T![']']);
+    }
+}
+
 /// `A, B, C`
 pub(super) fn type_list(p: &mut Parser<'_>) {
     type_(p);

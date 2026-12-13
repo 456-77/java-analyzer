@@ -22,18 +22,11 @@ pub(crate) fn var_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let restricted = level >= 10;
     for node in view.nodes() {
         match node.kind() {
-            SyntaxKind::NAME if restricted && is_var(&node) => {
-                let declares_type = node.parent().is_some_and(|p| match p.kind() {
-                    SyntaxKind::CLASS_DECL
-                    | SyntaxKind::INTERFACE_DECL
-                    | SyntaxKind::ENUM_DECL
-                    | SyntaxKind::ANNOTATION_TYPE_DECL
-                    | SyntaxKind::TYPE_PARAM => true,
-                    // 语言级别 16 之前 `record` 不是关键字，`record var() {}` 是方法
-                    SyntaxKind::RECORD_DECL => level >= 16,
-                    _ => false,
-                });
-                if declares_type {
+            SyntaxKind::NAME if declares_type(&node, level) => {
+                let Some(text) = name_text(&node) else {
+                    continue;
+                };
+                if text == "var" && restricted {
                     out.push(error(
                         node.text_range(),
                         DiagnosticCode::IllegalVar,
@@ -42,6 +35,18 @@ pub(crate) fn var_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                             "'var' not allowed here: as of release 10, 'var' is a restricted type name and cannot be used for type declarations"
                         ),
                     ));
+                } else if let Some(min) = restricted_type_name_min(&text) {
+                    if level >= min {
+                        out.push(error(
+                            node.text_range(),
+                            DiagnosticCode::IllegalVar,
+                            base_db::tr!(
+                                "'{}' 不能用作类型名或类型参数名",
+                                "'{}' not allowed here",
+                                text
+                            ),
+                        ));
+                    }
                 }
             }
             SyntaxKind::CLASS_TYPE if restricted => {
@@ -123,13 +128,42 @@ fn error(range: TextRange, code: DiagnosticCode, message: String) -> Diagnostic 
     }
 }
 
-/// 名字（`NAME` / `NAME_REF`）是 `var`：按翻译 `\uXXXX` 之后的拼写比较。
-fn is_var(name: &SyntaxNode) -> bool {
+/// 除 `var` 之外的受限类型名及它们生效的语言级别（JLS 3.9）。
+fn restricted_type_name_min(text: &str) -> Option<u32> {
+    match text {
+        "record" => Some(16),
+        "sealed" | "permits" => Some(17),
+        "yield" => Some(14),
+        _ => None,
+    }
+}
+
+/// 名字 `NAME` 是不是直接声明类型名或类型参数名。
+fn declares_type(node: &SyntaxNode, level: u32) -> bool {
+    node.parent().is_some_and(|p| match p.kind() {
+        SyntaxKind::CLASS_DECL
+        | SyntaxKind::INTERFACE_DECL
+        | SyntaxKind::ENUM_DECL
+        | SyntaxKind::ANNOTATION_TYPE_DECL
+        | SyntaxKind::TYPE_PARAM => true,
+        // 语言级别 16 之前 `record` 不是关键字，`record var() {}` 是方法
+        SyntaxKind::RECORD_DECL => level >= 16,
+        _ => false,
+    })
+}
+
+/// 名字（`NAME` / `NAME_REF`）按翻译 `\uXXXX` 之后的拼写。
+fn name_text(name: &SyntaxNode) -> Option<String> {
     let text = match name.kind() {
         SyntaxKind::NAME => ast::Name::cast(name.clone()).map(|n| n.text()),
         _ => ast::NameRef::cast(name.clone()).map(|n| n.text()),
     };
-    text.is_some_and(|t| t == "var")
+    text.map(|t| t.to_string())
+}
+
+/// 名字（`NAME` / `NAME_REF`）是 `var`：按翻译 `\uXXXX` 之后的拼写比较。
+fn is_var(name: &SyntaxNode) -> bool {
+    name_text(name).is_some_and(|t| t == "var")
 }
 
 /// 不带限定、只有名字 `var` 的类型（可以带类型实参）。

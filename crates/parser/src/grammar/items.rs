@@ -236,10 +236,7 @@ pub(super) fn member_rest(p: &mut Parser<'_>, m: Marker, has_modifiers: bool) {
     if p.at(IDENT) && p.nth(1) == T!['('] {
         name(p);
         param_list(p);
-        while p.at(T!['[']) && p.nth(1) == T![']'] {
-            p.bump(T!['[']);
-            p.bump(T![']']);
-        }
+        types::dims(p);
         opt_throws(p);
         if p.at(T![default]) {
             let d = p.start();
@@ -344,10 +341,7 @@ pub(super) fn param(p: &mut Parser<'_>) {
     } else {
         name(p);
     }
-    while p.at(T!['[']) && p.nth(1) == T![']'] {
-        p.bump(T!['[']);
-        p.bump(T![']']);
-    }
+    types::dims(p);
     m.complete(p, PARAM);
 }
 
@@ -360,10 +354,12 @@ pub(super) fn variable_declarators(p: &mut Parser<'_>) {
 
 pub(super) fn variable_declarator(p: &mut Parser<'_>) {
     let m = p.start();
+    let unnamed = p.at_contextual(UNDERSCORE_KW);
     name(p);
-    while p.at(T!['[']) && p.nth(1) == T![']'] {
-        p.bump(T!['[']);
-        p.bump(T![']']);
+    types::dims(p);
+    // 未命名变量必须带初值（JLS 6.4.1）；for 的初始化部分也一样。
+    if unnamed && !p.at(T![=]) {
+        p.error("此处应为 `=`");
     }
     if p.eat(T![=]) {
         if p.at(T!['{']) {

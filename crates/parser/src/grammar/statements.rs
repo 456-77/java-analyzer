@@ -281,10 +281,15 @@ fn at_foreach(p: &Parser<'_>) -> bool {
     matches!(types::scan_type(p, i), Some(end) if p.nth(end) == IDENT && foreach_dims_then_colon(p, end + 1))
 }
 
-/// 名字之后、冒号之前：零或多对 `[ ]`（JLS 14.14.2 Dims）。
+/// 名字之后、冒号之前：零或多对 `[ ]`（JLS 14.14.2 Dims），每对前面可以有类型注解。
 fn foreach_dims_then_colon(p: &Parser<'_>, mut j: usize) -> bool {
-    while p.nth(j) == T!['['] && p.nth(j + 1) == T![']'] {
-        j += 2;
+    loop {
+        j = types::skip_annotations(p, j);
+        if p.nth(j) == T!['['] && p.nth(j + 1) == T![']'] {
+            j += 2;
+        } else {
+            break;
+        }
     }
     p.nth(j) == T![:]
 }
@@ -301,11 +306,8 @@ fn for_stmt(p: &mut Parser<'_>) {
         modifiers(p);
         types::type_(p);
         name(p);
-        // 名字后的数组括号归 PARAM（JLS 14.14.2），比如 `for (String s[] : a)`
-        while p.at(T!['[']) && p.nth(1) == T![']'] {
-            p.bump(T!['[']);
-            p.bump(T![']']);
-        }
+        // 名字后的数组括号归 PARAM（JLS 14.14.2），比如 `for (String s @A [] : a)`
+        types::dims(p);
         param.complete(p, PARAM);
         p.expect(T![:]);
         expressions::expr(p);

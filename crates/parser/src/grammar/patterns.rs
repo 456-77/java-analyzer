@@ -5,9 +5,11 @@ use crate::{parser::Parser, SyntaxKind::*, T};
 
 /// `instanceof` 右侧或 `case` 之后是否是模式（而不是类型 / 常量表达式）。
 pub(super) fn at_pattern(p: &Parser<'_>) -> bool {
-    if p.at(T![final]) || (p.at(T![@]) && p.nth(1) != T![interface]) {
+    if p.at(T![final]) {
         return true;
     }
+    // `instanceof @A String` 是类型不是模式；带绑定变量或记录模式才是模式。
+    // `scan_type` 会跳过类型注解。
     matches!(types::scan_type(p, 0), Some(end) if matches!(p.nth(end), IDENT | L_PAREN))
 }
 

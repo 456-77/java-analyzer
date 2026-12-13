@@ -7,10 +7,7 @@
 use base_db::{Db, SourceFile};
 use hir::{class_header, ClassKind, Semantics, TypeNs, TypeScope};
 use ide_db::annotations::annotation_site;
-use syntax::{
-    ast::{self, AstNode},
-    SyntaxKind,
-};
+use syntax::ast::{self, AstNode};
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
@@ -26,15 +23,6 @@ pub(crate) fn annotation_target_diagnostics(
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     for annotation in root.descendants().filter_map(ast::Annotation::cast) {
-        let declaration = annotation.syntax().parent().is_some_and(|p| {
-            matches!(
-                p.kind(),
-                SyntaxKind::MODIFIER_LIST | SyntaxKind::ENUM_CONSTANT | SyntaxKind::TYPE_PARAM
-            )
-        });
-        if !declaration {
-            continue;
-        }
         let Some(site) = annotation_site(annotation.syntax()) else {
             continue;
         };

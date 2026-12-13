@@ -503,6 +503,16 @@ impl Lexer<'_> {
     }
 
     fn text_block(&mut self, start: usize) -> SyntaxKind {
+        // 开头定界符之后只能有空白再换行（JLS 3.10.6）。不在换行前闭合的写法
+        // javac 在开头和结尾各报一次。
+        let mut i = 0;
+        while matches!(self.peek_nth(i), Some(' ' | '\t' | '\x0C')) {
+            i += 1;
+        }
+        let missing_terminator = !matches!(self.peek_nth(i), Some('\n' | '\r'));
+        if missing_terminator {
+            self.error(start, "文本块开头缺少换行");
+        }
         loop {
             match self.peek() {
                 None => {
@@ -514,9 +524,13 @@ impl Lexer<'_> {
                     self.bump();
                 }
                 Some('"') if self.peek_nth(1) == Some('"') && self.peek_nth(2) == Some('"') => {
+                    let close = self.pos;
                     self.bump();
                     self.bump();
                     self.bump();
+                    if missing_terminator {
+                        self.error(close, "文本块开头缺少换行");
+                    }
                     break;
                 }
                 Some(_) => {
@@ -697,6 +711,23 @@ mod tests {
             .filter(|k| *k != WHITESPACE)
             .collect();
         assert_eq!(kinds, vec![BLOCK_COMMENT, DOC_COMMENT, TEXT_BLOCK]);
+    }
+
+    /// #610：文本块开头的定界符必须（允许空白后）跟换行；javac 在开头和结尾各报一次。
+    #[test]
+    fn text_block_open_delimiter_needs_line_terminator() {
+        let (_, errors) = tokenize("String a = \"\"\"abc\"\"\";");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        let (_, errors) = tokenize("String a = \"\"\"\"\"\";");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for text in [
+            "String a = \"\"\"\n abc\n \"\"\";",
+            "String a = \"\"\"  \r\n abc\r\n \"\"\";",
+            "String a = \"\"\"\n\"\"\";",
+        ] {
+            let (_, errors) = tokenize(text);
+            assert!(errors.is_empty(), "{text:?}: {errors:?}");
+        }
     }
 
     #[test]

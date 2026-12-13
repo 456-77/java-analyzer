@@ -41,6 +41,7 @@ pub(crate) fn pattern_rules(
         if records {
             if let Some(pattern) = ast::RecordPattern::cast(n.clone()) {
                 record_pattern_var(&pattern, out);
+                record_pattern_annotations(&pattern, out);
             }
         }
         if let Some(label) = ast::SwitchLabel::cast(n.clone()) {
@@ -62,6 +63,27 @@ pub(crate) fn pattern_rules(
             ),
         )
     }));
+}
+
+/// 记录模式上不能写类型注解（JLS 14.30.1）；嵌套组件模式上的注解不受影响。
+fn record_pattern_annotations(pattern: &ast::RecordPattern, out: &mut Vec<Diagnostic>) {
+    let Some(list) = pattern
+        .syntax()
+        .children()
+        .find(|node| node.kind() == SyntaxKind::MODIFIER_LIST)
+    else {
+        return;
+    };
+    for annotation in list.children().filter_map(ast::Annotation::cast) {
+        out.push(error(
+            annotation.syntax().text_range(),
+            DiagnosticCode::InvalidPattern,
+            base_db::trs!(
+                "记录模式上不能写注解",
+                "annotations are not allowed on record patterns"
+            ),
+        ));
+    }
 }
 
 /// 记录模式的类型不能写成 `var`。记录模式的类型是不是记录类、组件个数对不对要靠名字解析，

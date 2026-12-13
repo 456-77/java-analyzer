@@ -357,6 +357,9 @@ pub fn syntax_error_message(message: &str, lang: Lang) -> String {
         "字符串字面量未闭合" => Some("Unterminated string literal"),
         "字符字面量未闭合" => Some("Unterminated character literal"),
         "文本块未闭合" => Some("Unterminated text block"),
+        "文本块开头缺少换行" => {
+            Some("illegal text block open delimiter sequence, missing line terminator")
+        }
         "无法识别的字符" => Some("Unrecognized character"),
         _ => None,
     };
