@@ -631,6 +631,49 @@ pub fn expr_constant(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -
     .expr(expr)
 }
 
+/// 字段确定不是常量变量（JLS §4.12.4）：不是 `final`、类型不是基本类型或 `String`、
+/// class 文件里没有 `ConstantValue`，或者源码初值里有方法调用、`new` 这类不可能出现在
+/// 常量表达式里的写法。求值器求不出值（引用链太深等）不算。
+pub fn field_certainly_not_constant(db: &dyn Db, field: FieldId) -> bool {
+    let Some(f) = field_data(db, field) else {
+        return false;
+    };
+    if f.is_enum_constant() {
+        return false;
+    }
+    if !f.flags.is_final() || (!matches!(f.ty, TypeRef::Primitive(_)) && !is_string_ref(&f.ty)) {
+        return true;
+    }
+    if f.constant.is_some() {
+        return false;
+    }
+    let Some((_, node)) = body_syntax(db, BodyId::Field(field)) else {
+        // class 文件里的 final 字段没有 `ConstantValue`
+        return hir_def::class_source_file(db, field.class).is_none();
+    };
+    let Some(initializer) = ast::VariableDeclarator::cast(node).and_then(|d| d.initializer())
+    else {
+        return true;
+    };
+    initializer.syntax().descendants().any(|node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::METHOD_CALL
+                | SyntaxKind::NEW_EXPR
+                | SyntaxKind::ARRAY_ACCESS
+                | SyntaxKind::ARRAY_INITIALIZER
+                | SyntaxKind::ARRAY_CREATION_EXPR
+                | SyntaxKind::LAMBDA_EXPR
+                | SyntaxKind::METHOD_REF
+                | SyntaxKind::ASSIGN_EXPR
+                | SyntaxKind::POSTFIX_EXPR
+                | SyntaxKind::INSTANCEOF_EXPR
+                | SyntaxKind::THIS_EXPR
+                | SyntaxKind::SWITCH_EXPR
+        )
+    })
+}
+
 /// 字段的常量值：带常量初值的 `final` 字段，或者 class 文件里带 `ConstantValue` 的字段。
 pub fn field_constant(db: &dyn Db, field: FieldId) -> Option<Constant> {
     field_constant_tracked(db, base_db::workspace(db), field)

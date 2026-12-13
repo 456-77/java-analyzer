@@ -7,9 +7,9 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    class_header, field_constant, field_data, field_ty, is_assignable, lombok_onx_element,
-    lookup_class, method_sig, resolve_type_path, ClassId, ClassKind, Definition, MethodData,
-    MethodId, Modifiers, PrimitiveType, Semantics, Ty, TypeNs, Wildcard,
+    class_header, field_data, field_ty, is_assignable, lombok_onx_element, lookup_class,
+    method_sig, resolve_type_path, ClassId, ClassKind, Definition, MethodData, MethodId, Modifiers,
+    PrimitiveType, Semantics, Ty, TypeNs, Wildcard,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -439,9 +439,7 @@ fn non_constant_field(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<TextRange> 
     if field_data(ctx.db, field).is_some_and(|data| data.is_enum_constant()) {
         return None;
     }
-    field_constant(ctx.db, field)
-        .is_none()
-        .then(|| expr.syntax().text_range())
+    hir::field_certainly_not_constant(ctx.db, field).then(|| expr.syntax().text_range())
 }
 
 fn value_ty(ctx: &Ctx<'_, '_>, value: &AnnotationValue) -> Option<Ty> {

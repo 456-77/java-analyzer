@@ -61,9 +61,7 @@ pub(crate) fn in_unnamed_module(db: &dyn Db, file: SourceFile) -> bool {
             info.source
                 .is_some_and(|source| main_module_of(db, source) == Some(module))
         }),
-        FileKind::Workspace { module: None, .. } => {
-            graph.iter().any(|info| info.source.is_some())
-        }
+        FileKind::Workspace { module: None, .. } => graph.iter().any(|info| info.source.is_some()),
         _ => return false,
     };
     !has_module_info
