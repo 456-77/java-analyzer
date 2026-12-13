@@ -2204,6 +2204,162 @@ fn opening_an_unmodified_file_publishes_its_diagnostics() {
     client.shutdown();
 }
 
+const METHOD_DECL: &str = "package app;\n\npublic class Decl {\n    public void m() {}\n}\n";
+const METHOD_USE: &str =
+    "package app;\n\npublic class Use {\n    void run(Decl d) {\n        d.m();\n    }\n}\n";
+
+#[test]
+fn dependent_diagnostics_refresh_when_method_declaration_changes() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Decl.java", METHOD_DECL),
+        ("src/app/Use.java", METHOD_USE),
+    ]);
+    // 客户端支持语义 token 刷新：导入完成时服务器会发请求，用它确定类路径（JDK）也准备好了
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let decl_url = project.url("src/app/Decl.java");
+    let use_url = project.url("src/app/Use.java");
+    client.open(&decl_url, METHOD_DECL);
+    client.open(&use_url, METHOD_USE);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    // 没有 JDK 时不报语义诊断（同 `wait_pulled_unresolved`）
+    if std::env::var_os("JAVA_HOME").is_none() {
+        client.shutdown();
+        return;
+    }
+
+    let unresolved_methods = |client: &mut Client| -> usize {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": use_url } }),
+        );
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "unresolved-method")
+            .count()
+    };
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 先只在 Use 里改成不存在的方法：自己的编辑必须让诊断更新
+    let changed_use = METHOD_USE.replace("d.m()", "d.nope()");
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": use_url, "version": 2 },
+            "contentChanges": [{ "text": changed_use }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 1);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": use_url, "version": 3 },
+            "contentChanges": [{ "text": METHOD_USE }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 删掉方法：调用它的文件要报未解析的方法
+    let without = "package app;\n\npublic class Decl {\n}\n";
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": decl_url, "version": 2 },
+            "contentChanges": [{ "text": without }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 1);
+
+    // 再加回来：错误要消失
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": decl_url, "version": 3 },
+            "contentChanges": [{ "text": METHOD_DECL }],
+        }),
+    );
+    assert_eq!(unresolved_methods(&mut client), 0);
+    client.shutdown();
+}
+
+#[test]
+fn dependent_diagnostics_refresh_when_a_class_path_jar_changes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/deps.jar\"]\n";
+    let caller = "package app;\n\nimport api.Meta;\n\nclass Caller {\n    void run() {\n        Meta.m();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Caller.java", caller),
+    ]);
+    write_jar(
+        &project.path("lib/deps.jar"),
+        &[(
+            "api/Meta.class",
+            class_bytes_with_static_method("api/Meta", "m", "()V"),
+        )],
+    );
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": {
+            "semanticTokens": { "refreshSupport": true },
+            "didChangeWatchedFiles": { "dynamicRegistration": true },
+        },
+    });
+    let mut client = Client::start_with_options(
+        &project.root,
+        capabilities,
+        json!({ "downloadSources": false }),
+    );
+    let caller_url = project.url("app/src/app/Caller.java");
+    client.open(&caller_url, caller);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    // 没有 JDK 时不报语义诊断（同 `wait_pulled_unresolved`）
+    if std::env::var_os("JAVA_HOME").is_none() {
+        client.shutdown();
+        return;
+    }
+
+    let unresolved_methods = |client: &mut Client| -> usize {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": caller_url } }),
+        );
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "unresolved-method")
+            .count()
+    };
+    assert_eq!(unresolved_methods(&mut client), 0);
+
+    // 依赖包在磁盘上换了新版本（构建工具覆盖了同一个 jar），编辑器没有打开它
+    let jar = project.path("lib/deps.jar");
+    write_jar(&jar, &[("api/Meta.class", class_bytes("api/Meta"))]);
+    std::fs::File::options()
+        .write(true)
+        .open(&jar)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("lib/deps.jar"), "type": 2 }] }),
+    );
+    // 重建类路径是合并之后做的（见 `class_path_refresh_at`）：刷新请求到了再拉诊断
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    assert_eq!(unresolved_methods(&mut client), 1);
+    client.shutdown();
+}
+
 #[test]
 fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
     let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\n";
