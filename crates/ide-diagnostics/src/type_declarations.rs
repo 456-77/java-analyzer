@@ -82,7 +82,7 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
             }
             SyntaxKind::METHOD_DECL => {
                 if let Some((range, name)) =
-                    default_object_method(&node).filter(|_| jdk_object(view))
+                    default_object_method(view, &node).filter(|_| jdk_object(view))
                 {
                     push(
                         range,
@@ -154,8 +154,9 @@ fn jdk_object(view: &View<'_>) -> bool {
             .all(|(_, origin)| matches!(origin, hir::ClassOrigin::Binary { .. }))
 }
 
-/// 接口里的 default 方法 `toString()` / `hashCode()`（JLS 9.4.1.2）。泛型方法 javac 报的是另一条。
-fn default_object_method(node: &SyntaxNode) -> Option<(TextRange, String)> {
+/// 接口里的 default 方法覆盖 `Object` 的 `toString()` / `hashCode()` / `equals(Object)`
+/// （JLS 9.4.1.2）。泛型方法 javac 报的是另一条。
+fn default_object_method(view: &View<'_>, node: &SyntaxNode) -> Option<(TextRange, String)> {
     let method = ast::MethodDecl::cast(node.clone())?;
     let owner = node
         .parent()
@@ -170,10 +171,30 @@ fn default_object_method(node: &SyntaxNode) -> Option<(TextRange, String)> {
         return None;
     }
     let name = method.name()?;
-    let params = node
-        .children()
-        .find(|c| c.kind() == SyntaxKind::PARAM_LIST)?;
+    let params: Vec<ast::Param> = method
+        .param_list()
+        .into_iter()
+        .flat_map(|list| list.params())
+        .collect();
     let text = name.text();
-    (matches!(text.as_str(), "toString" | "hashCode") && params.children().next().is_none())
-        .then(|| (name.syntax().text_range(), text.to_string()))
+    let overrides_object = match text.as_str() {
+        "toString" | "hashCode" => params.is_empty(),
+        "equals" => {
+            let object = hir::lookup_class(view.db, "java/lang/Object");
+            params.len() == 1
+                && object.is_some_and(|object| {
+                    let param = &params[0];
+                    !param.is_varargs()
+                        && param.extra_dims() == 0
+                        && param.ty().is_some_and(|ty| {
+                            matches!(
+                                view.sema.resolve_type(view.file, &ty),
+                                hir::Ty::Class(class, _) if class == object
+                            )
+                        })
+                })
+        }
+        _ => false,
+    };
+    overrides_object.then(|| (name.syntax().text_range(), text.to_string()))
 }

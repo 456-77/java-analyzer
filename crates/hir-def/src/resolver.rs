@@ -330,6 +330,10 @@ fn resolve_in_file(db: &dyn Db, file: SourceFile, name: &str) -> Option<ClassId>
                 let (_, qualifier) = import.segments.split_last()?;
                 resolve_qualified_class_visible(db, file, qualifier)
                     .and_then(|c| member_type(db, c, name))
+                    // 静态导入只带进静态成员类型；非静态成员类型要靠外层实例
+                    .filter(|found| {
+                        class_header(db, *found).is_none_or(|data| data.flags.is_static())
+                    })
             } else {
                 resolve_qualified_class_visible(db, file, &import.segments)
             };

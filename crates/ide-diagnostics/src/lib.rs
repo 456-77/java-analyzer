@@ -826,6 +826,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::StaticContext,
                 ),
+                InferDiagnosticKind::StaticMethodViaInstance { name } => (
+                    base_db::tr!(
+                        "静态接口方法 `{name}` 不能通过实例调用",
+                        "Illegal static interface method call: `{name}` must be called through a type name"
+                    ),
+                    DiagnosticCode::StaticContext,
+                ),
                 InferDiagnosticKind::MissingMemberType { name, outer } => (
                     base_db::tr!(
                         "无法解析符号 `{name}`：`{outer}` 里没有这个成员类",
@@ -984,6 +991,21 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
         .imports
         .iter()
         .filter(|i| !i.is_on_demand)
+        // 静态导入非静态成员类型并没有把这个名字带进作用域
+        .filter(|i| {
+            if !i.is_static {
+                return true;
+            }
+            let Some((last, qualifier)) = i.segments.split_last() else {
+                return true;
+            };
+            let Some(class) = hir::resolve_qualified_class_visible(db, file, qualifier) else {
+                return true;
+            };
+            hir::member_type(db, class, last).is_none_or(|member| {
+                hir::class_header(db, member).is_none_or(|data| data.flags.is_static())
+            })
+        })
         .filter_map(|i| i.segments.last().map(|s| s.to_string()))
         .collect();
     let root = base_db::parse(db, file).syntax_node();
@@ -1021,6 +1043,21 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
 
     let mut resolved_names: FxHashMap<(hir::TypeScope, hir::Name), bool> = FxHashMap::default();
     for node in view.nodes() {
+        // 限定注解名（`@java.lang.Missing`、`@Outer.Missing`）
+        if let Some(annotation) = ast::Annotation::cast(node.clone()) {
+            if let Some(name) = annotation.name().filter(|name| name.qualifier().is_some()) {
+                let names = annotation_name_refs(&name);
+                let known = known
+                    .get_or_insert_with(|| known_type_names(db, file))
+                    .clone();
+                if let Some(diagnostic) =
+                    unresolved_qualified_names(db, sema, file, &names, &known, annotation.syntax())
+                {
+                    out.push(diagnostic);
+                }
+                continue;
+            }
+        }
         let name_ref = if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
             if node
                 .parent()
@@ -1208,11 +1245,6 @@ fn unresolved_qualified_type(
     class_ty: &ast::ClassType,
     known: &FxHashSet<String>,
 ) -> Option<Diagnostic> {
-    enum Prefix {
-        Class(hir::ClassId),
-        /// 包名，以及它是不是已知的包（`java` 这样只有子包的前缀不一定登记过）
-        Package(String, bool),
-    }
     let mut names = Vec::new();
     let mut cur = Some(class_ty.clone());
     while let Some(ty) = cur {
@@ -1220,12 +1252,31 @@ fn unresolved_qualified_type(
         cur = ty.qualifier();
     }
     names.reverse();
-    let (first, rest) = names.split_first()?;
-    let first_text = first.text();
+    let first_text = names.first()?.text();
     if may_inherit_from_anonymous_class(db, sema, file, class_ty.syntax(), &first_text) {
         return None;
     }
-    let scope = sema.type_scope(file, class_ty.syntax());
+    unresolved_qualified_names(db, sema, file, &names, known, class_ty.syntax())
+}
+
+/// 限定名 `a.b.Missing` / `Outer.Missing` 从第一段开始逐段解析。第一段解析不成类型时
+/// 当作包名；包不存在就说明整个限定名不可能成立，报在第一个找不到的段上。
+fn unresolved_qualified_names(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    names: &[ast::NameRef],
+    known: &FxHashSet<String>,
+    anchor: &SyntaxNode,
+) -> Option<Diagnostic> {
+    enum Prefix {
+        Class(hir::ClassId),
+        /// 包名，以及它是不是已知的包（`java` 这样只有子包的前缀不一定登记过）
+        Package(String, bool),
+    }
+    let (first, rest) = names.split_first()?;
+    let first_text = first.text();
+    let scope = sema.type_scope(file, anchor);
     let mut prefix = match hir::resolve_simple_type(db, &scope, &first_text) {
         Some(hir::TypeNs::Class(class)) => Prefix::Class(class),
         Some(hir::TypeNs::TypeParam(_)) => return None,
@@ -1249,22 +1300,35 @@ fn unresolved_qualified_type(
                     return Some(unresolved_segment(&names[..idx + 2], name));
                 }
             },
-            Prefix::Package(package, package_known) => {
+            Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
                 if let Some(class) = hir::lookup_class(db, &qualified) {
                     Prefix::Class(class)
                 } else if package_exists(db, &qualified) {
                     Prefix::Package(qualified, true)
-                } else if package_known {
-                    return Some(unresolved_segment(&names[..idx + 2], name));
                 } else {
-                    // 前缀本身就不是已知的包：可能是解析不出来的类型
-                    Prefix::Package(qualified, false)
+                    return Some(unresolved_segment(&names[..idx + 2], name));
                 }
             }
+            // 前缀本身不是已知的包：限定名不可能是合法的类型名
+            Prefix::Package(_, false) => return Some(unresolved_segment(&names[..idx + 2], name)),
         };
     }
     None
+}
+
+/// 注解名是 `QualifiedName`，也需要同样的逐段检查。
+fn annotation_name_refs(name: &ast::QualifiedName) -> Vec<ast::NameRef> {
+    let mut res = Vec::new();
+    let mut cur = Some(name.clone());
+    while let Some(q) = cur {
+        if let Some(name) = q.name_ref() {
+            res.push(name);
+        }
+        cur = q.qualifier();
+    }
+    res.reverse();
+    res
 }
 
 fn unresolved_segment(path: &[ast::NameRef], name: &ast::NameRef) -> Diagnostic {
@@ -1385,6 +1449,22 @@ fn import_diagnostics(
         let is_static = import.is_static();
         let on_demand = import.is_on_demand();
 
+        // 单类型 import 至少要有一个包名：`import A;` 是从无名包导入，javac 直接报
+        // `'.' expected`。
+        if !is_static && !on_demand && segments.len() < 2 {
+            out.push(Diagnostic {
+                range: name.syntax().text_range(),
+                message: base_db::tr!(
+                    "不能从无名包导入类型 `{}`",
+                    "cannot import type `{}` from the unnamed package",
+                    name.text()
+                ),
+                severity: Severity::Error,
+                code: DiagnosticCode::UnresolvedImport,
+                unused: false,
+            });
+            continue;
+        }
         // 能否解析
         // 只认这个文件看得到的类和包（模块依赖之外的、主代码里的测试类都不算）
         let resolved = if on_demand {
@@ -1404,6 +1484,32 @@ fn import_diagnostics(
                 message: base_db::tr!(
                     "无法解析 import `{}`",
                     "Cannot resolve import `{}`",
+                    name.text()
+                ),
+                severity: Severity::Error,
+                code: DiagnosticCode::UnresolvedImport,
+                unused: false,
+            });
+            continue;
+        }
+
+        // 无名包里的类型不能被 import（类和成员类型都不行）
+        let imported_class = if on_demand {
+            None
+        } else if is_static {
+            hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+        } else {
+            hir::resolve_qualified_class_visible(db, file, &segments)
+        };
+        if imported_class
+            .and_then(|class| hir::class_header(db, class))
+            .is_some_and(|data| data.package().is_empty())
+        {
+            out.push(Diagnostic {
+                range: name.syntax().text_range(),
+                message: base_db::tr!(
+                    "不能从无名包导入 `{}`",
+                    "cannot import `{}` from the unnamed package",
                     name.text()
                 ),
                 severity: Severity::Error,
@@ -1646,9 +1752,12 @@ fn static_import_member(
             hir::method_data(db, method.id).is_some_and(|data| data.flags.is_static())
         });
     }
-    // 成员类型：静态导入一个嵌套类型也是合法的
-    if hir::member_type(db, class, member).is_some() {
-        return;
+    // 成员类型：静态导入一个静态嵌套类型（含接口里隐式 static 的成员类型）才是合法的；
+    // 非静态成员类型要靠外层实例，静态导入找不到它。
+    if let Some(member_class) = hir::member_type(db, class, member) {
+        if hir::class_header(db, member_class).is_some_and(|data| data.flags.is_static()) {
+            return;
+        }
     }
     if found && is_static {
         return;
@@ -6039,6 +6148,11 @@ class Main {
         assert_eq!(
             sealed,
             [
+                (&DiagnosticCode::SealedSubtype, "Orphan"),
+                (&DiagnosticCode::SealedSubtype, "OpenPermits"),
+                (&DiagnosticCode::SealedSubtype, "FinalSealed"),
+                (&DiagnosticCode::SealedSubtype, "FinalNonSealed"),
+                (&DiagnosticCode::SealedSubtype, "SealedNonSealed"),
                 (&DiagnosticCode::SealedSubtype, "Plain"),
                 (&DiagnosticCode::SealedSubtype, "Abs"),
                 (&DiagnosticCode::SealedSubtype, "Iface"),
@@ -9038,7 +9152,7 @@ class Main {
             .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
             .map(|(_, text)| text.as_str())
             .collect();
-        assert_eq!(unresolved, ["Missing", "Nope"], "{diags:?}");
+        assert_eq!(unresolved, ["Missing", "Nope", "such"], "{diags:?}");
     }
 
     /// #645：父类型解析不了时，类体里自己解析不了的类型名仍然要报（继承来的成员类型
@@ -10528,7 +10642,7 @@ class Main {
             .collect();
         assert_eq!(
             unresolved,
-            ["EnableFeignClients", "Missing", "Nope"],
+            ["EnableFeignClients", "Missing", "Nope", "such"],
             "{diags:?}"
         );
     }
@@ -16636,9 +16750,10 @@ class Outer {
         assert_eq!(diags.len(), 3, "{diags:?}");
     }
 
-    /// 子类型在同一个模块的别的文件里：sealed 类型有子类型，不报。
+    /// 没写 permits 时，允许的子类型只看同一个编译单元：子类型在别的文件里时
+    /// javac 报 `sealed class must have subclasses`，子类型自己也因为不在允许列表里报错。
     #[test]
-    fn sealed_type_with_subclass_in_another_file_is_clean() {
+    fn sealed_type_with_subclass_in_another_file_needs_permits() {
         let diags = check_path(
             r#"
 //- /app/Root.java
@@ -16650,7 +16765,16 @@ final class Leaf extends Root { }
 "#,
             "/app/Root.java",
         );
-        assert!(diags.is_empty(), "{diags:?}");
+        let sealed: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::SealedSubtype)
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            sealed,
+            [(DiagnosticCode::SealedSubtype, "Root")],
+            "{diags:?}"
+        );
     }
 
     /// 返回值的函数式接口：块体必须每条路径都 return 值（或 throw / 停不下来）。
@@ -16689,6 +16813,262 @@ class Main {
                 "{ if (flag) return 1; else return; }",
                 "{ if (flag) return 1; return; }",
             ],
+            "{diags:?}"
+        );
+    }
+
+    /// #612：permits 子句里不能重复、不能引用自己、必须直接继承 sealed 类型。
+    #[test]
+    fn sealed_permits_clause_is_validated() {
+        let diags = check(
+            r#"
+sealed class SP1 permits SP1A, SP1A { }
+final class SP1A extends SP1 { }
+sealed class SP2 permits SP2A { }
+class SP2A { }
+sealed class SP3 permits SP3 { }
+sealed class SP4 permits SP4A { }
+final class SP4A { }
+sealed class Ok permits OkA { }
+final class OkA extends Ok { }
+"#,
+        );
+        let sealed: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::SealedSubtype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(sealed, ["SP1A", "SP2A", "SP3", "SP4A"], "{diags:?}");
+    }
+
+    /// #612：匿名模块里 permitted 子类型必须和 sealed 类型在同一个包里。
+    #[test]
+    fn sealed_permitted_subtype_must_be_in_the_same_package() {
+        let diags = check_path(
+            r#"
+//- /p/SP5.java
+package p;
+public sealed class SP5 permits q.SP5A { }
+//- /q/SP5A.java
+package q;
+public final class SP5A extends p.SP5 { }
+"#,
+            "/p/SP5.java",
+        );
+        let sealed: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::SealedSubtype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(sealed, ["SP5A"], "{diags:?}");
+    }
+
+    /// #627：接口字段必须带初值，接口不能声明构造器，default 方法不能覆盖 `equals`。
+    #[test]
+    fn interface_field_constructor_and_default_equals_rules() {
+        let diags = check(
+            r#"
+interface I3 { int X; }
+class E3 implements I3 { }
+interface IF1 { Object o; }
+interface IF2 { static int y; }
+interface I2 { I2() { } }
+interface I1 { default boolean equals(Object o) { return false; } }
+class E1 implements I1 { }
+"#,
+        );
+        let invalid: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidDeclaration)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["X", "o", "y", "I2"], "{diags:?}");
+        // default equals 的检查要求 java.lang.Object 来自类路径（测试里的 minicore 是源码），
+        // 这里只确认没有把合法的接口方法误报成非法声明。
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, text)| *code == DiagnosticCode::InvalidDeclaration && text == "equals"),
+            "{diags:?}"
+        );
+    }
+
+    /// #629：继承非静态成员类时，子类的外层实例链里必须有这个外层类的实例。
+    #[test]
+    fn inner_superclass_needs_an_enclosing_instance() {
+        let diags = check(
+            r#"
+class O { class A { } }
+class C10 { class B extends O.A { B() { } } }
+class O2 { class A { } class C { class B extends O2.A { } } }
+class O3 { class A { } static class B extends O3.A { } }
+"#,
+        );
+        let invalid: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidDeclaration)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["O.A", "O3.A"], "{diags:?}");
+    }
+
+    /// #631：静态导入非静态成员类型、从无名包 import 都不合法。
+    #[test]
+    fn static_import_of_instance_member_type_is_rejected() {
+        let diags = check_path(
+            r#"
+//- /p/A.java
+package p;
+public class A { public class Inner { } }
+//- /Main.java
+import static p.A.Inner;
+class M { Inner i; }
+"#,
+            "/Main.java",
+        );
+        let import: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(import, ["p.A.Inner"], "{diags:?}");
+        let uses: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uses, ["Inner"], "{diags:?}");
+    }
+
+    /// #631：无名包里的类型不能被 import。
+    #[test]
+    fn import_from_unnamed_package_is_rejected() {
+        let diags = check_path(
+            r#"
+//- /A.java
+class A { }
+//- /Main.java
+import A;
+class Main { A a; }
+"#,
+            "/Main.java",
+        );
+        let import: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(import, ["A"], "{diags:?}");
+    }
+
+    /// #634：重复的构造器、擦除后相同的构造器（含枚举、记录和局部类）。
+    #[test]
+    fn constructor_signature_clashes_are_reported() {
+        let diags = check(
+            r#"
+class DC1 { DC1() {} DC1() {} }
+class DC2 { DC2(int x) {} DC2(int y) {} }
+class DC3 { DC3(java.util.List<String> a) {} DC3(java.util.List<Integer> b) {} }
+class DC4 { DC4(int... a) {} DC4(int[] b) {} }
+enum E { A; E() {} E(int x) {} E(int y) {} }
+record R(int x) { R(int a, int b) {} R(int c, int d) {} }
+class Outer { void f() { class L { L() {} L() {} } } }
+"#,
+        );
+        let clashes: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::DuplicateVariable | DiagnosticCode::NameClash
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            clashes,
+            [
+                (DiagnosticCode::DuplicateVariable, "DC1"),
+                (DiagnosticCode::DuplicateVariable, "DC2"),
+                (DiagnosticCode::NameClash, "DC3"),
+                (DiagnosticCode::DuplicateVariable, "DC4"),
+                (DiagnosticCode::DuplicateVariable, "E"),
+                (DiagnosticCode::DuplicateVariable, "R"),
+                (DiagnosticCode::DuplicateVariable, "L"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #637：接口的静态方法不能通过实例调用；类的静态方法仍然可以。
+    #[test]
+    fn static_interface_method_cannot_be_called_through_an_instance() {
+        let diags = check(
+            r#"
+class SI1 { interface I { static void s() {} } void m(I i) { i.s(); } }
+class SI2 { interface J { private static void s() {} } void m(J j) { j.s(); } }
+class SI3 { static class C { static void s() {} } void m(C c) { c.s(); } }
+"#,
+        );
+        let static_context: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(static_context, ["s", "s"], "{diags:?}");
+    }
+
+    /// #638：限定类型的开头不是已知的包时，整个类型都解析不了（字段、`new`、catch、注解）。
+    #[test]
+    fn qualified_type_with_unknown_leading_package_is_reported() {
+        let diags = check(
+            r#"
+class QP1 { no.such.Type t; }
+class QP2 { void m() { foo.Bar b = null; } }
+class QP3 { void m() { throw new no.such.E(); } }
+class QP4 { void m() { try {} catch (no.such.E e) {} } }
+@no.such.Ann class QP5 {}
+@java.lang.NoSuchAnn class QP6 {}
+class OK { java.util.List<String> x; @java.lang.Deprecated void f() {} }
+"#,
+        );
+        let unresolved: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            ["such", "Bar", "such", "such", "such", "NoSuchAnn"],
+            "{diags:?}"
+        );
+    }
+
+    /// #641：剩下的非法修饰符位置。
+    #[test]
+    fn remaining_illegal_modifier_positions() {
+        let diags = check(
+            r#"
+class MD1 { void f(static String a) {} }
+class MD2 { void f(private int x) {} }
+class MD7 { void f() { static class L {} } }
+class MD9 { void f(protected int x) {} }
+class MD3 { native int f; }
+class MD4 { strictfp int f; }
+abstract class MD5 { volatile abstract void f(); }
+volatile class MD6 {}
+interface MD8 { private class Inner {} }
+class MD10 { volatile void f() {} }
+"#,
+        );
+        let modifiers: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            modifiers,
+            ["a", "x", "L", "x", "f", "f", "f", "MD6", "Inner", "f"],
             "{diags:?}"
         );
     }

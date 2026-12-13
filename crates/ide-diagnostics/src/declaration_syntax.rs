@@ -226,6 +226,22 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                 let Some(owner) = owner(&node) else {
                     continue;
                 };
+                // 接口和注解类型不能声明构造器（javac: <identifier> expected）
+                if matches!(
+                    owner.kind(),
+                    SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
+                ) {
+                    push(
+                        name.syntax().text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::trs!(
+                            "接口不能声明构造器",
+                            "interface cannot declare a constructor"
+                        )
+                        .to_owned(),
+                    );
+                    continue;
+                }
                 // 匿名类没有构造器；具名类型里只有和类型同名的才是构造器
                 let owner_name = owner.children().find_map(ast::Name::cast);
                 let anonymous = matches!(
@@ -245,6 +261,34 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                             "方法声明无效：需要返回类型",
                             "invalid method declaration; return type required"
                         ),
+                    );
+                }
+            }
+            SyntaxKind::FIELD_DECL => {
+                let Some(owner) = owner(&node) else {
+                    continue;
+                };
+                if !matches!(
+                    owner.kind(),
+                    SyntaxKind::INTERFACE_DECL | SyntaxKind::ANNOTATION_TYPE_DECL
+                ) {
+                    continue;
+                }
+                let Some(field) = ast::FieldDecl::cast(node.clone()) else {
+                    continue;
+                };
+                // 接口字段隐式 public static final，必须带初值（javac: = expected）
+                for declarator in field.declarators() {
+                    if declarator.initializer().is_some() {
+                        continue;
+                    }
+                    let Some(name) = declarator.name() else {
+                        continue;
+                    };
+                    push(
+                        name.syntax().text_range(),
+                        DiagnosticCode::InvalidDeclaration,
+                        base_db::trs!("接口字段必须有初值", "= expected").to_owned(),
                     );
                 }
             }

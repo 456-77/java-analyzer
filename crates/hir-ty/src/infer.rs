@@ -378,6 +378,10 @@ pub enum InferDiagnosticKind {
         name: Name,
         qualifier: Name,
     },
+    /// `i.s()`：接口里的静态方法只能通过类型名调用（JLS 15.12.1、9.4.1）
+    StaticMethodViaInstance {
+        name: Name,
+    },
     /// 限定符的类型里没有要创建的成员类（`a.new I()`，但 `A` 里没有 `I`）
     MissingMemberType {
         name: Name,

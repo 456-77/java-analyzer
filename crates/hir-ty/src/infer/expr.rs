@@ -2317,6 +2317,7 @@ impl InferCtx<'_> {
             .unwrap_or_default();
 
         // (候选, 用于诊断的接收者类型)
+        let receiver_is_type = matches!(receiver, Some(Value::Type(_)));
         let (candidates, receiver_ty) = match receiver {
             Some(Value::Ty(ty)) => (lookup_methods(db, &ty, &name), Some(ty)),
             Some(Value::Type(class)) => {
@@ -2442,6 +2443,20 @@ impl InferCtx<'_> {
                             );
                         }
                     }
+                }
+                // `i.s()`：接口里的静态方法只能通过类型名调用（javac: illegal static
+                // interface method call）。类里的静态方法通过实例调用仍然合法。
+                if receiver_expr.is_some()
+                    && !receiver_is_type
+                    && !matches!(receiver_expr, Some(ast::Expr::SuperExpr(_)))
+                    && method_flags(self, resolved.method).is_static()
+                    && class_header(db, resolved.method.class)
+                        .is_some_and(|data| data.is_interface())
+                {
+                    self.diagnostic(
+                        name_range,
+                        InferDiagnosticKind::StaticMethodViaInstance { name: name.clone() },
+                    );
                 }
                 if let Some(expected) = expected.filter(|_| declared_target) {
                     self.check_target_typed_call(

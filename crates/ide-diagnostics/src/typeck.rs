@@ -23,10 +23,10 @@
 use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_assignable,
-    is_constructor_accessible, is_subtype, lower_modifiers, lower_type_ref, method_sig,
-    non_interface_components, type_param_bounds, BodyId, ClassId, ClassKind, Definition,
-    GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
-    Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
+    is_constructor_accessible, is_subclass_of, is_subtype, lower_modifiers, lower_type_ref,
+    method_sig, non_interface_components, type_param_bounds, BodyId, ClassId, ClassKind,
+    Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType,
+    Resolution, Semantics, Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -5080,6 +5080,104 @@ fn sealed_violation(db: &dyn Db, sup: ClassId, sub: Option<ClassId>) -> Option<S
     })
 }
 
+/// 继承非静态成员类时需要有外层实例（JLS 8.8.7.1）。
+///
+/// `class C { class B extends O.A {} }` 里 `O.A` 是非静态成员类，隐式的 `super()` 需要
+/// 一个 `O` 的实例；`B` 的外层实例链里没有 `O`（或它的子类）时报错。只检查直接写成
+/// `O.A` 的父类型：通过子类写出的 `Sub.A` 别的规则更细，这里从宽放过。
+fn inner_superclass_enclosing_instance(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class: ClassId,
+    decl: &ast::TypeDecl,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(data) = class_header(db, class) else {
+        return;
+    };
+    if data.kind != ClassKind::Class || uses_lombok(db, class) || !hierarchy_is_resolved(db, class)
+    {
+        return;
+    }
+    let Some(ty) = decl
+        .extends_clause()
+        .and_then(|clause| clause.types().next())
+    else {
+        return;
+    };
+    let Ty::Class(sup, _) = sema.resolve_type(file, &ty) else {
+        return;
+    };
+    let Some(sup_data) = class_header(db, sup) else {
+        return;
+    };
+    // 静态成员类没有外层实例要求
+    if sup_data.flags.is_static() || sup_data.outer.is_none() {
+        return;
+    }
+    let Some(required) = hir::outer_class(db, sup) else {
+        return;
+    };
+    let ast::Type::ClassType(class_ty) = &ty else {
+        return;
+    };
+    let Some(qualifier) = class_ty.qualifier() else {
+        return;
+    };
+    let Ty::Class(qualifier_class, _) =
+        sema.resolve_type(file, &ast::Type::ClassType(qualifier.clone()))
+    else {
+        return;
+    };
+    // 只有写成外层类自己的 `O.A` 才在这里判断
+    if qualifier_class != required || has_enclosing_instance(db, class, required) {
+        return;
+    }
+    let written = class_ty.syntax().text().to_string();
+    out.push(error(
+        ty.syntax().text_range(),
+        DiagnosticCode::InvalidDeclaration,
+        base_db::tr!(
+            "需要包含 `{written}` 的外层实例",
+            "an enclosing instance that contains `{written}` is required"
+        ),
+    ));
+}
+
+/// `class` 的实例是否带有一个 `required`（或它的子类）的外层实例。
+/// 继承链不全时返回 `true`，宁可漏报。
+fn has_enclosing_instance(db: &dyn Db, class: ClassId, required: ClassId) -> bool {
+    let Some(data) = class_header(db, class) else {
+        return true;
+    };
+    // 静态成员类和顶层类都没有外层实例
+    if data.flags.is_static() {
+        return false;
+    }
+    let mut current = hir::outer_class(db, class);
+    while let Some(outer) = current {
+        if outer == required {
+            return true;
+        }
+        if !hierarchy_is_resolved(db, outer) {
+            return true;
+        }
+        if is_subclass_of(db, outer, required) {
+            return true;
+        }
+        let Some(outer_data) = class_header(db, outer) else {
+            return true;
+        };
+        // 静态成员类本身有实例，但没有再往外的外层实例
+        if outer_data.flags.is_static() {
+            return false;
+        }
+        current = hir::outer_class(db, outer);
+    }
+    false
+}
+
 /// 类型声明上的 sealed 修饰符规则：
 ///
 /// - 允许的直接子类型必须是 final、sealed 或 non-sealed（记录和枚举隐含 final）；
@@ -5092,6 +5190,7 @@ fn sealed_violation(db: &dyn Db, sup: ClassId, sub: Option<ClassId>) -> Option<S
 /// 涉及 Lombok 的地方不下结论。
 fn sealed_modifier_checks(
     db: &dyn Db,
+    sema: &Semantics<'_>,
     file: SourceFile,
     class: ClassId,
     decl: &ast::TypeDecl,
@@ -5161,6 +5260,8 @@ fn sealed_modifier_checks(
                     "`permits` clause is only allowed on a sealed type"
                 ),
             ));
+        } else {
+            permits_clause_checks(db, sema, file, class, &data, &permits, out);
         }
     }
 
@@ -5185,10 +5286,10 @@ fn sealed_modifier_checks(
     }
 
     // sealed 类型必须至少有一个子类型（javac: sealed class must have subclasses）。
+    // 没写 permits 时允许的直接子类型只算同一个编译单元里的类型，别的文件里的子类型不算。
     // 只在工作区源码上下结论：依赖库附带的源码不完整，可能还有没打开的子类型。
     if data.flags.contains(Modifiers::SEALED)
         && decl.permits_clause().is_none()
-        && hir::source_subclasses(db, class).is_empty()
         && hir::permitted_subclasses(db, class).is_some_and(|permitted| permitted.is_empty())
         && hir::class_source_file(db, class).is_some_and(|file| {
             base_db::workspace(db)
@@ -5210,6 +5311,97 @@ fn sealed_modifier_checks(
             )
             .to_owned(),
         ));
+    }
+}
+
+/// `permits` 子句（JLS 8.1.6、9.1.4）：
+///
+/// - 同一个类型不能重复出现；
+/// - 不能写 sealed 类型自己；
+/// - 每个类型都必须是 sealed 类型的直接子类型；
+/// - 匿名模块里允许的子类型必须和 sealed 类型在同一个包里。
+///
+/// javac 对每个有问题的类型只报一条 `invalid permits clause`，这里按同样的粒度报。
+fn permits_clause_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class: ClassId,
+    data: &hir::ClassData,
+    permits: &ast::PermitsClause,
+    out: &mut Vec<Diagnostic>,
+) {
+    let mut seen: FxHashSet<ClassId> = FxHashSet::default();
+    // 源码工程之外的命名模块里允许跨包；只有匿名模块有这个限制。
+    let unnamed_module = crate::module_access::module_access(db, file).is_none();
+    for ty in permits.types() {
+        let Ty::Class(permitted, _) = sema.resolve_type(file, &ty) else {
+            continue;
+        };
+        let Some(permitted_data) = class_header(db, permitted) else {
+            continue;
+        };
+        let range = class_type_name_range(&ty);
+        if !seen.insert(permitted) {
+            out.push(error(
+                range,
+                DiagnosticCode::SealedSubtype,
+                base_db::tr!(
+                    "非法的 permits 子句：`{}` 重复出现",
+                    "invalid permits clause: `{}` is listed more than once",
+                    permitted_data.name
+                ),
+            ));
+            continue;
+        }
+        if permitted == class {
+            out.push(error(
+                range,
+                DiagnosticCode::SealedSubtype,
+                base_db::trs!(
+                    "非法的 permits 子句：不能引用 sealed 类型自己",
+                    "invalid permits clause: illegal self-reference"
+                )
+                .to_owned(),
+            ));
+            continue;
+        }
+        if !hir::direct_supers(db, permitted).contains(&class) {
+            out.push(error(
+                range,
+                DiagnosticCode::SealedSubtype,
+                base_db::tr!(
+                    "非法的 permits 子句：`{}` 不是 `{}` 的直接子类型",
+                    "invalid permits clause: `{}` must extend or implement `{}`",
+                    permitted_data.name,
+                    data.name
+                ),
+            ));
+            continue;
+        }
+        if unnamed_module && permitted_data.package() != data.package() {
+            out.push(error(
+                range,
+                DiagnosticCode::SealedSubtype,
+                base_db::tr!(
+                    "非法的 permits 子句：匿名模块里的子类型 `{}` 必须和 `{}` 在同一个包里",
+                    "invalid permits clause: `{}` in an unnamed module must be in the same package as `{}`",
+                    permitted_data.name,
+                    data.name
+                ),
+            ));
+        }
+    }
+}
+
+/// 类型引用从最外层限定符到自身的最后一段名字（javac 把 permits 的诊断锚在这里）。
+fn class_type_name_range(ty: &ast::Type) -> TextRange {
+    match ty {
+        ast::Type::ClassType(class_ty) => class_ty
+            .name_ref()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| class_ty.syntax().text_range()),
+        _ => ty.syntax().text_range(),
     }
 }
 
@@ -6739,6 +6931,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if let Some(field) = ast::FieldDecl::cast(node.clone()) {
             field_modifier_checks(&field, out);
         }
+        if let Some(param) = ast::Param::cast(node.clone()) {
+            param_modifier_checks(&param, out);
+            continue;
+        }
         if let Some(catch_clause) = ast::CatchClause::cast(node.clone()) {
             multicatch_subclass_checks(db, sema, file, &catch_clause, out);
             continue;
@@ -6781,6 +6977,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     }
                 }
                 let local = sema.local_class_of_decl(file, &decl);
+                if let Some(local) = local {
+                    inner_superclass_enclosing_instance(db, sema, file, local, &decl, out);
+                }
                 if let (Some(class), Some(name)) = (local, decl.name()) {
                     let range = name.syntax().text_range();
                     functional_interface_annotation(db, sema, file, &decl, class, out);
@@ -6794,7 +6993,8 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 continue;
             };
             functional_interface_annotation(db, sema, file, &decl, class, out);
-            sealed_modifier_checks(db, file, class, &decl, out);
+            sealed_modifier_checks(db, sema, file, class, &decl, out);
+            inner_superclass_enclosing_instance(db, sema, file, class, &decl, out);
             if let Some(name) = node.children().find_map(ast::Name::cast) {
                 if let Some(message) = sealed_subclass_modifier_violation(db, class) {
                     out.push(error(
@@ -6938,27 +7138,36 @@ fn is_interface_member(node: &SyntaxNode) -> bool {
     interface_member_owner(node).is_some()
 }
 
-/// 接口 / 注解类型字段上的修饰符合法性（JLS 9.3）：字段隐式 `public static final`，
-/// `private` / `protected` / `volatile` / `transient` 都不合法。javac 把它们拼在一条
-/// `modifier ... not allowed here` 里，分别报在每个变量声明符的名字上。
-/// 只看接口 / 注解类型类体的直接成员，嵌套类里的字段不受影响。
+/// 字段上的修饰符合法性（JLS 8.3、9.3）：
+///
+/// - 接口 / 注解类型字段隐式 `public static final`，`private` / `protected` / `volatile` /
+///   `transient` 都不合法；
+/// - 任何字段都不能是 `native` / `strictfp`。
+///
+/// javac 把它们拼在一条 `modifier ... not allowed here` 里，分别报在每个变量声明符的名字上。
+/// 只看直接成员，嵌套类里的字段不受影响。
 fn field_modifier_checks(field: &ast::FieldDecl, out: &mut Vec<Diagnostic>) {
-    if !is_interface_member(field.syntax()) {
-        return;
-    }
     let Some(list) = field.modifier_list() else {
         return;
     };
-    let illegal: Vec<&str> = [
-        (SyntaxKind::PRIVATE_KW, "private"),
-        (SyntaxKind::PROTECTED_KW, "protected"),
-        (SyntaxKind::VOLATILE_KW, "volatile"),
-        (SyntaxKind::TRANSIENT_KW, "transient"),
-    ]
-    .into_iter()
-    .filter(|(kind, _)| list.has(*kind))
-    .map(|(_, modifier)| modifier)
-    .collect();
+    let mut candidates: Vec<(SyntaxKind, &str)> = Vec::new();
+    if is_interface_member(field.syntax()) {
+        candidates.extend([
+            (SyntaxKind::PRIVATE_KW, "private"),
+            (SyntaxKind::PROTECTED_KW, "protected"),
+            (SyntaxKind::VOLATILE_KW, "volatile"),
+            (SyntaxKind::TRANSIENT_KW, "transient"),
+        ]);
+    }
+    candidates.extend([
+        (SyntaxKind::NATIVE_KW, "native"),
+        (SyntaxKind::STRICTFP_KW, "strictfp"),
+    ]);
+    let illegal: Vec<&str> = candidates
+        .into_iter()
+        .filter(|(kind, _)| list.has(*kind))
+        .map(|(_, modifier)| modifier)
+        .collect();
     if illegal.is_empty() {
         return;
     }
@@ -6973,6 +7182,38 @@ fn field_modifier_checks(field: &ast::FieldDecl, out: &mut Vec<Diagnostic>) {
             message.clone(),
         ));
     }
+}
+
+/// 形式参数上只允许注解和 `final`（JLS 8.4.1）。javac 对写出来的
+/// `public` / `protected` / `private` / `static` / `volatile` 报
+/// `modifier ... not allowed here`，锚在参数名上。
+fn param_modifier_checks(param: &ast::Param, out: &mut Vec<Diagnostic>) {
+    let Some(list) = param.modifier_list() else {
+        return;
+    };
+    let illegal: Vec<&str> = [
+        (SyntaxKind::PUBLIC_KW, "public"),
+        (SyntaxKind::PROTECTED_KW, "protected"),
+        (SyntaxKind::PRIVATE_KW, "private"),
+        (SyntaxKind::STATIC_KW, "static"),
+        (SyntaxKind::VOLATILE_KW, "volatile"),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| list.has(*kind))
+    .map(|(_, modifier)| modifier)
+    .collect();
+    if illegal.is_empty() {
+        return;
+    }
+    let range = param
+        .name()
+        .map(|name| name.syntax().text_range())
+        .unwrap_or_else(|| param.syntax().text_range());
+    out.push(error(
+        range,
+        DiagnosticCode::IllegalModifiers,
+        modifier_not_allowed_message(&illegal.join(",")),
+    ));
 }
 
 /// `throws` 子句里出现的类型必须是 `Throwable` 的子类型，或者是上界确定是 `Throwable`
@@ -7429,6 +7670,46 @@ fn remaining_modifier_checks(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         if illegal_modifier_reported(out, range) {
             return;
         }
+        // 接口的成员类型隐式 public static，写 private / protected 就是和隐式 public 冲突。
+        if is_interface_member(node) {
+            let message = if list.has(SyntaxKind::PRIVATE_KW) {
+                Some(illegal_combination_message("public", "private"))
+            } else if list.has(SyntaxKind::PROTECTED_KW) {
+                Some(illegal_combination_message("public", "protected"))
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+                return;
+            }
+        }
+        // 局部类不能写访问修饰符或 static。
+        if node.parent().is_some_and(|p| p.kind() == SyntaxKind::BLOCK) {
+            let message = [
+                (SyntaxKind::PUBLIC_KW, "public"),
+                (SyntaxKind::PROTECTED_KW, "protected"),
+                (SyntaxKind::PRIVATE_KW, "private"),
+                (SyntaxKind::STATIC_KW, "static"),
+            ]
+            .into_iter()
+            .find(|(kind, _)| list.has(*kind))
+            .map(|(_, name)| modifier_not_allowed_message(name));
+            if let Some(message) = message {
+                out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+                // javac 对局部类上的访问修饰符 / static 还会再报一条语法恢复错误
+                out.push(error(
+                    range,
+                    DiagnosticCode::InvalidDeclaration,
+                    base_db::trs!(
+                        "此处应为类、接口、注解类型、枚举、记录、方法或字段",
+                        "class, interface, annotation type, enum, record, method or field expected"
+                    )
+                    .to_owned(),
+                ));
+                return;
+            }
+        }
         // 顶层类型只允许 public / abstract / final / strictfp（以及不写访问修饰符）；
         // 成员类、局部类的 static / private / protected 照常合法。
         if node
@@ -7448,6 +7729,14 @@ fn remaining_modifier_checks(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 return;
             }
         }
+        if list.has(SyntaxKind::VOLATILE_KW) {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                modifier_not_allowed_message("volatile"),
+            ));
+            return;
+        }
         if let Some(message) = access_pair_message(&list) {
             out.push(error(range, DiagnosticCode::IllegalModifiers, message));
         }
@@ -7462,11 +7751,19 @@ fn remaining_modifier_checks(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         if illegal_modifier_reported(out, range) {
             return;
         }
-        if list.has(SyntaxKind::TRANSIENT_KW) {
+        let illegal: Vec<&str> = [
+            (SyntaxKind::TRANSIENT_KW, "transient"),
+            (SyntaxKind::VOLATILE_KW, "volatile"),
+        ]
+        .into_iter()
+        .filter(|(kind, _)| list.has(*kind))
+        .map(|(_, modifier)| modifier)
+        .collect();
+        if !illegal.is_empty() {
             out.push(error(
                 range,
                 DiagnosticCode::IllegalModifiers,
-                modifier_not_allowed_message("transient"),
+                modifier_not_allowed_message(&illegal.join(",")),
             ));
             return;
         }
@@ -7659,6 +7956,7 @@ fn duplicate_declarations(
     duplicate_member_types(body, out);
     duplicate_enum_constants(body, out);
     duplicate_methods(db, sema, file, body, out);
+    duplicate_constructors(db, sema, file, body, out);
     implicit_enum_member_clashes(db, sema, file, body, out);
 }
 
@@ -7837,6 +8135,99 @@ fn duplicate_methods(
                     data.name
                 ),
             ));
+        }
+    }
+}
+
+/// 同一个类体里签名冲突的构造器（JLS 8.8.2、8.4.2）：
+///
+/// - 形参类型完全相同（`int...` 和 `int[]` 也算相同）是重复定义；
+/// - 形参不同、但擦除之后相同是 name clash（`List<String>` 和 `List<Integer>`）。
+///
+/// 和 [`duplicate_methods`] 一样只比较这个类体里直接声明的构造器，继承来的不算；
+/// 擦除不出来的签名跳过。枚举、记录和局部类的类体都适用。
+fn duplicate_constructors(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    body: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    struct Ctor {
+        id: MethodId,
+        name: ast::Name,
+        params: Vec<Ty>,
+        erased: Option<Vec<Ty>>,
+    }
+    let mut ctors = Vec::new();
+    for ctor in body.children().filter_map(ast::ConstructorDecl::cast) {
+        let Some(name) = ctor.name() else { continue };
+        let Some(id) = member_method_id(sema, file, ctor.syntax()) else {
+            continue;
+        };
+        let sig = method_sig(db, id);
+        let erased = erased_signature(db, &sig.params);
+        ctors.push(Ctor {
+            id,
+            name,
+            params: sig.params.clone(),
+            erased,
+        });
+    }
+    let owner = body.parent().and_then(ast::TypeDecl::cast);
+    let owner_kind = owner
+        .as_ref()
+        .map(type_decl_kind_label)
+        .unwrap_or(base_db::trs!("类", "class"));
+    let owner_name = owner
+        .as_ref()
+        .and_then(|decl| decl.name())
+        .map(|name| name.text())
+        .unwrap_or_default();
+    let mut reported: FxHashSet<MethodId> = FxHashSet::default();
+    for i in 0..ctors.len() {
+        for j in i + 1..ctors.len() {
+            let (a, b) = (&ctors[i], &ctors[j]);
+            if a.params.iter().any(Ty::contains_unknown)
+                || b.params.iter().any(Ty::contains_unknown)
+            {
+                continue;
+            }
+            let same = a.params == b.params;
+            let clash = !same && a.erased.is_some() && a.erased == b.erased;
+            if !same && !clash {
+                continue;
+            }
+            if !reported.insert(b.id) {
+                continue;
+            }
+            if same {
+                out.push(error(
+                    b.name.syntax().text_range(),
+                    DiagnosticCode::DuplicateVariable,
+                    base_db::tr!(
+                        "构造器 `{}({})` 已经在{} `{}` 中定义过",
+                        "constructor `{}({})` is already defined in {} `{}`",
+                        b.name.text(),
+                        params_text(db, &b.params),
+                        owner_kind,
+                        owner_name
+                    ),
+                ));
+            } else {
+                out.push(error(
+                    b.name.syntax().text_range(),
+                    DiagnosticCode::NameClash,
+                    base_db::tr!(
+                        "构造器 `{}({})` 和 `{}({})` 擦除后形参相同",
+                        "constructor `{}({})` and `{}({})` have the same erasure",
+                        a.name.text(),
+                        params_text(db, &a.params),
+                        b.name.text(),
+                        params_text(db, &b.params)
+                    ),
+                ));
+            }
         }
     }
 }
