@@ -979,8 +979,11 @@ pub fn code_action(
                         .is_some_and(|rest| rest.starts_with('.'))
             })
         });
-        // 新建文件的操作需要客户端支持
-        if !accepted || (!assist.change.file_creates.is_empty() && !snap.config.create_file_ops) {
+        // 新建 / 改名文件的操作需要客户端支持
+        if !accepted
+            || (!assist.change.file_creates.is_empty() && !snap.config.create_file_ops)
+            || (!assist.change.file_renames.is_empty() && !snap.config.rename_file_ops)
+        {
             continue;
         }
         let is_fix = assist.kind == ide::AssistKind::QuickFix;

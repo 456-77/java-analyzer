@@ -1923,7 +1923,28 @@ impl SourceInterface for ClassAt {
 // Package move
 // ---------------------------------------------------------------------------
 
-fn package_rename(
+/// 包 `package` 对应的目录：文件所在源码根 + 包名的各段。不在已知源码根下时返回 `None`。
+pub(crate) fn package_dir(
+    db: &dyn Db,
+    file: SourceFile,
+    package: &str,
+) -> Option<std::path::PathBuf> {
+    let filename = format!("{}.java", file.name(db));
+    let dir = file.dir(db);
+    let path = if dir.is_empty() {
+        std::path::PathBuf::from(format!("/{filename}"))
+    } else {
+        std::path::PathBuf::from(format!("{dir}/{filename}"))
+    };
+    let (_, root) = workspace(db).project(db).source_root_of(&path)?;
+    let mut target = root.path.clone();
+    for segment in package.split('.').filter(|segment| !segment.is_empty()) {
+        target.push(segment);
+    }
+    Some(target)
+}
+
+pub(crate) fn package_rename(
     db: &dyn Db,
     file: SourceFile,
     old_package: &str,
@@ -1931,53 +1952,34 @@ fn package_rename(
 ) -> Result<String, String> {
     let filename = format!("{}.java", file.name(db));
     let old_dir = file.dir(db).to_string();
-    let path_string = if old_dir.is_empty() {
-        format!("/{filename}")
-    } else {
-        format!("{old_dir}/{filename}")
-    };
-    let new_dir = {
-        let root = workspace(db)
-            .project(db)
-            .source_root_of(std::path::Path::new(&path_string))
-            .map(|(_, root)| root.path.clone());
-        match root {
-            Some(root) => {
-                let mut dir = root;
-                if !new_package.is_empty() {
-                    for segment in new_package.split('.') {
-                        dir.push(segment);
-                    }
-                }
-                dir
+    let new_dir = match package_dir(db, file, new_package) {
+        Some(dir) => dir,
+        None => {
+            let old_segments: Vec<&str> =
+                old_package.split('.').filter(|s| !s.is_empty()).collect();
+            let dir_segments: Vec<&str> = old_dir.split('/').collect();
+            if old_segments.len() > dir_segments.len()
+                || dir_segments[dir_segments.len() - old_segments.len()..] != old_segments[..]
+            {
+                return Err(base_db::trs!(
+                    "无法确定文件在源码根下的位置",
+                    "Cannot determine the file's location under its source root"
+                )
+                .to_owned());
             }
-            None => {
-                let old_segments: Vec<&str> =
-                    old_package.split('.').filter(|s| !s.is_empty()).collect();
-                let dir_segments: Vec<&str> = old_dir.split('/').collect();
-                if old_segments.len() > dir_segments.len()
-                    || dir_segments[dir_segments.len() - old_segments.len()..] != old_segments[..]
-                {
-                    return Err(base_db::trs!(
-                        "无法确定文件在源码根下的位置",
-                        "Cannot determine the file's location under its source root"
-                    )
-                    .to_owned());
+            let root_str = dir_segments[..dir_segments.len() - old_segments.len()].join("/");
+            let mut dir =
+                std::path::PathBuf::from(if root_str.is_empty() && old_dir.starts_with('/') {
+                    "/".to_string()
+                } else {
+                    root_str
+                });
+            if !new_package.is_empty() {
+                for segment in new_package.split('.') {
+                    dir.push(segment);
                 }
-                let root_str = dir_segments[..dir_segments.len() - old_segments.len()].join("/");
-                let mut dir =
-                    std::path::PathBuf::from(if root_str.is_empty() && old_dir.starts_with('/') {
-                        "/".to_string()
-                    } else {
-                        root_str
-                    });
-                if !new_package.is_empty() {
-                    for segment in new_package.split('.') {
-                        dir.push(segment);
-                    }
-                }
-                dir
             }
+            dir
         }
     };
     let old_path = std::path::PathBuf::from(&old_dir);

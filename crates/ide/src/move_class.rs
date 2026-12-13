@@ -42,7 +42,7 @@ fn qualify(package: &str, name: &str) -> String {
     }
 }
 
-fn valid_package(package: &str) -> bool {
+pub(crate) fn valid_package(package: &str) -> bool {
     package.is_empty()
         || package.split('.').all(|segment| {
             let mut chars = segment.chars();

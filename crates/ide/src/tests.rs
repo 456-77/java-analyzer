@@ -1257,6 +1257,198 @@ fn assist(fx: &Fixture, id: &str) -> Option<String> {
     Some(apply_change(fx, &found.change).remove(0).1)
 }
 
+/// 给 fixture 里的文件装上模块和源码根：包声明与目录的检查、移动文件都要用到。
+fn assign_source_roots(fx: &mut Fixture, roots: &[(&str, base_db::SourceRootKind)]) {
+    use base_db::{
+        salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+        SourceRoot,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let source_roots: Vec<SourceRoot> = roots
+        .iter()
+        .map(|(path, kind)| SourceRoot {
+            path: PathBuf::from(path),
+            kind: *kind,
+        })
+        .collect();
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for file in &fx.files {
+        let dir = base_db::file_dir(&file.path);
+        let root = source_roots
+            .iter()
+            .filter(|root| {
+                let path = root.path.to_string_lossy().replace('\\', "/");
+                base_db::dir_is_within(&dir, path.trim_end_matches('/'))
+            })
+            .max_by_key(|root| root.path.components().count())
+            .map(|root| root.kind)
+            .unwrap_or(base_db::SourceRootKind::Main);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root,
+                },
+            },
+        );
+    }
+    let project = ProjectGraph {
+        modules: vec![ModuleData {
+            name: "app".to_owned(),
+            root: PathBuf::from("/app"),
+            source_roots,
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        }],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+}
+
+#[test]
+fn assist_package_mismatch_changes_package_to_directory() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.b$0bb.demo;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "change_package").expect("应当提供改包声明的修复");
+    assert_eq!(text, "package com.example;\n\nclass Wrong {}\n");
+}
+
+/// 文件就在源码根下：目录对应的包是默认包，删掉多余的包声明。
+#[test]
+fn assist_package_mismatch_removes_package_in_source_root() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/Wrong.java
+package com.b$0bb.demo;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "change_package").expect("应当提供删除包声明的修复");
+    assert_eq!(text, "class Wrong {}\n");
+}
+
+#[test]
+fn assist_package_mismatch_moves_file_to_declared_package() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/x/y/Wrong.java
+package a.$0b;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, offset) = fx.position();
+    let assists = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+    );
+    let found = assists
+        .iter()
+        .find(|a| a.id == "move_to_package")
+        .expect("应当提供移动文件的修复");
+    assert!(found.change.edits.is_empty(), "{:?}", found.change);
+    assert_eq!(
+        found.change.file_renames,
+        [(file_id, "../../a/b/Wrong.java".to_owned())]
+    );
+
+    // 只在包声明的诊断范围上提供
+    let class_offset = fx.file().source.text(&fx.db).find("class").unwrap() as u32;
+    let elsewhere = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(class_offset.into()),
+        },
+    );
+    assert!(
+        !elsewhere.iter().any(|a| a.id == "move_to_package"),
+        "{elsewhere:?}"
+    );
+}
+
+/// 目标目录里已经有同名文件时不提供移动，免得覆盖。
+#[test]
+fn assist_package_mismatch_move_is_absent_when_target_exists() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/x/y/Wrong.java
+package a.$0b;
+
+class Wrong {}
+//- /app/src/main/java/a/b/Wrong.java
+package a.b;
+
+class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, offset) = fx.position();
+    let assists = crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+    );
+    assert!(
+        !assists.iter().any(|a| a.id == "move_to_package"),
+        "{assists:?}"
+    );
+}
+
+#[test]
+fn assist_add_package_declaration_from_directory() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/com/example/Wrong.java
+$0class Wrong {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "add_package").expect("应当提供添加包声明的修复");
+    assert_eq!(text, "package com.example;\n\nclass Wrong {}\n");
+}
+
 #[test]
 fn rename_local_variable() {
     let fx = fixture("class Main {\n    int f() {\n        int co$0unt = 1;\n        count++;\n        return count;\n    }\n}\n");

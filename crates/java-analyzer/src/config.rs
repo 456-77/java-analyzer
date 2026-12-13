@@ -207,6 +207,16 @@ impl Config {
             PositionEncoding::Utf16
         };
 
+        // 资源操作只在 `documentChanges` 里生效：两个能力都支持才能发送文件操作
+        let workspace_edit = caps
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.workspace_edit.as_ref());
+        let document_changes = workspace_edit
+            .and_then(|edit| edit.document_changes)
+            .unwrap_or(false);
+        let resource_ops = workspace_edit.and_then(|edit| edit.resource_operations.as_ref());
+
         let mut config = Config {
             user: UserConfig::default(),
             encoding,
@@ -240,18 +250,12 @@ impl Config {
                 .and_then(|td| td.hover.as_ref())
                 .and_then(|h| h.content_format.as_ref())
                 .is_none_or(|formats| formats.contains(&lsp_types::MarkupKind::Markdown)),
-            rename_file_ops: caps
-                .workspace
-                .as_ref()
-                .and_then(|w| w.workspace_edit.as_ref())
-                .and_then(|edit| edit.resource_operations.as_ref())
-                .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Rename)),
-            create_file_ops: caps
-                .workspace
-                .as_ref()
-                .and_then(|w| w.workspace_edit.as_ref())
-                .and_then(|edit| edit.resource_operations.as_ref())
-                .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Create)),
+            rename_file_ops: document_changes
+                && resource_ops
+                    .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Rename)),
+            create_file_ops: document_changes
+                && resource_ops
+                    .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Create)),
             diagnostic_refresh: diagnostic_refresh_support(raw_caps),
             semantic_tokens_refresh: caps
                 .workspace

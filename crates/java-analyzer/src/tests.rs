@@ -1206,6 +1206,116 @@ fn code_actions_at(client: &mut Client, url: &Url, text: &str, needle: &str) -> 
     actions.as_array().cloned().unwrap_or_default()
 }
 
+/// 等到 `needle` 处出现标题包含 `title` 的代码操作（工程导入是异步的）。
+fn wait_for_code_action(
+    client: &mut Client,
+    url: &Url,
+    text: &str,
+    needle: &str,
+    title: &str,
+) -> Vec<Value> {
+    for () in polling() {
+        let actions = code_actions_at(client, url, text, needle);
+        if actions
+            .iter()
+            .any(|action| action["title"].as_str().is_some_and(|t| t.contains(title)))
+        {
+            return actions;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("代码操作 `{title}` 一直没有出现");
+}
+
+const PACKAGE_MISMATCH_CONFIG: &str = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n";
+const PACKAGE_MISMATCH: &str = "package a.b;\n\nclass Wrong {}\n";
+
+#[test]
+fn package_mismatch_code_actions() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", PACKAGE_MISMATCH_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/x/y/Wrong.java", PACKAGE_MISMATCH),
+    ]);
+    let caps = json!({
+        "workspace": {
+            "workspaceEdit": {
+                "documentChanges": true,
+                "resourceOperations": ["rename"],
+            },
+        },
+    });
+    let mut client = Client::start(&project.root, caps);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let url = project.url("src/x/y/Wrong.java");
+    client.open(&url, PACKAGE_MISMATCH);
+
+    // 改包声明：目录是 x/y
+    let actions = wait_for_code_action(
+        &mut client,
+        &url,
+        PACKAGE_MISMATCH,
+        "package",
+        "Change package",
+    );
+    let change = actions
+        .iter()
+        .find(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Change package"))
+        })
+        .unwrap_or_else(|| panic!("{actions:?}"));
+    let edits = change["edit"]["changes"][url.as_str()].as_array().unwrap();
+    assert_eq!(edits[0]["newText"], "x.y", "{change}");
+
+    // 移动文件：包 a.b 对应 src/a/b
+    let actions = wait_for_code_action(&mut client, &url, PACKAGE_MISMATCH, "package", "Move file");
+    let action = actions
+        .iter()
+        .find(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Move file"))
+        })
+        .unwrap_or_else(|| panic!("{actions:?}"));
+    let changes = action["edit"]["documentChanges"].as_array().unwrap();
+    let rename = changes
+        .iter()
+        .find(|change| change["kind"] == "rename")
+        .unwrap_or_else(|| panic!("{action}"));
+    assert_eq!(rename["oldUri"], json!(url));
+    assert_eq!(rename["newUri"], json!(project.url("src/a/b/Wrong.java")));
+    client.shutdown();
+
+    // 客户端声明了资源操作但不支持 documentChanges 时也不提供移动文件，改包声明仍然可用
+    let mut client = Client::start(
+        &project.root,
+        json!({ "workspace": { "workspaceEdit": { "resourceOperations": ["rename"] } } }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    client.open(&url, PACKAGE_MISMATCH);
+    let actions = wait_for_code_action(
+        &mut client,
+        &url,
+        PACKAGE_MISMATCH,
+        "package",
+        "Change package",
+    );
+    assert!(
+        !actions.iter().any(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Move file"))
+        }),
+        "{actions:?}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn code_action_edits_are_resolved_lazily() {
     let project = manual_project();

@@ -82,6 +82,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   generic but its type parameter count changes; adding a checked exception updates the
   declarations but not the callers. A subclass with no declared constructor cannot receive the
   new arguments for its implicit `super()` and is reported as a problem.
+- **Package-mismatch quick fixes** change the package declaration without updating imports or
+  references in other files; the file-move action moves the file instead, so the package (and its
+  references) stay unchanged. The move is offered only when the client supports `RenameFile`
+  resource operations and the target directory has no file of the same name.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
   reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
   ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are

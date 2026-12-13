@@ -30,6 +30,7 @@ mod fixes;
 mod intentions;
 mod introduce;
 mod occurrences;
+mod package_mismatch;
 mod quick_fixes;
 mod records;
 mod refactor;
@@ -1300,10 +1301,12 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
             quick_fixes::remove_unnecessary_boxing,
             quick_fixes::replace_with_diamond,
             quick_fixes::fix_redundancy,
+            package_mismatch::fix_package_mismatch,
         );
     }
     run!(
         add_import,
+        package_mismatch::add_package_declaration,
         fixes::create_method,
         create_members::create_method_in_class,
         create_members::create_constructor,

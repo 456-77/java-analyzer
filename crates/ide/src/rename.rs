@@ -36,7 +36,8 @@ use crate::{
 pub struct SourceChange {
     /// 每个文件里的文本替换，按起始位置排序、互不重叠
     pub edits: Vec<(FileId, Vec<TextEdit>)>,
-    /// 需要改名的文件：`(文件, 新文件名)`，新文件名不含目录
+    /// 需要改名的文件：`(文件, 新路径)`。新路径相对旧文件所在目录，可以带 `..`
+    /// （移动文件），也可以只是一个新文件名（原地改名）
     pub file_renames: Vec<(FileId, String)>,
     /// 需要新建的文件：`(旁边的文件, 新文件名, 内容)`，新文件和"旁边的文件"在同一个目录
     pub file_creates: Vec<(FileId, String, String)>,
