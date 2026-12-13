@@ -20,12 +20,12 @@ pub use hir_def::{
     nested_class, on_demand_import_candidates, outer_class, outermost_class, package_classes,
     package_exists, package_visible_from, param_null_annotation, permitted_subclasses,
     resolve_qualified_class, resolve_qualified_class_from, resolve_qualified_class_visible,
-    resolve_simple_type, resolve_type_path, source_class_index, source_map, source_subclasses,
-    subpackages, workspace_item_trees, AccessorKind, AnnotationTargets, BinaryAnnotation,
-    ClassData, ClassHeader, ClassId, ClassKind, ClassOrigin, FieldData, FieldId, FieldRef,
-    FileScope, GenericOwner, Import, ItemTree, MethodData, MethodId, MethodRef, Modifiers,
-    ModuleDeclData, ModuleGraph, ModuleInfo, Name, NullAnnotation, ParamData, PrimitiveType,
-    TypeNs, TypeParamId, TypeRef, TypeScope, Visibility,
+    resolve_simple_type, resolve_type_path, source_class_index, source_direct_subtypes, source_map,
+    source_subclasses, subpackages, workspace_item_trees, AccessorKind, AnnotationTargets,
+    BinaryAnnotation, ClassData, ClassHeader, ClassId, ClassKind, ClassOrigin, FieldData, FieldId,
+    FieldRef, FileScope, GenericOwner, Import, ItemTree, MethodData, MethodId, MethodRef,
+    Modifiers, ModuleDeclData, ModuleGraph, ModuleInfo, Name, NullAnnotation, ParamData,
+    PrimitiveType, TypeNs, TypeParamId, TypeRef, TypeScope, Visibility,
 };
 pub use hir_ty::{
     all_fields, all_methods, all_super_tys, body_member, body_syntax, body_tree, class_supertypes,

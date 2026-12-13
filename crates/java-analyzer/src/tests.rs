@@ -1570,6 +1570,79 @@ fn class_bytes(name: &str) -> Vec<u8> {
     bytes
 }
 
+/// 最小 class 文件：`name` 以 `access` 为访问标志、继承 `super_name`、实现 `interfaces`；
+/// `method` 给出时带一个方法（名字，描述符，访问标志）。
+fn class_bytes_full(
+    name: &str,
+    access: u16,
+    super_name: &str,
+    interfaces: &[&str],
+    method: Option<(&str, &str, u16)>,
+) -> Vec<u8> {
+    enum Entry {
+        Utf8(String),
+        Class(u16),
+    }
+    fn utf8_entry(pool: &mut Vec<Entry>, text: &str) -> u16 {
+        pool.push(Entry::Utf8(text.to_owned()));
+        pool.len() as u16
+    }
+    fn write_utf8(bytes: &mut Vec<u8>, text: &str) {
+        bytes.push(1);
+        bytes.extend((text.len() as u16).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    let mut pool = Vec::new();
+    let this_name = utf8_entry(&mut pool, name);
+    pool.push(Entry::Class(this_name));
+    let this_class = pool.len() as u16;
+    let super_name = utf8_entry(&mut pool, super_name);
+    pool.push(Entry::Class(super_name));
+    let super_class = pool.len() as u16;
+    let mut interface_classes = Vec::new();
+    for interface in interfaces {
+        let name = utf8_entry(&mut pool, interface);
+        pool.push(Entry::Class(name));
+        interface_classes.push(pool.len() as u16);
+    }
+    let method = method.map(|(name, descriptor, access)| {
+        let name = utf8_entry(&mut pool, name);
+        let descriptor = utf8_entry(&mut pool, descriptor);
+        (name, descriptor, access)
+    });
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    bytes.extend((pool.len() as u16 + 1).to_be_bytes());
+    for entry in &pool {
+        match entry {
+            Entry::Utf8(text) => write_utf8(&mut bytes, text),
+            Entry::Class(idx) => {
+                bytes.push(7);
+                bytes.extend(idx.to_be_bytes());
+            }
+        }
+    }
+    bytes.extend(access.to_be_bytes());
+    bytes.extend(this_class.to_be_bytes());
+    bytes.extend(super_class.to_be_bytes());
+    bytes.extend((interface_classes.len() as u16).to_be_bytes());
+    for idx in interface_classes {
+        bytes.extend(idx.to_be_bytes());
+    }
+    bytes.extend(0u16.to_be_bytes()); // 字段
+    match method {
+        Some((name, descriptor, access)) => {
+            bytes.extend(1u16.to_be_bytes());
+            bytes.extend(access.to_be_bytes());
+            bytes.extend(name.to_be_bytes());
+            bytes.extend(descriptor.to_be_bytes());
+            bytes.extend(0u16.to_be_bytes()); // 方法属性
+        }
+        None => bytes.extend(0u16.to_be_bytes()),
+    }
+    bytes.extend(0u16.to_be_bytes()); // 类属性
+    bytes
+}
+
 fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1581,6 +1654,97 @@ fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
         jar.write_all(bytes).unwrap();
     }
     jar.finish().unwrap();
+}
+
+/// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
+#[test]
+fn goto_implementation_descends_through_library_classes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/servlet.jar\"]\n";
+    let direct = "package app;\n\nimport jakarta.servlet.Servlet;\n\npublic class DirectServlet implements Servlet {\n    @Override\n    public void service() {}\n}\n";
+    let worker = "package app;\n\nimport jakarta.servlet.GenericServlet;\n\npublic class WorkerServlet extends GenericServlet {\n    @Override\n    public void service() {}\n}\n";
+    let main = "package app;\n\nimport jakarta.servlet.Servlet;\n\nclass Main {\n    void run(Servlet servlet) {\n        servlet.service();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/DirectServlet.java", direct),
+        ("app/src/app/WorkerServlet.java", worker),
+        ("app/src/app/Main.java", main),
+    ]);
+    write_jar(
+        &project.path("lib/servlet.jar"),
+        &[
+            (
+                "jakarta/servlet/Servlet.class",
+                class_bytes_full(
+                    "jakarta/servlet/Servlet",
+                    0x0601, // public interface abstract
+                    "java/lang/Object",
+                    &[],
+                    Some(("service", "()V", 0x0401)), // public abstract
+                ),
+            ),
+            (
+                "jakarta/servlet/GenericServlet.class",
+                class_bytes_full(
+                    "jakarta/servlet/GenericServlet",
+                    0x0421, // public abstract
+                    "java/lang/Object",
+                    &["jakarta/servlet/Servlet"],
+                    None,
+                ),
+            ),
+        ],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    // 等导入完成（`classFile` 请求会等依赖库索引好）
+    client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "jakarta.servlet.Servlet" }),
+    );
+    let main_url = project.url("app/src/app/Main.java");
+    client.open(&main_url, main);
+
+    let implementations =
+        |client: &mut Client, url: &Url, text: &str, needle: &str| -> Vec<(Url, Value)> {
+            let response = client.request_raw(
+                "textDocument/implementation",
+                json!({
+                    "textDocument": { "uri": url },
+                    "position": position_of(text, needle, 0, 0),
+                }),
+            );
+            let mut found: Vec<(Url, Value)> = response
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    (
+                        serde_json::from_value(item["uri"].clone()).unwrap(),
+                        item["range"]["start"].clone(),
+                    )
+                })
+                .collect();
+            found.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            found
+        };
+    let target =
+        |source: &str, path: &str| (project.url(path), position_of(source, "service", 0, 0));
+    let mut expected = vec![
+        target(direct, "app/src/app/DirectServlet.java"),
+        target(worker, "app/src/app/WorkerServlet.java"),
+    ];
+    expected.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+
+    // 直接实现接口的和经过库中间类继承的都要列出
+    assert_eq!(
+        implementations(&mut client, &main_url, main, "service()"),
+        expected
+    );
+
+    client.shutdown();
 }
 
 /// 语义 token 解码成 `(文本, 修饰符位)`。
