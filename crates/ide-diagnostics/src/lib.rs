@@ -8655,6 +8655,274 @@ class B {
         );
     }
 
+    /// #593：选中包私有的构造器时不能只看个数，`new P(1)` 不能落到包私有的 `P(int)` 上；
+    /// `super(...)` 选中的构造器也要检查访问。同包、public 重载仍然合法。
+    #[test]
+    fn package_private_constructors_are_checked_across_packages() {
+        let errors = errors_in_all_files(
+            r#"
+//- /api/P.java
+package api;
+
+public class P {
+    P(int x) { }
+    public P(String s) { }
+}
+//- /api/Base.java
+package api;
+
+public abstract class Base {
+    Base(int x) { }
+}
+//- /app/UseNew.java
+package app;
+
+import api.P;
+
+public class UseNew {
+    void bad() {
+        P p = new P(1);
+    }
+
+    void ok() {
+        P p = new P("s");
+    }
+}
+//- /app/Sub.java
+package app;
+
+import api.Base;
+
+public class Sub extends Base {
+    public Sub() { super(1); }
+}
+//- /api/SamePackage.java
+package api;
+
+class SamePackage {
+    void ok() {
+        P p = new P(1);
+        new Base(1) { };
+    }
+}
+"#,
+        );
+        let inaccessible: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            inaccessible,
+            [("/app/UseNew.java", "P"), ("/app/Sub.java", "super"),],
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember),
+            "{errors:#?}"
+        );
+    }
+
+    /// #593：成员选择的接收者类型也必须可访问：`Factory.make()` 返回包私有的 `Hidden` 时，
+    /// 选 `.h()` 和继承来的 `.toString()` 都要报；同包调用和显式强转（已另报类型不可访问）不重复。
+    #[test]
+    fn member_access_on_inaccessible_receiver_type_is_rejected() {
+        let errors = errors_in_all_files(
+            r#"
+//- /api/Hidden.java
+package api;
+
+class Hidden {
+    public String h() { return "h"; }
+}
+//- /api/Factory.java
+package api;
+
+public class Factory {
+    public static Hidden make() { return null; }
+}
+//- /app/UseDeclared.java
+package app;
+
+import api.Factory;
+
+public class UseDeclared {
+    String m() { return Factory.make().h(); }
+}
+//- /app/UseObject.java
+package app;
+
+import api.Factory;
+
+public class UseObject {
+    String m() { return Factory.make().toString(); }
+}
+//- /app/Cast.java
+package app;
+
+public class Cast {
+    String m() { return ((api.Hidden) null).h(); }
+}
+//- /api/SamePackage.java
+package api;
+
+class SamePackage {
+    String m() { return Factory.make().h(); }
+}
+"#,
+        );
+        let inaccessible: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            inaccessible,
+            [
+                ("/app/UseDeclared.java", "h"),
+                ("/app/UseObject.java", "toString"),
+                ("/app/Cast.java", "Hidden"),
+            ],
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember),
+            "{errors:#?}"
+        );
+    }
+
+    /// #595：`static final` 只是必要条件；只有真正的常量变量（class 文件带 `ConstantValue`，
+    /// 或源码初始化式能求值）才能当 switch 标签和注解值。枚举常量和能求值的字段仍然合法。
+    #[test]
+    fn non_constant_fields_are_not_case_labels_or_annotation_values() {
+        let errors = errors_in_all_files(
+            r#"
+//- /api/Consts.java
+package api;
+
+public class Consts {
+    public static final int NOT_INT = Integer.parseInt("5");
+    public static final String NOT_STR = String.valueOf(3);
+    public static final Integer BOXED = Integer.valueOf(3);
+    public static final int GOOD = 1 + 2;
+}
+//- /api/Mode.java
+package api;
+
+public enum Mode { ON }
+//- /api/IntAnno.java
+package api;
+
+public @interface IntAnno { int value(); }
+//- /app/AnnoValue.java
+package app;
+
+import api.Consts;
+import api.IntAnno;
+
+@IntAnno(Consts.NOT_INT)
+public class AnnoValue { }
+//- /app/CaseBoxed.java
+package app;
+
+import api.Consts;
+
+public class CaseBoxed {
+    static String f(int x) {
+        return switch (x) {
+            case Consts.BOXED -> "x";
+            default -> "o";
+        };
+    }
+}
+//- /app/CaseInt.java
+package app;
+
+import api.Consts;
+
+public class CaseInt {
+    static String f(int x) {
+        return switch (x) {
+            case Consts.NOT_INT -> "x";
+            default -> "o";
+        };
+    }
+}
+//- /app/CaseStr.java
+package app;
+
+import api.Consts;
+
+public class CaseStr {
+    static String f(String x) {
+        return switch (x) {
+            case Consts.NOT_STR -> "x";
+            default -> "o";
+        };
+    }
+}
+//- /app/OkUse.java
+package app;
+
+import api.Consts;
+import api.IntAnno;
+import api.Mode;
+
+@IntAnno(Consts.GOOD)
+public class OkUse {
+    static String f(int x, Mode mode) {
+        return switch (x) {
+            case Consts.GOOD -> switch (mode) {
+                case ON -> "on";
+            };
+            default -> "other";
+        };
+    }
+}
+"#,
+        );
+        let found: Vec<(&str, DiagnosticCode, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::NonConstantCaseLabel | DiagnosticCode::InvalidAnnotation
+                )
+            })
+            .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "/app/AnnoValue.java",
+                    DiagnosticCode::InvalidAnnotation,
+                    "Consts.NOT_INT"
+                ),
+                (
+                    "/app/CaseBoxed.java",
+                    DiagnosticCode::NonConstantCaseLabel,
+                    "Consts.BOXED"
+                ),
+                (
+                    "/app/CaseInt.java",
+                    DiagnosticCode::NonConstantCaseLabel,
+                    "Consts.NOT_INT"
+                ),
+                (
+                    "/app/CaseStr.java",
+                    DiagnosticCode::NonConstantCaseLabel,
+                    "Consts.NOT_STR"
+                ),
+            ],
+            "{errors:#?}"
+        );
+    }
+
     /// #468：`val` 局部变量要有能推断类型的初值：无初值、`null`、lambda 都报，
     /// 带强转的 `null` / lambda、条件表达式、for-each 等合法写法不报。
     #[test]

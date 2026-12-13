@@ -1153,6 +1153,75 @@ fn package_is_certain(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
     !a.binary_name(db).contains('\\') && !b.binary_name(db).contains('\\')
 }
 
+/// 限定访问的接收者类型本身是否不可访问（JLS 6.6.1）。`Factory.make()` 的静态类型是包私有的
+/// `Hidden` 时，在包外选 `.h()` 或继承来的 `.toString()` 都不能通过成员选择。
+#[allow(clippy::too_many_arguments)]
+fn receiver_type_access(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    access: &SyntaxNode,
+    receiver_expr: Option<&ast::Expr>,
+    receiver_ty: Option<&Ty>,
+    from: ClassId,
+    name: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) -> bool {
+    let Some(Ty::Class(class, _)) = receiver_ty else {
+        return false;
+    };
+    let class = *class;
+    let Some(data) = class_header(db, class) else {
+        return false;
+    };
+    let visibility = data.flags.visibility();
+    if visibility == Visibility::Public {
+        return false;
+    }
+    // 无名包里的类型不能被具名包引用：javac 报 cannot find symbol，由 unresolved-type 负责。
+    if !class.binary_name(db).contains('/') && from.binary_name(db).contains('/') {
+        return false;
+    }
+    // protected / private 的成员类型由声明它的那个类给出访问规则，而不是成员类型自己
+    let declaring = hir::outer_class(db, class).unwrap_or(class);
+    if lombok_involved(db, class)
+        || lombok_involved(db, from)
+        || !package_is_certain(db, declaring, from)
+    {
+        return false;
+    }
+    if visibility == Visibility::Protected
+        && (!hierarchy_is_resolved(db, declaring) || !hierarchy_is_resolved(db, from))
+    {
+        return false;
+    }
+    if enclosing_classes(db, sema, file, access, from)
+        .into_iter()
+        .any(|from| is_accessible(db, data.flags, declaring, Some(from)))
+    {
+        return false;
+    }
+    // 接收者表达式里已经报过类型不可访问（`((Hidden) x).h()`）时不重复报成员
+    if let Some(expr) = receiver_expr {
+        let range = expr.syntax().text_range();
+        if out.iter().any(|diag| {
+            diag.code == DiagnosticCode::InaccessibleMember && range.contains_range(diag.range)
+        }) {
+            return false;
+        }
+    }
+    out.push(error(
+        name.text_range(),
+        DiagnosticCode::InaccessibleMember,
+        base_db::tr!(
+            "`{}` 定义在不可访问的类或接口中",
+            "`{}` is defined in an inaccessible class or interface",
+            name.text()
+        ),
+    ));
+    true
+}
+
 /// `obj.secret` / `obj.secret()` / 简单名：从访问发生处的类看，成员是不是访问不到
 /// （private、包外访问包私有、以及不满足 JLS §6.6.2.1 接收者规则的 protected）。
 fn member_access(
@@ -1212,16 +1281,31 @@ fn member_access(
             continue;
         }
         // `super.m()` 等价于通过 this 访问，`super` 的类型（父类）不能拿来要求接收者
-        let receiver = match receiver {
+        let receiver_ty = match &receiver {
             Some(expr) if expr.syntax().kind() == SyntaxKind::SUPER_EXPR => Some(Ty::class(from)),
             Some(expr) => result.type_of(expr.syntax().text_range()).cloned(),
             None => None,
         };
+        // 限定访问的接收者类型本身也必须可访问（JLS 6.6.1）：`Factory.make()` 返回包私有的
+        // `Hidden` 时，即使选中的是继承来的 `Object.toString()`，javac 也报定义它的类不可访问。
+        if receiver_type_access(
+            db,
+            sema,
+            file,
+            &access,
+            receiver.as_ref(),
+            receiver_ty.as_ref(),
+            from,
+            &name,
+            out,
+        ) {
+            continue;
+        }
         // 访问处的每一层外层类都算（JLS 6.6.2.1："在子类 S 的类体里"）：匿名类里调用外层子类
         // 继承来的 protected 方法是可以的
         let accessible = enclosing_classes(db, sema, file, &access, from)
             .into_iter()
-            .any(|class| match &receiver {
+            .any(|class| match &receiver_ty {
                 Some(receiver) => is_accessible_via(db, flags, declaring, Some(class), receiver),
                 None => is_accessible(db, flags, declaring, Some(class)),
             });
@@ -1232,7 +1316,11 @@ fn member_access(
         if flags.visibility() == Visibility::Protected
             && [declaring, from]
                 .into_iter()
-                .chain(receiver.as_ref().and_then(|receiver| receiver.as_class()))
+                .chain(
+                    receiver_ty
+                        .as_ref()
+                        .and_then(|receiver| receiver.as_class()),
+                )
                 .any(|class| !hierarchy_is_resolved(db, class))
         {
             continue;
@@ -1634,8 +1722,8 @@ fn multicatch_subclass_checks(
     }
 }
 
-/// `new C(..)` 选中的构造器访问不到：private、包外访问包私有构造器，以及包外访问
-/// protected 构造器（JLS 6.6.2.2：只有声明匿名类的实例创建表达式例外）。
+/// `new C(..)` / `this(..)` / `super(..)` 选中的构造器访问不到：private、包外访问包私有
+/// 构造器，以及包外访问 protected 构造器（JLS 6.6.2.2：只有声明匿名类的实例创建表达式例外）。
 fn constructor_access(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -1655,70 +1743,128 @@ fn constructor_access(
         let Some(Resolution::Method(ctor)) = result.resolution(name_range) else {
             continue;
         };
-        let Some((flags, true)) = method_flags(db, *ctor) else {
-            continue;
-        };
-        let Some(header) = class_header(db, ctor.class) else {
-            continue;
-        };
-        // 枚举本来就不能实例化，javac 只报这个（见 [`abstract_instantiations`]），不报构造器访问
-        if header.kind == ClassKind::Enum {
-            continue;
-        }
-        // Lombok 生成的构造器不在这里判断
-        if uses_lombok(db, ctor.class) {
-            continue;
-        }
         let Some(args) = new.arg_list() else {
             continue;
         };
-        if !constructor_selection_is_certain(db, result, &args, *ctor) {
-            continue;
-        }
-        // 实参不适用时 javac 报的是 "no suitable constructor"，不是访问错误
-        if result.diagnostics().iter().any(|diag| {
-            matches!(diag.kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
-                && (diag.range == name_range || diag.range == args.syntax().text_range())
-        }) {
-            continue;
-        }
-        let Some(from) = class_at(sema, file, new.syntax()) else {
-            continue;
-        };
         // JLS 6.6.2.2：声明匿名类的实例创建表达式可以访问包外的 protected 构造器
-        let via_subclass = new.body().is_some();
-        if enclosing_classes(db, sema, file, new.syntax(), from)
-            .into_iter()
-            .any(|class| is_constructor_accessible(db, flags, ctor.class, class, via_subclass))
-        {
+        check_constructor_access(
+            db,
+            sema,
+            file,
+            *ctor,
+            &args,
+            new.syntax(),
+            name_range,
+            new.body().is_some(),
+            result,
+            out,
+        );
+    }
+    // `super(...)` 同样按选中的构造器检查访问（`this(...)` 在同一个类里，总是访问得到）
+    for call in node
+        .descendants()
+        .filter_map(ast::ExplicitConstructorCall::cast)
+    {
+        if !call.is_super() {
             continue;
         }
-        let owner = header.name.to_string();
-        let message = match flags.visibility() {
-            Visibility::Private => base_db::tr!(
-                "`{owner}()` 是 `{owner}` 的私有构造器，这里不能访问",
-                "`{owner}()` has private access in `{owner}`"
-            ),
-            Visibility::Package => base_db::tr!(
-                "`{owner}()` 在 `{owner}` 中不是 public 的，不能在包外访问",
-                "`{owner}()` is not public in `{owner}`; cannot be accessed from outside package"
-            ),
-            Visibility::Protected => base_db::tr!(
-                "`{owner}()` 是 `{owner}` 的 protected 构造器，这里不能访问",
-                "`{owner}()` has protected access in `{owner}`"
-            ),
-            Visibility::Public => continue,
+        let Some(target) = call.target() else {
+            continue;
         };
-        out.push(error(
-            name_range,
-            DiagnosticCode::InaccessibleMember,
-            message,
-        ));
+        let range = target.syntax().text_range();
+        let Some(Resolution::Method(ctor)) = result.resolution(range) else {
+            continue;
+        };
+        let Some(args) = call.arg_list() else {
+            continue;
+        };
+        check_constructor_access(
+            db,
+            sema,
+            file,
+            *ctor,
+            &args,
+            call.syntax(),
+            range,
+            true,
+            result,
+            out,
+        );
     }
 }
 
-/// `new` 的构造器选择是确定的：实参类型都已知、个数和形参相同、实参都能赋给形参，按个数
-/// 能对上的候选只有它。否则重载决议可能选到别的构造器，访问判断不可信。
+/// 一个选中的构造器（`new` 或 `super(...)`）是否能从访问处访问。
+#[allow(clippy::too_many_arguments)]
+fn check_constructor_access(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    ctor: MethodId,
+    args: &ast::ArgList,
+    site: &SyntaxNode,
+    name_range: TextRange,
+    via_subclass: bool,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some((flags, true)) = method_flags(db, ctor) else {
+        return;
+    };
+    let Some(header) = class_header(db, ctor.class) else {
+        return;
+    };
+    // 枚举本来就不能实例化，javac 只报这个（见 [`abstract_instantiations`]），不报构造器访问
+    if header.kind == ClassKind::Enum {
+        return;
+    }
+    // Lombok 生成的构造器不在这里判断
+    if uses_lombok(db, ctor.class) {
+        return;
+    }
+    if !constructor_selection_is_certain(db, result, args, ctor) {
+        return;
+    }
+    // 实参不适用时 javac 报的是 "no suitable constructor"，不是访问错误
+    if result.diagnostics().iter().any(|diag| {
+        matches!(diag.kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
+            && (diag.range == name_range || diag.range == args.syntax().text_range())
+    }) {
+        return;
+    }
+    let Some(from) = class_at(sema, file, site) else {
+        return;
+    };
+    if enclosing_classes(db, sema, file, site, from)
+        .into_iter()
+        .any(|class| is_constructor_accessible(db, flags, ctor.class, class, via_subclass))
+    {
+        return;
+    }
+    let owner = header.name.to_string();
+    let message = match flags.visibility() {
+        Visibility::Private => base_db::tr!(
+            "`{owner}()` 是 `{owner}` 的私有构造器，这里不能访问",
+            "`{owner}()` has private access in `{owner}`"
+        ),
+        Visibility::Package => base_db::tr!(
+            "`{owner}()` 在 `{owner}` 中不是 public 的，不能在包外访问",
+            "`{owner}()` is not public in `{owner}`; cannot be accessed from outside package"
+        ),
+        Visibility::Protected => base_db::tr!(
+            "`{owner}()` 是 `{owner}` 的 protected 构造器，这里不能访问",
+            "`{owner}()` has protected access in `{owner}`"
+        ),
+        Visibility::Public => return,
+    };
+    out.push(error(
+        name_range,
+        DiagnosticCode::InaccessibleMember,
+        message,
+    ));
+}
+
+/// 构造器选择是确定的：实参类型都已知、个数和形参相同、实参都能赋给形参，剩下的可能适用的
+/// 候选只有它。否则重载决议可能选到别的构造器，访问判断不可信。
 fn constructor_selection_is_certain(
     db: &dyn Db,
     result: &InferenceResult,
@@ -1732,6 +1878,10 @@ fn constructor_selection_is_certain(
         return false;
     }
     let arg_exprs: Vec<ast::Expr> = args.args().collect();
+    let arg_tys: Vec<Option<Ty>> = arg_exprs
+        .iter()
+        .map(|arg| result.type_of(arg.syntax().text_range()).cloned())
+        .collect();
     let sig = method_sig(db, ctor);
     if arg_exprs.len() != sig.params.len() {
         return false;
@@ -1743,13 +1893,31 @@ fn constructor_selection_is_certain(
     }) {
         return false;
     }
+    // 个数相同、形参和实参的类型都已知时，能确定某个候选不适用（`P(String)` 收 `int`）。
+    // 形参是类型变量 / 通配符或类型未知时不下结论。
+    let certainly_inapplicable = |candidate: &hir::MethodCandidate| {
+        let sig = method_sig(db, candidate.id);
+        if sig.varargs || sig.params.len() != arg_exprs.len() {
+            return false;
+        }
+        sig.params.iter().zip(&arg_tys).any(|(param, actual)| {
+            actual.as_ref().is_some_and(|actual| {
+                !actual.contains_unknown()
+                    && !actual.mentions_params_where(&|_| true)
+                    && !param.contains_unknown()
+                    && !param.mentions_params_where(&|_| true)
+                    && !hir::is_assignable(db, actual, param)
+            })
+        })
+    };
     let mut fitting = info.candidates.iter().filter(|candidate| {
         let sig = method_sig(db, candidate.id);
-        if sig.varargs {
+        let arity = if sig.varargs {
             arg_exprs.len() + 1 >= sig.params.len()
         } else {
             sig.params.len() == arg_exprs.len()
-        }
+        };
+        arity && !certainly_inapplicable(candidate)
     });
     fitting.next().is_some_and(|candidate| candidate.id == ctor) && fitting.next().is_none()
 }
@@ -2450,7 +2618,13 @@ fn names_non_constant(
     match result.resolution(name_range) {
         Some(Resolution::ArrayLength) => true,
         Some(Resolution::Field(field)) => {
-            field_flags(db, *field).is_some_and(|flags| !flags.is_final())
+            // 枚举常量不是常量变量，但 switch 标签允许引用它
+            if hir::field_data(db, *field).is_some_and(|data| data.is_enum_constant()) {
+                return false;
+            }
+            // 常量变量要么是 class 文件里带 `ConstantValue` 的 final 字段，要么是源码里能求出
+            // 值的 final 字段。只看 `final` 不够：`static final int X = 初始化方法()` 不是常量。
+            hir::field_constant(db, *field).is_none()
         }
         Some(Resolution::Local(local)) => {
             let data = result.local(*local);

@@ -4751,3 +4751,379 @@ fn references_to_varargs_overload_include_method_reference() {
     );
     assert!(reference_lines(&fx, "f(Integer", false).is_empty());
 }
+
+/// #595：class 文件字段只有带 `ConstantValue` 属性时才是常量；`static final int X = 初始化方法()`
+/// 不能当 switch 标签或注解值。字段来自 jar，注解类型和用法来自源码。
+#[test]
+fn binary_fields_without_constant_value_are_not_constant_expressions() {
+    use std::{path::Path, sync::Arc};
+
+    use classfile::{access, ClassContainer, ClassPath};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Memory {
+        classes: Vec<(String, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Memory {
+        fn display_name(&self) -> String {
+            "memory".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/memory.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes.iter().map(|(name, _)| name.clone()).collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            self.classes
+                .iter()
+                .find(|(name, _)| name == binary_name)
+                .map(|(_, bytes)| bytes.clone())
+        }
+    }
+
+    fn utf8(out: &mut Vec<u8>, text: &str) {
+        out.push(1);
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    // `api/Consts`：三个没有 `ConstantValue` 的 final 字段，和一个带 `ConstantValue` 的 int。
+    let mut class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    class.extend(14u16.to_be_bytes());
+    utf8(&mut class, "api/Consts"); // 1
+    class.extend([7, 0, 1]); // 2
+    utf8(&mut class, "java/lang/Object"); // 3
+    class.extend([7, 0, 3]); // 4
+    utf8(&mut class, "NOT_INT"); // 5
+    utf8(&mut class, "I"); // 6
+    utf8(&mut class, "NOT_STR"); // 7
+    utf8(&mut class, "Ljava/lang/String;"); // 8
+    utf8(&mut class, "BOXED"); // 9
+    utf8(&mut class, "Ljava/lang/Integer;"); // 10
+    utf8(&mut class, "GOOD"); // 11
+    utf8(&mut class, "ConstantValue"); // 12
+    class.push(3); // 13: Integer 3
+    class.extend(3i32.to_be_bytes());
+    class.extend(access::PUBLIC.to_be_bytes());
+    class.extend(2u16.to_be_bytes());
+    class.extend(4u16.to_be_bytes());
+    class.extend(0u16.to_be_bytes()); // interfaces
+    class.extend(4u16.to_be_bytes()); // fields
+    let fields = [
+        (5u16, 6u16, false),
+        (7, 8, false),
+        (9, 10, false),
+        (11, 6, true),
+    ];
+    for (name, descriptor, has_constant) in fields {
+        class.extend((access::PUBLIC | access::STATIC | access::FINAL).to_be_bytes());
+        class.extend(name.to_be_bytes());
+        class.extend(descriptor.to_be_bytes());
+        if has_constant {
+            class.extend(1u16.to_be_bytes()); // attributes_count
+            class.extend(12u16.to_be_bytes()); // ConstantValue
+            class.extend(2u32.to_be_bytes());
+            class.extend(13u16.to_be_bytes());
+        } else {
+            class.extend(0u16.to_be_bytes());
+        }
+    }
+    class.extend(0u16.to_be_bytes()); // methods
+    class.extend(0u16.to_be_bytes()); // class attributes
+
+    let source = r#"
+//- /app/IntAnno.java
+package app;
+@interface IntAnno { int value(); }
+//- /app/CaseInt.java
+package app;
+import api.Consts;
+class CaseInt {
+    static String f(int x) {
+        return switch (x) { case Consts.NOT_INT -> "x"; default -> "o"; };
+    }
+}
+//- /app/CaseStr.java
+package app;
+import api.Consts;
+class CaseStr {
+    static String f(String x) {
+        return switch (x) { case Consts.NOT_STR -> "x"; default -> "o"; };
+    }
+}
+//- /app/CaseBoxed.java
+package app;
+import api.Consts;
+class CaseBoxed {
+    static String f(int x) {
+        return switch (x) { case Consts.BOXED -> "x"; default -> "o"; };
+    }
+}
+//- /app/AnnoValue.java
+package app;
+import api.Consts;
+@IntAnno(Consts.NOT_INT) class AnnoValue { }
+//- /app/OkUse.java
+package app;
+import api.Consts;
+@IntAnno(Consts.GOOD)
+class OkUse {
+    static String f(int x) {
+        return switch (x) { case Consts.GOOD -> "x"; default -> "o"; };
+    }
+}
+"#;
+    let fixture_text = format!("{source}{}", test_fixture::MINICORE);
+    let kind = FileKind::Workspace {
+        module: None,
+        root: base_db::SourceRootKind::Main,
+    };
+    let mut files = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    for (idx, (path, content)) in test_fixture::split_fixture(&fixture_text)
+        .into_iter()
+        .enumerate()
+    {
+        ids.insert(path.clone(), FileId(idx as u32));
+        files.push((
+            FileId(idx as u32),
+            Some(FileChange::at_path(
+                &path,
+                Arc::from(content.as_str()),
+                kind,
+            )),
+        ));
+    }
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
+            classes: vec![("api/Consts".to_owned(), class)],
+        })]))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let diags = |path: &str| {
+        let file = ids[path];
+        let text = analysis.file_text(file).unwrap().unwrap();
+        analysis
+            .diagnostics(file, &DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    ide_diagnostics::DiagnosticCode::NonConstantCaseLabel
+                        | ide_diagnostics::DiagnosticCode::InvalidAnnotation
+                )
+            })
+            .map(|d| text[usize::from(d.range.start())..usize::from(d.range.end())].to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(diags("/app/CaseInt.java"), ["Consts.NOT_INT"]);
+    assert_eq!(diags("/app/CaseStr.java"), ["Consts.NOT_STR"]);
+    assert_eq!(diags("/app/CaseBoxed.java"), ["Consts.BOXED"]);
+    assert_eq!(diags("/app/AnnoValue.java"), ["Consts.NOT_INT"]);
+    assert!(diags("/app/OkUse.java").is_empty());
+}
+
+/// #593：class 文件的构造器访问级别也要参与重载决议和诊断；包私有类型作为接收者时，
+/// 选它声明的成员或继承来的 `Object` 方法都不能通过。同包使用和 public 重载仍然合法。
+#[test]
+fn binary_constructors_and_hidden_receiver_types_are_checked() {
+    use std::{path::Path, sync::Arc};
+
+    use classfile::{access, ClassContainer, ClassPath};
+    use ide_diagnostics::DiagnosticsConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind};
+
+    struct Memory {
+        classes: Vec<(String, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Memory {
+        fn display_name(&self) -> String {
+            "memory".into()
+        }
+        fn path(&self) -> &Path {
+            Path::new("/nonexistent/access.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes.iter().map(|(name, _)| name.clone()).collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            self.classes
+                .iter()
+                .find(|(name, _)| name == binary_name)
+                .map(|(_, bytes)| bytes.clone())
+        }
+    }
+
+    fn utf8(out: &mut Vec<u8>, text: &str) {
+        out.push(1);
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
+    }
+
+    /// 只有类头和若干方法的 class 文件；方法没有 `Code` 属性，分析用不到字节码。
+    fn class(
+        name: &str,
+        super_name: &str,
+        class_access: u16,
+        methods: &[(u16, &str, &str)],
+    ) -> Vec<u8> {
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        out.extend((5 + 2 * methods.len() as u16).to_be_bytes());
+        utf8(&mut out, name); // 1
+        out.extend([7, 0, 1]); // 2
+        utf8(&mut out, super_name); // 3
+        out.extend([7, 0, 3]); // 4
+        for (_, method_name, descriptor) in methods {
+            utf8(&mut out, method_name);
+            utf8(&mut out, descriptor);
+        }
+        out.extend(class_access.to_be_bytes());
+        out.extend(2u16.to_be_bytes());
+        out.extend(4u16.to_be_bytes());
+        out.extend(0u16.to_be_bytes()); // interfaces
+        out.extend(0u16.to_be_bytes()); // fields
+        out.extend((methods.len() as u16).to_be_bytes());
+        for (idx, (method_access, _, _)) in methods.iter().enumerate() {
+            out.extend(method_access.to_be_bytes());
+            out.extend((5 + 2 * idx as u16).to_be_bytes());
+            out.extend((6 + 2 * idx as u16).to_be_bytes());
+            out.extend(0u16.to_be_bytes()); // method attributes
+        }
+        out.extend(0u16.to_be_bytes()); // class attributes
+        out
+    }
+
+    let classes = vec![
+        (
+            "api/P".to_owned(),
+            class(
+                "api/P",
+                "java/lang/Object",
+                access::PUBLIC,
+                &[
+                    (0, "<init>", "(I)V"),
+                    (access::PUBLIC, "<init>", "(Ljava/lang/String;)V"),
+                ],
+            ),
+        ),
+        (
+            "api/Base".to_owned(),
+            class(
+                "api/Base",
+                "java/lang/Object",
+                access::PUBLIC | access::ABSTRACT,
+                &[(0, "<init>", "(I)V")],
+            ),
+        ),
+        (
+            "api/Hidden".to_owned(),
+            class(
+                "api/Hidden",
+                "java/lang/Object",
+                0,
+                &[(access::PUBLIC, "h", "()Ljava/lang/String;")],
+            ),
+        ),
+        (
+            "api/Factory".to_owned(),
+            class(
+                "api/Factory",
+                "java/lang/Object",
+                access::PUBLIC,
+                &[(access::PUBLIC | access::STATIC, "make", "()Lapi/Hidden;")],
+            ),
+        ),
+    ];
+
+    let source = r#"
+//- /app/UseNew.java
+package app;
+import api.P;
+class UseNew {
+    void bad() { P p = new P(1); }
+    void ok() { P p = new P("s"); }
+}
+//- /app/Sub.java
+package app;
+import api.Base;
+class Sub extends Base {
+    Sub() { super(1); }
+}
+//- /app/UseDeclared.java
+package app;
+import api.Factory;
+class UseDeclared {
+    String bad() { return Factory.make().h(); }
+}
+//- /app/UseObject.java
+package app;
+import api.Factory;
+class UseObject {
+    String bad() { return Factory.make().toString(); }
+}
+//- /api/SamePackage.java
+package api;
+class SamePackage {
+    void ok() {
+        P p = new P(1);
+        Factory.make().h();
+    }
+}
+"#;
+    let fixture_text = format!("{source}{}", test_fixture::MINICORE);
+    let kind = FileKind::Workspace {
+        module: None,
+        root: base_db::SourceRootKind::Main,
+    };
+    let mut files = Vec::new();
+    let mut ids = std::collections::HashMap::new();
+    for (idx, (path, content)) in test_fixture::split_fixture(&fixture_text)
+        .into_iter()
+        .enumerate()
+    {
+        ids.insert(path.clone(), FileId(idx as u32));
+        files.push((
+            FileId(idx as u32),
+            Some(FileChange::at_path(
+                &path,
+                Arc::from(content.as_str()),
+                kind,
+            )),
+        ));
+    }
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        class_path: Some(Arc::new(ClassPath::build(vec![Arc::new(Memory {
+            classes,
+        })]))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let inaccessible = |path: &str| -> Vec<String> {
+        let file = ids[path];
+        let text = analysis.file_text(file).unwrap().unwrap();
+        analysis
+            .diagnostics(file, &DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.code == ide_diagnostics::DiagnosticCode::InaccessibleMember)
+            .map(|d| text[usize::from(d.range.start())..usize::from(d.range.end())].to_owned())
+            .collect()
+    };
+    assert_eq!(inaccessible("/app/UseNew.java"), ["P"]);
+    assert_eq!(inaccessible("/app/Sub.java"), ["super"]);
+    assert_eq!(inaccessible("/app/UseDeclared.java"), ["h"]);
+    assert_eq!(inaccessible("/app/UseObject.java"), ["toString"]);
+    assert!(inaccessible("/api/SamePackage.java").is_empty());
+}

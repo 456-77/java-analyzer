@@ -7,9 +7,9 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    class_header, field_ty, is_assignable, lombok_onx_element, lookup_class, method_sig,
-    resolve_type_path, ClassId, ClassKind, Definition, MethodData, MethodId, Modifiers,
-    PrimitiveType, Semantics, Ty, TypeNs,
+    class_header, field_constant, field_data, field_ty, is_assignable, lombok_onx_element,
+    lookup_class, method_sig, resolve_type_path, ClassId, ClassKind, Definition, MethodData,
+    MethodId, Modifiers, PrimitiveType, Semantics, Ty, TypeNs,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -247,6 +247,19 @@ fn check_value(
         ));
         return;
     }
+    if let AnnotationValue::Expr(expr) = value {
+        if non_constant_field(ctx, expr).is_some() {
+            out.push(invalid(
+                expr.syntax().text_range(),
+                base_db::trs!(
+                    "元素值必须是常量表达式",
+                    "element value must be a constant expression"
+                )
+                .to_owned(),
+            ));
+            return;
+        }
+    }
     let Some(actual) = value_ty(ctx, value) else {
         return;
     };
@@ -301,6 +314,26 @@ fn mismatch_message(db: &dyn Db, actual: &Ty, expected: &Ty) -> String {
             expected.display(db)
         )
     }
+}
+
+/// 注解元素值引用的字段必须是常量变量（JLS 9.7.1）。class 文件里的字段只有带
+/// `ConstantValue` 属性时才是常量，`static final int X = 初始化方法()` 不是。
+fn non_constant_field(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<TextRange> {
+    let name_ref = match expr {
+        ast::Expr::NameExpr(name) => name.name_ref()?,
+        ast::Expr::FieldAccess(field) => field.name_ref()?,
+        _ => return None,
+    };
+    let Definition::Field(field) = ctx.sema.classify_name_ref(ctx.file, &name_ref)? else {
+        return None;
+    };
+    // 枚举常量不是常量变量，但注解元素允许引用它
+    if field_data(ctx.db, field).is_some_and(|data| data.is_enum_constant()) {
+        return None;
+    }
+    field_constant(ctx.db, field)
+        .is_none()
+        .then(|| expr.syntax().text_range())
 }
 
 fn value_ty(ctx: &Ctx<'_, '_>, value: &AnnotationValue) -> Option<Ty> {
