@@ -157,4 +157,4 @@ error-level diagnostic on code that compiles is a bug. For building and testing,
 
 ## License
 
-The Rust workspace declares `MIT OR Apache-2.0`. The VS Code extension declares `MIT`.
+MIT
