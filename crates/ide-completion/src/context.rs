@@ -6,7 +6,8 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    class_data, method_sig, resolve_type_path, BodyId, ClassId, Semantics, Ty, TypeNs, TypeScope,
+    class_data, method_sig, resolve_type_path, BodyId, ClassId, Modifiers, Semantics, Ty, TypeNs,
+    TypeScope,
 };
 use ide_db::annotations::{annotation_site, AnnotationSite};
 use rustc_hash::FxHashMap;
@@ -222,6 +223,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) body: Option<BodyId>,
     pub(crate) expected_ty: Option<Ty>,
     pub(crate) in_static_context: bool,
+    /// `new` 前面已经写了创建外层实例的表达式（`outer.new Inner()`）
+    pub(crate) new_qualifier: bool,
     /// 光标（及正在输入的标识符）后面紧跟着 `(`
     pub(crate) followed_by_paren: bool,
     /// 正在输入的标识符后面已经写好的内容（修改已有代码时常见）
@@ -369,6 +372,11 @@ impl<'a> CompletionContext<'a> {
             Some(BodyId::Field(f)) => class_data(db, f.class)
                 .and_then(|d| d.fields.get(f.idx as usize).map(|f| f.flags.is_static()))
                 .unwrap_or(false),
+            // 静态初始化块；实例初始化块和构造器一样有 `this`
+            Some(BodyId::Initializer { .. }) => anchor
+                .ancestors()
+                .find_map(ast::InitializerBlock::cast)
+                .is_some_and(|block| block.is_static()),
             _ => false,
         };
 
@@ -408,6 +416,7 @@ impl<'a> CompletionContext<'a> {
             body,
             expected_ty: None,
             in_static_context,
+            new_qualifier: false,
             followed_by_paren,
             following,
             next_member,
@@ -646,6 +655,9 @@ impl<'a> CompletionContext<'a> {
                 // `new` 之后按期望类型推荐实现类
                 if location == TypeLocation::New {
                     self.expected_ty = self.expected_type_of(&owner);
+                    self.new_qualifier = ast::NewExpr::cast(owner.clone())
+                        .and_then(|new| new.qualifier())
+                        .is_some();
                 }
                 self.declared_name = declared_name(&owner);
                 self.initializer_class = initializer_new_type(&owner).and_then(|path| {
@@ -995,6 +1007,102 @@ impl<'a> CompletionContext<'a> {
             (expr.syntax().text_range().end() == end).then_some(expr)
         })?;
         self.sema.type_of_expr(self.file, &expr)
+    }
+
+    /// 光标处有没有 `class` 的实例可用：从最内层类开始的每一层都要有实例——
+    /// 光标在实例上下文里，外层类链上的每个类都捕获着它的外层实例（静态成员类会断开）。
+    pub(crate) fn has_instance_of(&self, class: ClassId) -> bool {
+        let classes = self.enclosing_classes();
+        let Some(target) = classes.iter().position(|c| *c == class) else {
+            return false;
+        };
+        // `in_static_context` 说的是体所属的具名类；光标在局部类 / 匿名类里时，
+        // 最内层是它们自己的实例
+        let innermost_local = classes
+            .first()
+            .and_then(|c| class_data(self.db, *c))
+            .is_some_and(|d| d.flags.contains(Modifiers::LOCAL_CLASS));
+        let mut available = innermost_local || !self.in_static_context;
+        for inner in &classes[..target] {
+            if !available {
+                return false;
+            }
+            available = self.captures_enclosing_instance(*inner);
+        }
+        available
+    }
+
+    /// `inner` 的实例是不是带着直接外层类的实例（非静态成员类，或声明在实例上下文里的局部类 / 匿名类）。
+    fn captures_enclosing_instance(&self, inner: ClassId) -> bool {
+        let Some(data) = class_data(self.db, inner) else {
+            return false;
+        };
+        if data.flags.contains(Modifiers::LOCAL_CLASS) {
+            self.local_class_declared_in_instance_context(inner)
+        } else {
+            !data.flags.is_static()
+        }
+    }
+
+    /// 局部类 / 匿名类声明在方法（构造器）、字段初始化式或初始化块里时，声明处是不是实例上下文。
+    fn local_class_declared_in_instance_context(&self, class: ClassId) -> bool {
+        let db = self.db;
+        let Some(file) = hir::class_decl_file(db, class) else {
+            return false;
+        };
+        let Some(decl) = class_data(db, class).and_then(|data| data.decl) else {
+            return false;
+        };
+        let root = base_db::parse(db, file).syntax_node();
+        let Some(node) = hir::source_map(db, file).to_node(decl, &root) else {
+            return false;
+        };
+        let has_static = |node: &SyntaxNode| {
+            node.children()
+                .find(|child| child.kind() == SyntaxKind::MODIFIER_LIST)
+                .is_some_and(|modifiers| {
+                    modifiers.children_with_tokens().any(|element| {
+                        element
+                            .as_token()
+                            .is_some_and(|token| token.kind() == SyntaxKind::STATIC_KW)
+                    })
+                })
+        };
+        for ancestor in node.ancestors().skip(1) {
+            match ancestor.kind() {
+                SyntaxKind::METHOD_DECL | SyntaxKind::FIELD_DECL => {
+                    return !has_static(&ancestor);
+                }
+                SyntaxKind::CONSTRUCTOR_DECL => return true,
+                SyntaxKind::INITIALIZER_BLOCK => return !has_static(&ancestor),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// 能不能不加限定地用 `new C(...)` 创建 `class`：非静态成员类需要一个可用的外层类实例。
+    /// 已经写了 `outer.new C(...)` 的不受影响。
+    pub(crate) fn can_instantiate_unqualified(&self, class: ClassId) -> bool {
+        if self.new_qualifier {
+            return true;
+        }
+        let db = self.db;
+        let Some(data) = class_data(db, class) else {
+            return true;
+        };
+        if data.outer.is_none()
+            || data.flags.is_static()
+            || data.flags.contains(Modifiers::LOCAL_CLASS)
+        {
+            return true;
+        }
+        let Some(outer) = hir::outer_class(db, class) else {
+            return true;
+        };
+        self.enclosing_classes().iter().any(|&enclosing| {
+            self.has_instance_of(enclosing) && hir::is_subclass_of(db, enclosing, outer)
+        })
     }
 
     /// 由内到外的各层类（光标在局部类 / 匿名类里时从它们开始）。

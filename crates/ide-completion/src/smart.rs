@@ -3,6 +3,7 @@
 
 use hir::{all_fields, class_data, is_assignable, ClassId, ClassKind, Ty};
 use ide_db::{imports::importable_name, imports::insert_import, SymbolKind};
+use syntax::SyntaxKind;
 
 use crate::{
     context::{CompletionContext, TypeLocation},
@@ -168,6 +169,14 @@ fn lambda_param_name(db: &dyn base_db::Db, ty: &Ty, taken: &[String]) -> String 
             }
         }
         _ => "x".to_owned(),
+    };
+    // `Class` 的首字母小写是关键字 `class`，加后缀避免插入非法形参名
+    let base = if SyntaxKind::from_keyword(&base).is_some()
+        || SyntaxKind::from_contextual_keyword(&base).is_some()
+    {
+        format!("{base}Value")
+    } else {
+        base
     };
     let mut name = base.clone();
     let mut n = 2;

@@ -1,8 +1,8 @@
 //! 不来自符号的候选：关键字、片段、postfix 模板、覆写方法生成。
 
 use hir::{
-    all_methods, class_data, is_accessible, this_ty, GenericOwner, Modifiers, PrimitiveType, Ty,
-    TypeParamId, Visibility,
+    all_methods, class_data, is_accessible, this_ty, ClassId, GenericOwner, Modifiers,
+    PrimitiveType, Ty, TypeParamId, Visibility,
 };
 use ide_db::{render, SymbolKind, TextEdit};
 use syntax::{SyntaxKind, TextRange};
@@ -237,6 +237,8 @@ pub(crate) fn postfix_templates(
     if receiver.contains('\n') || receiver_range.end() > ctx.source_range.start() {
         return;
     }
+    // 接收者是源码文本，放进片段时 `$`、`}`、`\` 必须转义（`"a$1".sout`）
+    let receiver_esc = crate::templates::esc(receiver);
     let delete_receiver = TextEdit::replace(
         TextRange::new(receiver_range.start(), ctx.source_range.start()),
         String::new(),
@@ -312,12 +314,12 @@ pub(crate) fn postfix_templates(
     });
 
     if !is_void {
-        add("not", "!expr", format!("!{receiver}"));
-        add("par", "(expr)", format!("({receiver})"));
+        add("not", "!expr", format!("!{receiver_esc}"));
+        add("par", "(expr)", format!("({receiver_esc})"));
         add(
             "cast",
             "((Type) expr)",
-            format!("((${{1:Type}}) {receiver})$0"),
+            format!("((${{1:Type}}) {receiver_esc})$0"),
         );
     }
     // `Optional` 要 Java 8
@@ -326,19 +328,23 @@ pub(crate) fn postfix_templates(
             "opt",
             "Optional.ofNullable(expr)",
             format!(
-                "{}.ofNullable({receiver})$0",
+                "{}.ofNullable({receiver_esc})$0",
                 class_ref("java/util/Optional")
             ),
         );
     }
     if !is_void {
-        add("arg", "call(expr)", format!("${{1:call}}({receiver})$0"));
+        add(
+            "arg",
+            "call(expr)",
+            format!("${{1:call}}({receiver_esc})$0"),
+        );
     }
     if is_reference || unknown {
         add(
             "inst",
             "expr instanceof Type",
-            format!("{receiver} instanceof ${{1:Type}}$0"),
+            format!("{receiver_esc} instanceof ${{1:Type}}$0"),
         );
     }
     // `java.util.Objects` 要 Java 7
@@ -347,7 +353,7 @@ pub(crate) fn postfix_templates(
             "reqnonnull",
             "Objects.requireNonNull(expr)",
             format!(
-                "{}.requireNonNull({receiver})$0",
+                "{}.requireNonNull({receiver_esc})$0",
                 class_ref("java/util/Objects")
             ),
         );
@@ -356,18 +362,22 @@ pub(crate) fn postfix_templates(
         add(
             "format",
             "String.format(expr, ...)",
-            format!("String.format({receiver}, $1)$0"),
+            format!("String.format({receiver_esc}, $1)$0"),
         );
     }
     // stream 要 Java 8
     let streams = !ctx.level_below(8);
     if streams && is_collection {
-        add("stream", "expr.stream()", format!("{receiver}.stream()$0"));
+        add(
+            "stream",
+            "expr.stream()",
+            format!("{receiver_esc}.stream()$0"),
+        );
     } else if streams && is_array {
         add(
             "stream",
             "Arrays.stream(expr)",
-            format!("{}.stream({receiver})$0", class_ref("java/util/Arrays")),
+            format!("{}.stream({receiver_esc})$0", class_ref("java/util/Arrays")),
         );
     }
     if !statement_level {
@@ -378,66 +388,70 @@ pub(crate) fn postfix_templates(
         add(
             "var",
             "var name = expr;",
-            format!("var ${{1:name}} = {receiver};$0"),
+            format!("var ${{1:name}} = {receiver_esc};$0"),
         );
     }
     if !is_void {
-        add("return", "return expr;", format!("return {receiver};"));
+        add("return", "return expr;", format!("return {receiver_esc};"));
         add(
             "sout",
             "System.out.println(expr);",
-            format!("System.out.println({receiver});"),
+            format!("System.out.println({receiver_esc});"),
         );
         add(
             "serr",
             "System.err.println(expr);",
-            format!("System.err.println({receiver});"),
+            format!("System.err.println({receiver_esc});"),
         );
     }
     if is_boolean || unknown {
         add(
             "if",
             "if (expr) { }",
-            format!("if ({receiver}) {{\n    $0\n}}"),
+            format!("if ({receiver_esc}) {{\n    $0\n}}"),
         );
         add(
             "while",
             "while (expr) { }",
-            format!("while ({receiver}) {{\n    $0\n}}"),
+            format!("while ({receiver_esc}) {{\n    $0\n}}"),
         );
         let negated = if is_simple_operand(receiver) {
-            format!("!{receiver}")
+            format!("!{receiver_esc}")
         } else {
-            format!("!({receiver})")
+            format!("!({receiver_esc})")
         };
         add(
             "else",
             "if (!expr) { }",
             format!("if ({negated}) {{\n    $0\n}}"),
         );
-        add("assert", "assert expr;", format!("assert {receiver};$0"));
+        add(
+            "assert",
+            "assert expr;",
+            format!("assert {receiver_esc};$0"),
+        );
     }
     if is_reference || unknown {
         add(
             "nn",
             "if (expr != null) { }",
-            format!("if ({receiver} != null) {{\n    $0\n}}"),
+            format!("if ({receiver_esc} != null) {{\n    $0\n}}"),
         );
         add(
             "notnull",
             "if (expr != null) { }",
-            format!("if ({receiver} != null) {{\n    $0\n}}"),
+            format!("if ({receiver_esc} != null) {{\n    $0\n}}"),
         );
         add(
             "null",
             "if (expr == null) { }",
-            format!("if ({receiver} == null) {{\n    $0\n}}"),
+            format!("if ({receiver_esc} == null) {{\n    $0\n}}"),
         );
         if !is_array {
             add(
                 "synchronized",
                 "synchronized (expr) { }",
-                format!("synchronized ({receiver}) {{\n    $0\n}}"),
+                format!("synchronized ({receiver_esc}) {{\n    $0\n}}"),
             );
         }
     }
@@ -456,12 +470,12 @@ pub(crate) fn postfix_templates(
         add(
             "for",
             "for (var item : expr) { }",
-            format!("for ({element} ${{1:item}} : {receiver}) {{\n    $0\n}}"),
+            format!("for ({element} ${{1:item}} : {receiver_esc}) {{\n    $0\n}}"),
         );
         add(
             "iter",
             "for (var item : expr) { }",
-            format!("for ({element} ${{1:item}} : {receiver}) {{\n    $0\n}}"),
+            format!("for ({element} ${{1:item}} : {receiver_esc}) {{\n    $0\n}}"),
         );
     }
     if is_array {
@@ -470,7 +484,7 @@ pub(crate) fn postfix_templates(
             "itar",
             "for (int i = 0; i < expr.length; i++) { }",
             format!(
-                "for (int ${{1:i}} = 0; $1 < {receiver}.length; $1++) {{\n    {element} ${{2:item}} = {receiver}[$1];\n    $0\n}}"
+                "for (int ${{1:i}} = 0; $1 < {receiver_esc}.length; $1++) {{\n    {element} ${{2:item}} = {receiver_esc}[$1];\n    $0\n}}"
             ),
         );
     }
@@ -478,23 +492,23 @@ pub(crate) fn postfix_templates(
         add(
             "forr",
             "for (int i = expr - 1; i >= 0; i--) { }",
-            format!("for (int ${{1:i}} = {receiver} - 1; $1 >= 0; $1--) {{\n    $0\n}}"),
+            format!("for (int ${{1:i}} = {receiver_esc} - 1; $1 >= 0; $1--) {{\n    $0\n}}"),
         );
         add(
             "fori",
             "for (int i = 0; i < expr; i++) { }",
-            format!("for (int ${{1:i}} = 0; $1 < {receiver}; $1++) {{\n    $0\n}}"),
+            format!("for (int ${{1:i}} = 0; $1 < {receiver_esc}; $1++) {{\n    $0\n}}"),
         );
     }
     if is_throwable {
-        add("throw", "throw expr;", format!("throw {receiver};"));
+        add("throw", "throw expr;", format!("throw {receiver_esc};"));
     }
     if is_switchable || unknown {
         // `case X ->` 要 Java 14，更低的级别用 `case X:` 加 `break`
         let body = if ctx.level_below(14) {
-            format!("switch ({receiver}) {{\n    case $1:\n        $0\n        break;\n}}")
+            format!("switch ({receiver_esc}) {{\n    case $1:\n        $0\n        break;\n}}")
         } else {
-            format!("switch ({receiver}) {{\n    case $1 -> $0\n}}")
+            format!("switch ({receiver_esc}) {{\n    case $1 -> $0\n}}")
         };
         add("switch", "switch (expr) { }", body);
     }
@@ -502,7 +516,7 @@ pub(crate) fn postfix_templates(
         "try",
         "try { expr; } catch (Exception e) { }",
         format!(
-            "try {{\n    {receiver};$0\n}} catch (${{1:Exception}} e) {{\n    throw new RuntimeException(e);\n}}"
+            "try {{\n    {receiver_esc};$0\n}} catch (${{1:Exception}} e) {{\n    throw new RuntimeException(e);\n}}"
         ),
     );
 }
@@ -521,6 +535,33 @@ fn is_simple_operand(text: &str) -> bool {
         }
     }
     true
+}
+
+/// `Interface.super.method()` 的限定符：`owner` 必须通过 `class` 的直接父接口才能用。
+/// 父类里继承下来的默认方法不能用接口名限定，返回 `None` 交给调用方写 `super`。
+fn direct_superinterface(db: &dyn hir::Db, class: ClassId, owner: ClassId) -> Option<String> {
+    let candidates: Vec<ClassId> = hir::direct_supers(db, class)
+        .iter()
+        .copied()
+        .filter(|sup| {
+            class_data(db, *sup).is_some_and(|data| data.is_interface())
+                && hir::is_subclass_of(db, *sup, owner)
+        })
+        .collect();
+    // 限定符不能是另一个直接父接口的父接口：`class C implements A, B`（`B extends A`）只能写
+    // `B.super`，写 `A.super` 会被 javac 拒绝（JLS 15.12.1）。
+    for sup in &candidates {
+        if candidates
+            .iter()
+            .any(|other| other != sup && hir::is_subclass_of(db, *other, *sup))
+        {
+            continue;
+        }
+        if let Some(data) = class_data(db, *sup) {
+            return Some(format!("{}.super", data.name));
+        }
+    }
+    None
 }
 
 /// 在类体里输入方法名时，生成覆写 / 实现父类型方法的整段代码。
@@ -618,8 +659,10 @@ pub(crate) fn override_methods(acc: &mut Completions, ctx: &CompletionContext<'_
         let body = if flags.is_abstract() {
             "$0".to_owned()
         } else {
+            // `Base.super` 只有 `Base` 是直接父接口时合法；从父类继承下来的默认方法写 `super`
             let receiver = if owner.is_interface() {
-                format!("{}.super", owner.name)
+                direct_superinterface(db, class, candidate.id.class)
+                    .unwrap_or_else(|| "super".to_owned())
             } else {
                 "super".to_owned()
             };

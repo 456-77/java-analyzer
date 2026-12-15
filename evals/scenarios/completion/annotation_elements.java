@@ -63,6 +63,7 @@ public class Service {
 //? complete enum_value has Propagation.REQUIRED Propagation.REQUIRES_NEW Propagation.NEVER
 //? complete enum_value order Propagation.NEVER list
 //? complete value_shorthand first value
-//? complete value_shorthand order RetentionPolicy.RUNTIME list
+//? complete value_shorthand has RetentionPolicy.RUNTIME
+//? complete value_shorthand lacks list
 //? complete unclosed has readOnly rollbackFor
 //? complete unclosed order rollbackFor list

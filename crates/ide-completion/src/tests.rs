@@ -201,6 +201,120 @@ class Main {
     assert!(local < field, "局部变量应排在字段前面");
 }
 
+/// 静态上下文里不能不加限定地使用实例成员；实例初始化块和实例方法里的局部类仍然可以。
+#[test]
+fn static_context_does_not_offer_instance_members() {
+    let shown = |source: &str| -> Vec<String> {
+        labels(&complete(source))
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let source = "class Main { int count; static int total; static { $0 } }";
+    let items = shown(source);
+    assert!(!items.contains(&"count".to_owned()), "{items:?}");
+    assert!(items.contains(&"total".to_owned()), "{items:?}");
+
+    let source = "class Main { int count; { $0 } }";
+    let items = shown(source);
+    assert!(items.contains(&"count".to_owned()), "{items:?}");
+
+    // 静态成员类自己还有实例，但外层类的实例没有了
+    let source = "class Outer { int count; static class Nested { int own; void f() { $0 } } }";
+    let items = shown(source);
+    assert!(!items.contains(&"count".to_owned()), "{items:?}");
+    assert!(items.contains(&"own".to_owned()), "{items:?}");
+
+    // 静态方法里的局部类没有捕获外层实例
+    let source = "class Main { int count; static int total; static void make() { class Local { void f() { $0 } } } }";
+    let items = shown(source);
+    assert!(!items.contains(&"count".to_owned()), "{items:?}");
+    assert!(items.contains(&"total".to_owned()), "{items:?}");
+
+    let source = "class Main { int count; void make() { class Local { void f() { $0 } } } }";
+    let items = shown(source);
+    assert!(items.contains(&"count".to_owned()), "{items:?}");
+
+    // 静态初始化块里的局部类也没有捕获外层实例
+    let source = "class Main { int count; static { class Local { void f() { $0 } } } }";
+    let items = shown(source);
+    assert!(!items.contains(&"count".to_owned()), "{items:?}");
+
+    // 静态成员类里的局部类：静态成员类本身有实例，外层类没有
+    let source = "class Outer { int count; static class Nested { void make() { class Local { void f() { $0 } } } } }";
+    let items = shown(source);
+    assert!(!items.contains(&"count".to_owned()), "{items:?}");
+}
+
+/// 非静态成员类需要外层类实例：静态上下文里不给出 `new Inner()`，实例上下文照常给出。
+#[test]
+fn new_inner_class_needs_an_enclosing_instance() {
+    let source = r#"
+class Outer {
+    class Inner {}
+    static void make() { new Inn$0 }
+}
+"#;
+    let items = complete(source);
+    assert!(!labels(&items).contains(&"Inner"), "{:?}", labels(&items));
+
+    let source = r#"
+class Outer {
+    class Inner {}
+    void make() { new Inn$0 }
+}
+"#;
+    let items = complete(source);
+    assert_eq!(find(&items, "Inner").insert_text, "Inner()");
+
+    // 静态成员类里的实例方法同样没有外层实例
+    let source = r#"
+class Outer {
+    class Inner {}
+    static class Nested {
+        void make() { new Inn$0 }
+    }
+}
+"#;
+    let items = complete(source);
+    assert!(!labels(&items).contains(&"Inner"), "{:?}", labels(&items));
+
+    // 子类实例可以充当外层类的实例
+    let source = r#"
+class Outer {
+    class Inner {}
+}
+class Sub extends Outer {
+    void make() { new Inn$0 }
+}
+"#;
+    let items = complete(source);
+    assert!(labels(&items).contains(&"Inner"), "{:?}", labels(&items));
+
+    // 限定的 `new Outer.Inner()` 同样需要外层实例
+    let source = r#"
+class Outer {
+    class Inner {}
+    static void make() { new Outer.Inn$0 }
+}
+"#;
+    let items = complete(source);
+    assert!(!labels(&items).contains(&"Inner"), "{:?}", labels(&items));
+
+    // 已经写了外层实例表达式时照常给出
+    let source = r#"
+class Outer {
+    class Inner {}
+}
+class Main {
+    void make(Outer outer) { outer.new Inn$0 }
+}
+"#;
+    let items = complete(source);
+    assert!(labels(&items).contains(&"Inner"), "{:?}", labels(&items));
+}
+
 #[test]
 fn locals_declared_later_are_not_visible() {
     let items = complete(
@@ -297,6 +411,27 @@ class Main {
     assert_eq!(item.additional_edits.len(), 1, "删除原来的接收者");
 }
 
+/// 接收者里的 `$` 在片段里要转义，否则会被当成占位符吞掉。
+#[test]
+fn postfix_snippet_escapes_receiver_text() {
+    let items = complete(
+        r#"
+class Main {
+    void f() {
+        "a$1".sout$0
+    }
+}
+"#,
+    );
+    let item = find(&items, "sout");
+    assert!(item.is_snippet);
+    assert!(
+        item.insert_text.contains(r#"System.out.println("a\$1");"#),
+        "{}",
+        item.insert_text
+    );
+}
+
 #[test]
 fn postfix_templates_follow_language_level() {
     let source = r#"
@@ -377,6 +512,104 @@ class Main {
     );
     assert!(
         item.insert_text.contains("public String toString()"),
+        "{}",
+        item.insert_text
+    );
+}
+
+/// 覆写接口默认方法：`Interface.super` 里的接口必须是直接父接口，父类继承来的写 `super`。
+#[test]
+fn override_default_method_uses_a_direct_superinterface() {
+    let items = complete(
+        r#"
+interface Base { default void hello() {} }
+interface Middle extends Base {}
+class Impl implements Middle {
+    hel$0
+}
+"#,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label.starts_with("hello("))
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        item.insert_text.contains("Middle.super.hello();"),
+        "{}",
+        item.insert_text
+    );
+    assert!(
+        !item.insert_text.contains("Base.super"),
+        "{}",
+        item.insert_text
+    );
+
+    // 当前类型是接口时也一样，只能用直接父接口
+    let items = complete(
+        r#"
+interface Base { default void hello() {} }
+interface Middle extends Base {}
+interface Child extends Middle {
+    hel$0
+}
+"#,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label.starts_with("hello("))
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        item.insert_text.contains("Middle.super.hello();"),
+        "{}",
+        item.insert_text
+    );
+
+    // 直接父接口有继承关系时，只能用更具体的那个；`A.super` 不是合法的限定符
+    let items = complete(
+        r#"
+interface Base { default void hello() {} }
+interface Middle extends Base {}
+class Impl implements Base, Middle {
+    hel$0
+}
+"#,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label.starts_with("hello("))
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        item.insert_text.contains("Middle.super.hello();"),
+        "{}",
+        item.insert_text
+    );
+    assert!(
+        !item.insert_text.contains("Base.super"),
+        "{}",
+        item.insert_text
+    );
+
+    // 通过父类继承下来的默认方法没有对应的直接父接口，用 `super`
+    let items = complete(
+        r#"
+interface Base { default void hello() {} }
+class Parent implements Base {}
+class Impl extends Parent {
+    hel$0
+}
+"#,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label.starts_with("hello("))
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        item.insert_text.contains("super.hello();"),
+        "{}",
+        item.insert_text
+    );
+    assert!(
+        !item.insert_text.contains("Base.super"),
         "{}",
         item.insert_text
     );
@@ -517,6 +750,30 @@ class Main {
     let is_lambda = |i: &CompletionItem| i.label.contains("->");
     assert!(!complete_at_level(source, 7).iter().any(is_lambda));
     assert!(complete_at_level(source, 8).iter().any(is_lambda));
+}
+
+/// 由类型名起 lambda 形参名时不能直接用关键字（`Class` → `class`）。
+#[test]
+fn lambda_parameter_name_is_not_a_keyword() {
+    let items = complete(
+        r#"
+import java.util.function.Function;
+class Main {
+    void f() {
+        Function<Class<?>, String> f = $0
+    }
+}
+"#,
+    );
+    let item = items
+        .iter()
+        .find(|i| i.label.contains("->"))
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        item.insert_text.starts_with("classValue -> "),
+        "{}",
+        item.insert_text
+    );
 }
 
 #[test]

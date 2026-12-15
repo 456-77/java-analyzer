@@ -560,6 +560,10 @@ impl Completions {
         if !hir::is_preferred_from(ctx.db, ctx.file, class) || !class_accessible(ctx, class) {
             return;
         }
+        // 非静态成员类不能直接 `new`：光标处没有它的外层类实例时，插入 `Inner()` 编不过
+        if location == TypeLocation::New && !ctx.can_instantiate_unqualified(class) {
+            return;
+        }
         let db = ctx.db;
         // `@Target` 不允许写在这里的注解：被注解的东西确定时不给，否则排到最后
         let mut not_applicable = 0;

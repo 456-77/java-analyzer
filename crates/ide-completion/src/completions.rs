@@ -871,9 +871,10 @@ pub(crate) fn complete_expr(
     }
 
     for (depth, &class) in ctx.enclosing_classes().iter().enumerate() {
-        // 静态上下文说的是体所属的具名类；它里面的局部类 / 匿名类有自己的实例
+        // 只有光标处确实有这个类的实例时才能不加限定地用它自己的成员：静态上下文，
+        // 以及静态成员类、静态方法里的局部类都会断开外层实例
         let filter = MemberFilter::Unqualified {
-            static_only: Some(class) == ctx.enclosing_class && ctx.in_static_context,
+            static_only: !ctx.has_instance_of(class),
         };
         let before = acc.items.len();
         members_of(acc, ctx, &this_ty(db, class), filter, false, false);
