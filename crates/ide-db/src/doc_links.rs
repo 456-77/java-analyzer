@@ -219,7 +219,13 @@ fn parse_reference(
     }
     let params = (paren < reference.len()).then(|| {
         let inner_start = start + paren + 1;
-        let inner_end = end.saturating_sub(1).max(inner_start);
+        // 去掉结尾的 `)`。引用在换行处被截断时，结尾可能是一个多字节字符：它不是 `)`，
+        // 不能从中间切开。
+        let inner_end = if reference.ends_with(|c: char| !c.is_ascii()) {
+            end
+        } else {
+            end.saturating_sub(1).max(inner_start)
+        };
         let inner = &text[inner_start..inner_end];
         let mut params = Vec::new();
         let mut offset = inner_start;
@@ -506,6 +512,20 @@ mod tests {
         );
         assert_eq!(got[6].1, DocTarget::TypeParam("T".into()));
         assert_eq!(got[7].1, DocTarget::Param("count".into()));
+    }
+
+    /// #662：参数列表在换行处被截断时，结尾可能是多字节字符，不能把它当成 `)` 从中间切开。
+    #[test]
+    fn params_cut_at_a_multibyte_character() {
+        let got = names("/**\n * {@link #run(汉\n * more}\n */");
+        assert_eq!(
+            got.last().unwrap().1,
+            DocTarget::Member {
+                ty: vec![],
+                name: "run".into(),
+                params: Some(vec!["汉".into()]),
+            }
+        );
     }
 
     #[test]
