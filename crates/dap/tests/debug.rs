@@ -377,7 +377,7 @@ fn launch_breakpoints_stepping_variables_and_exceptions() {
         .iter()
         .any(|t| t["id"] == json!(thread) && t["name"] == "main"));
     let (frame, name, line, path) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Main.main", 11));
+    assert_eq!((name.as_str(), line), ("demo.Main.main", 11));
     assert!(Path::new(&path).ends_with("demo/Main.java"), "{path}");
 
     let locals = client.locals(frame);
@@ -424,13 +424,13 @@ fn launch_breakpoints_stepping_variables_and_exceptions() {
     client.request("stepIn", json!({"threadId": thread}));
     let thread = client.wait_stopped("step");
     let (_, name, line, _) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Main.step", 18));
+    assert_eq!((name.as_str(), line), ("demo.Main.step", 18));
 
     // 单步跳过
     client.request("next", json!({"threadId": thread}));
     let thread = client.wait_stopped("step");
     let (frame, name, line, _) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Main.step", 19));
+    assert_eq!((name.as_str(), line), ("demo.Main.step", 19));
     let locals = client.locals(frame);
     assert_eq!(value_of(&locals, "text").1, "\"value0\"");
     assert_eq!(value_of(&locals, "i").1, "0");
@@ -444,7 +444,7 @@ fn launch_breakpoints_stepping_variables_and_exceptions() {
     client.request("stepOut", json!({"threadId": thread}));
     let thread = client.wait_stopped("step");
     let (_, name, line, _) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Main.main", 11));
+    assert_eq!((name.as_str(), line), ("demo.Main.main", 11));
 
     // 条件断点：只在 i == 2 时停
     let set = client.request(
@@ -478,7 +478,7 @@ fn launch_breakpoints_stepping_variables_and_exceptions() {
     );
     assert_eq!(info["breakMode"], json!("unhandled"));
     let (_, name, line, _) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Main.fail", 24));
+    assert_eq!((name.as_str(), line), ("demo.Main.fail", 24));
 
     // 运行到结束
     client.request("continue", json!({"threadId": thread}));
@@ -1494,6 +1494,152 @@ fn evaluate_field_through_null_does_not_initialize_the_class() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+fn create_jar(jdk: &Path, jar: &Path, dir: &Path) {
+    std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    let status = Command::new(tool(jdk, "jar"))
+        .arg("cf")
+        .arg(jar)
+        .arg("-C")
+        .arg(dir)
+        .arg(".")
+        .status()
+        .expect("无法运行 jar");
+    assert!(status.success(), "jar 失败");
+}
+
+const ORDER_JAVA: &str = r#"package com.example.orders;
+
+public class Order {
+    public final String id;
+
+    public Order(String id) { this.id = id; }
+
+    public static Order create(String id) {
+        return new Order(id);
+    }
+}
+"#;
+
+const ORDER_BOOK_JAVA: &str = r#"package com.example.orders;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class OrderBook {
+    private final List<Order> orders = new ArrayList<>();
+
+    public void place(String id) {
+        Order order = Order.create(id);
+        orders.add(order);
+        System.out.println("placed " + order.id);
+    }
+}
+"#;
+
+const EXTERNAL_APP_JAVA: &str = r#"package com.example;
+
+import com.example.orders.OrderBook;
+
+public class App {
+    public static void main(String[] args) {
+        OrderBook book = new OrderBook();
+        book.place("A-1");
+        System.out.println("done");
+    }
+}
+"#;
+
+/// 外部 jar 里的类：断点所在的外部源文件直接作为栈帧来源；没有断点的库类从 jar 旁边的
+/// `-sources.jar` 取源码（`sourceReference`）。
+#[test]
+fn external_jar_frames_use_breakpoint_source_and_sibling_sources_jar() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("external-sources");
+    let app_root = dir.join("app");
+    let app_source = app_root.join("src/main/java/com/example/App.java");
+    write(&app_source, EXTERNAL_APP_JAVA);
+    let lib_src = dir.join("orders-src");
+    let order = lib_src.join("com/example/orders/Order.java");
+    let order_book = lib_src.join("com/example/orders/OrderBook.java");
+    write(&order, ORDER_JAVA);
+    write(&order_book, ORDER_BOOK_JAVA);
+    let lib_classes = dir.join("orders-classes");
+    javac(&jdk, &lib_classes, &[&order, &order_book]);
+    let lib = dir.join("lib");
+    create_jar(&jdk, &lib.join("orders.jar"), &lib_classes);
+    create_jar(&jdk, &lib.join("orders-sources.jar"), &lib_src);
+    let app_out = app_root.join("target/classes");
+    std::fs::create_dir_all(&app_out).unwrap();
+    let status = Command::new(tool(&jdk, "javac"))
+        .args(["-encoding", "UTF-8", "-g", "-cp"])
+        .arg(lib.join("orders.jar"))
+        .arg("-d")
+        .arg(&app_out)
+        .arg(&app_source)
+        .status()
+        .expect("无法运行 javac");
+    assert!(status.success(), "javac 失败");
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "com.example.App",
+            "projectRoot": app_root,
+            "classPaths": [app_out, lib.join("orders.jar")],
+            "sourcePaths": [app_root.join("src/main/java")],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": order_book}, "breakpoints": [{"line": 10}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+
+    // 断点所在的源码根之外的文件：栈帧直接给设置断点时用的路径
+    let body = client.request("stackTrace", json!({"threadId": thread, "levels": 2}));
+    let frames = body["stackFrames"].as_array().unwrap();
+    let top = &frames[0];
+    assert_eq!(top["name"], json!("com.example.orders.OrderBook.place"));
+    assert_eq!(top["line"], json!(10));
+    assert_eq!(top["source"]["path"], json!(order_book));
+    assert_eq!(frames[1]["name"], json!("com.example.App.main"));
+    assert!(
+        Path::new(frames[1]["source"]["path"].as_str().unwrap())
+            .ends_with("src/main/java/com/example/App.java"),
+        "{}",
+        frames[1]
+    );
+
+    // 步入没有设置断点的库类：从 jar 旁边的 `-sources.jar` 取源码
+    client.request("stepIn", json!({"threadId": thread}));
+    let thread = client.wait_stopped("step");
+    let body = client.request("stackTrace", json!({"threadId": thread, "levels": 1}));
+    let top = &body["stackFrames"][0];
+    assert_eq!(top["name"], json!("com.example.orders.Order.create"));
+    assert_eq!(top["line"], json!(9));
+    assert_eq!(top["source"]["name"], json!("Order.java"));
+    assert!(
+        top["source"]["sourceReference"].as_i64().unwrap() > 0,
+        "{top}"
+    );
+    let reference = top["source"]["sourceReference"].clone();
+    let content = client.request("source", json!({"sourceReference": reference}));
+    assert!(
+        content["content"].as_str().unwrap().contains("class Order"),
+        "{content}"
+    );
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("placed A-1"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn launch_maven_project_without_class_paths() {
     let jdk = require_jdk!();
@@ -1537,7 +1683,7 @@ public class App {
     client.request("configurationDone", json!({}));
     let thread = client.wait_stopped("breakpoint");
     let (frame, name, line, path) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("App.main", 6));
+    assert_eq!((name.as_str(), line), ("demo.App.main", 6));
     // 平台的分隔符，和编辑器里打开的路径逐字一致
     let expected = project_model::canonicalize(&dir)
         .unwrap()
@@ -1785,7 +1931,7 @@ public class Loop {
     client.request("configurationDone", json!({}));
     let thread = client.wait_stopped("breakpoint");
     let (frame, name, line, path) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Loop.main", 7));
+    assert_eq!((name.as_str(), line), ("demo.Loop.main", 7));
     assert!(Path::new(&path).ends_with("demo/Loop.java"), "{path}");
     // 命中次数条件：第 2 次才停
     assert_eq!(client.evaluate(frame, "n"), "1");
@@ -1846,7 +1992,7 @@ fn redefine_changed_classes() {
     );
     client.request("configurationDone", json!({}));
     let thread = client.wait_stopped("breakpoint");
-    assert_eq!(client.top_frame(thread).1, "Hot.value");
+    assert_eq!(client.top_frame(thread).1, "demo.Hot.value");
     // 断点在类加载时生效的事件已经发过了
     client.wait_event("breakpoint");
 
@@ -1866,7 +2012,7 @@ fn redefine_changed_classes() {
     client.request("continue", json!({"threadId": thread}));
     let thread = client.wait_stopped("breakpoint");
     let (frame, name, line, _) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Hot.value", 12));
+    assert_eq!((name.as_str(), line), ("demo.Hot.value", 12));
     let n: i64 = client.evaluate(frame, "n").parse().unwrap();
     assert!(n >= 1, "{n}");
     client.request(
@@ -2241,7 +2387,7 @@ fn step_filters_skip_matching_classes() {
         );
         client.request("configurationDone", json!({}));
         let thread = client.wait_stopped("breakpoint");
-        assert_eq!(client.top_frame(thread).1, "StepFilterMain.main");
+        assert_eq!(client.top_frame(thread).1, "demo.StepFilterMain.main");
         client.request("stepIn", json!({"threadId": thread}));
         let thread = client.wait_stopped("step");
         let (_, name, line, _) = client.top_frame(thread);
@@ -2252,14 +2398,17 @@ fn step_filters_skip_matching_classes() {
         (name, line)
     };
 
-    assert_eq!(run_launch(None), ("Helper.forward".to_owned(), 7));
+    assert_eq!(
+        run_launch(None),
+        ("demo.filtered.Helper.forward".to_owned(), 7)
+    );
     assert_eq!(
         run_launch(Some(json!(["demo.filtered.*"]))),
-        ("Target.work".to_owned(), 5)
+        ("demo.Target.work".to_owned(), 5)
     );
     assert_eq!(
         run_launch(Some(json!(["demo.filtered.Helper"]))),
-        ("Target.work".to_owned(), 5)
+        ("demo.Target.work".to_owned(), 5)
     );
 
     // attach 时同样生效（测试前导 `*`）
@@ -2302,7 +2451,7 @@ fn step_filters_skip_matching_classes() {
     client.request("stepIn", json!({"threadId": thread}));
     let thread = client.wait_stopped("step");
     let (_, name, line, _) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("Target.work", 5));
+    assert_eq!((name.as_str(), line), ("demo.Target.work", 5));
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
     assert!(child.wait().unwrap().success());
@@ -2404,7 +2553,7 @@ fn step_filters_survive_conditions_that_call_methods() {
             client.request("stepIn", json!({"threadId": thread}));
             let thread = client.wait_stopped("step");
             let (_, name, line, _) = client.top_frame(thread);
-            assert_eq!((name.as_str(), line), ("Target.work", 5), "{case}");
+            assert_eq!((name.as_str(), line), ("demo.Target.work", 5), "{case}");
             client.request("continue", json!({"threadId": thread}));
             client.wait_event("terminated");
             if breakpoint.get("logMessage").is_some() {
@@ -2481,7 +2630,11 @@ fn step_filters_resume_past_the_starting_line() {
         client.request("stepIn", json!({"threadId": thread}));
         let thread = client.wait_stopped("step");
         let (_, name, line, _) = client.top_frame(thread);
-        assert_eq!((name.as_str(), line), ("Target.work", 5), "{breakpoint}");
+        assert_eq!(
+            (name.as_str(), line),
+            ("demo.Target.work", 5),
+            "{breakpoint}"
+        );
         client.request("continue", json!({"threadId": thread}));
         client.wait_event("terminated");
         assert!(client.output.contains("result=8"), "{}", client.output);
@@ -2583,7 +2736,11 @@ fn step_filters_stop_when_the_starting_method_is_entered_again() {
         client.request("stepIn", json!({"threadId": thread}));
         let thread = client.wait_stopped("step");
         let (frame, name, line, _) = client.top_frame(thread);
-        assert_eq!((name.as_str(), line), ("RetryMain.work", 7), "{breakpoint}");
+        assert_eq!(
+            (name.as_str(), line),
+            ("demo.RetryMain.work", 7),
+            "{breakpoint}"
+        );
         assert_eq!(client.evaluate(frame, "i"), "1", "{breakpoint}");
         client.request("continue", json!({"threadId": thread}));
         client.wait_event("terminated");
@@ -2685,7 +2842,7 @@ fn stepping_on_virtual_threads_stays_readable() {
     };
 
     // 没有条件断点：步入停在没被过滤的 Target.work
-    assert_eq!(run(None), vec![("Target.work".to_owned(), 5)]);
+    assert_eq!(run(None), vec![("demo.Target.work".to_owned(), 5)]);
     // 条件断点在过滤的类里、表达式调用了方法：虚拟线程上的单步会丢，可能不再停下，也可能停在
     // 一个能读栈的位置；关键是不能再报读不到调用栈的 stopped（top_frame 读失败会让测试失败）
     run(Some("demo.Target.work(0) < 0"));
@@ -2745,7 +2902,7 @@ fn skip_synthetics_controls_stepping_into_bridge_methods() {
         );
         client.request("configurationDone", json!({}));
         let thread = client.wait_stopped("breakpoint");
-        assert_eq!(client.top_frame(thread).1, "BridgeMain.main");
+        assert_eq!(client.top_frame(thread).1, "demo.BridgeMain.main");
 
         client.request("stepIn", json!({"threadId": thread}));
         let thread = client.wait_stopped("step");
@@ -2777,13 +2934,25 @@ fn skip_synthetics_controls_stepping_into_bridge_methods() {
 
     // 默认（false）：先停在合成桥接方法（第 10 行），再步入才到真实方法体（第 13 行）
     let (first, second) = run(None);
-    assert_eq!((first.0.as_str(), first.1), ("BridgeMain$Sub.apply", 10));
-    assert_eq!((second.0.as_str(), second.1), ("BridgeMain$Sub.apply", 13));
+    assert_eq!(
+        (first.0.as_str(), first.1),
+        ("demo.BridgeMain$Sub.apply", 10)
+    );
+    assert_eq!(
+        (second.0.as_str(), second.1),
+        ("demo.BridgeMain$Sub.apply", 13)
+    );
 
     // skipSynthetics: true：一步跳过桥接方法直达第 13 行；步出也跳过桥接方法回到 main
     let (first, out_frame) = run(Some(true));
-    assert_eq!((first.0.as_str(), first.1), ("BridgeMain$Sub.apply", 13));
-    assert_eq!((out_frame.0.as_str(), out_frame.1), ("BridgeMain.main", 20));
+    assert_eq!(
+        (first.0.as_str(), first.1),
+        ("demo.BridgeMain$Sub.apply", 13)
+    );
+    assert_eq!(
+        (out_frame.0.as_str(), out_frame.1),
+        ("demo.BridgeMain.main", 20)
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2835,7 +3004,7 @@ fn skip_synthetics_steps_within_lambda_body_from_breakpoint() {
     let thread = client.wait_stopped("breakpoint");
     let (_, name, line, _) = client.top_frame(thread);
     assert_eq!(line, 8);
-    assert!(name.starts_with("LambdaMain.lambda$"), "{name}");
+    assert!(name.starts_with("demo.LambdaMain.lambda$"), "{name}");
 
     // 单步起点已经在合成的 lambda 方法里：Next 必须停在 lambda 里的下一行
     client.request("next", json!({"threadId": thread}));
@@ -3369,7 +3538,7 @@ fn replaced_exception_event_does_not_stop_at_a_later_exception() {
     let info = client.request("exceptionInfo", json!({ "threadId": thread }));
     assert_eq!(info["description"], json!("second"), "{info}");
     let (_, name, line, _) = client.top_frame(thread);
-    assert_eq!((name.as_str(), line), ("ExceptionRace.main", 17));
+    assert_eq!((name.as_str(), line), ("demo.ExceptionRace.main", 17));
     client.request("continue", json!({ "threadId": thread }));
     client.wait_event("terminated");
     child.kill().ok();

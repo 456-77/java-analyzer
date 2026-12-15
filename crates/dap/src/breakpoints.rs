@@ -522,10 +522,14 @@ impl Session {
         if breakpoints.is_empty() {
             return Ok(json!({ "breakpoints": [] }));
         }
+        let classes = SourceClasses::read(&path);
+        self.sources
+            .add_file(&classes.relative_path(), path.clone());
+        self.class_sources.clear();
         self.breakpoints.insert(
             path.clone(),
             SourceBreakpoints {
-                classes: SourceClasses::read(&path),
+                classes,
                 prepare_requests: Vec::new(),
                 breakpoints,
                 examined: Vec::new(),

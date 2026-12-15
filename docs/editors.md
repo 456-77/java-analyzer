@@ -1073,9 +1073,10 @@ The adapter supports line, conditional, hit-count and exception breakpoints and 
 Breakpoints can wait for class loading or move to the next executable line. Hit conditions
 include `5`, `>= 5` and `% 5`. A logpoint interpolates expressions inside braces. The
 adapter supports continue, step over, step in, step out and pause, with source for
-workspace files and `sourceReference` for source archives. It shows threads, stack frames,
-locals, `this`, static and instance fields, arrays, and string and boxed values. You can
-set variables from an expression.
+workspace files, files where breakpoints were set, and `-sources.jar` archives beside class
+path jars (`sourceReference` for archive entries). Stack frame names include the fully
+qualified class name. It shows threads, stack frames, locals, `this`, static and instance
+fields, arrays, and string and boxed values. You can set variables from an expression.
 
 Watches, the debug console, conditional breakpoints and logpoints share an expression
 evaluator. It supports the following Java constructs.

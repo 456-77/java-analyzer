@@ -483,7 +483,12 @@ impl Session {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
         };
-        self.configure_sources(&project.graph, &args.source_paths);
+        self.configure_sources(
+            &project.graph,
+            &args.source_paths,
+            &class_path,
+            args.module_paths.as_deref().unwrap_or(&[]),
+        );
         // 类路径和模块路径里的目录：热替换时在这里找重新编译过的类
         let mut output_dirs: Vec<PathBuf> = class_path.iter().map(PathBuf::from).collect();
         output_dirs.extend(args.module_paths.iter().flatten().map(PathBuf::from));
@@ -571,7 +576,7 @@ impl Session {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let project = launch::load_project(&root, false, &args.settings);
-        self.configure_sources(&project.graph, &args.source_paths);
+        self.configure_sources(&project.graph, &args.source_paths, &[], &[]);
         let output_dirs: Vec<PathBuf> = project
             .graph
             .modules
@@ -623,14 +628,33 @@ impl Session {
         Ok(Value::Null)
     }
 
-    fn configure_sources(&mut self, graph: &base_db::ProjectGraph, extra: &[PathBuf]) {
+    fn configure_sources(
+        &mut self,
+        graph: &base_db::ProjectGraph,
+        extra: &[PathBuf],
+        class_path: &[String],
+        module_paths: &[String],
+    ) {
         let mut roots: Vec<PathBuf> = extra.to_vec();
         roots.extend(graph.all_source_roots());
         let mut archives: Vec<PathBuf> = graph
             .libraries
             .iter()
-            .filter_map(|lib| lib.sources.clone())
+            .filter_map(|lib| {
+                lib.sources
+                    .clone()
+                    .or_else(|| project_model::local_sources(&lib.jar))
+            })
             .collect();
+        // 显式类路径、模块路径里的 jar 不在工程模型里：看 jar 旁边有没有 `-sources.jar`
+        for entry in class_path.iter().chain(module_paths) {
+            let path = Path::new(entry);
+            if path.is_file() {
+                if let Some(sources) = project_model::local_sources(path) {
+                    archives.push(sources);
+                }
+            }
+        }
         let jdk = graph
             .jdk
             .clone()
@@ -639,6 +663,10 @@ impl Session {
             archives.push(src_zip);
         }
         self.sources = SourceLocator::new(roots, archives);
+        for (path, source) in &self.breakpoints {
+            self.sources
+                .add_file(&source.classes.relative_path(), path.clone());
+        }
         self.class_sources.clear();
     }
 
@@ -1315,7 +1343,7 @@ impl Session {
                 .unwrap_or(0);
             let mut entry = json!({
                 "id": id,
-                "name": format!("{}.{method_name}", simple_name(&class_name)),
+                "name": format!("{class_name}.{method_name}"),
                 "line": if line > 0 { self.line_to_client(line) } else { 0 },
                 "column": column,
             });
