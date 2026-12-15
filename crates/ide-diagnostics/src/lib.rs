@@ -6269,6 +6269,68 @@ class C {}
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    /// #706：Lombok 往手写的构建器类里补存放设置项的字段。构建器实例方法里不加限定的 `label`
+    /// 是构建器自己的可变字段，不是外层类的 final 实例字段（不是 static-context，也不是给 final 赋值）。
+    #[test]
+    fn lombok_builder_fields_in_a_hand_written_builder() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {
+    boolean toBuilder() default false;
+    @interface Default {}
+}
+//- /lombok/Value.java
+package lombok;
+public @interface Value {}
+//- /lombok/Singular.java
+package lombok;
+public @interface Singular { String value() default ""; }
+//- /app/Example.java
+package app;
+import java.util.List;
+import java.util.Map;
+import lombok.Builder;
+import lombok.Singular;
+import lombok.Value;
+
+@Value
+class Example {
+    String label;
+
+    @Builder(toBuilder = true)
+    private Example(String label) {
+        this.label = label;
+    }
+
+    public static class ExampleBuilder {
+        public ExampleBuilder fill() {
+            if (label == null) {
+                label = "default";
+            }
+            return this;
+        }
+    }
+}
+
+@Builder
+class Settings {
+    @Builder.Default private int size = 3;
+    @Singular private List<String> items;
+    @Singular private Map<String, Integer> entries;
+
+    static class SettingsBuilder {
+        int count() {
+            return (size$set ? size$value : 0) + items.size() + entries$key.size() + entries$value.size();
+        }
+    }
+}
+"#,
+        );
+        assert_eq!(errors, Vec::new(), "{errors:?}");
+    }
+
     #[test]
     fn lombok_onx_underscore_annotations_are_accepted() {
         let errors = errors_in_all_files(

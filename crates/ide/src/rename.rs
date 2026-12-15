@@ -298,7 +298,8 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
             .fields
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.decl == Some(decl))
+            // 构建器里存放设置项的合成字段和设置方法同一个声明位置，不是访问器的来源
+            .filter(|(_, f)| f.decl == Some(decl) && !f.flags.contains(Modifiers::SYNTHETIC))
             .find_map(|(idx, f)| {
                 AccessorKind::of(f, m).map(|kind| {
                     (

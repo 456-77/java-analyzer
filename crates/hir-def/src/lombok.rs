@@ -829,6 +829,8 @@ struct BuilderParam {
     decl: Option<u32>,
     /// 带 `@Singular`：单数名（推不出来时为 `None`）
     singular: Option<Option<String>>,
+    /// 带 `@Builder.Default` 的字段
+    default: bool,
 }
 
 fn singular_of(annotations: &[SmolStr], plural: &str) -> Option<Option<String>> {
@@ -900,8 +902,55 @@ fn member_class(
     }
 }
 
+/// 构建器里存放各设置项的私有字段。手写的构建器类（Lombok 往里补成员）的方法里可以直接用它们，
+/// 不加限定的名字要解析到这些字段，而不是外层类的同名字段（#706）。
+/// `@Builder.Default` 的是 `x$value` 和 `x$set`；`@Singular` 的是 `ArrayList`，映射拆成键和值两个。
+fn add_builder_fields(builder: &mut ClassData, params: &[BuilderParam]) {
+    let mut push = |name: String, ty: TypeRef, decl: Option<u32>| {
+        builder.fields.push(FieldData {
+            name: Name::new(name),
+            ty,
+            flags: Modifiers(Modifiers::PRIVATE | Modifiers::SYNTHETIC),
+            decl,
+            constant: None,
+        });
+    };
+    let array_list = |item: TypeRef| TypeRef::Class {
+        name: SmolStr::new("java/util/ArrayList"),
+        args: vec![item],
+    };
+    for p in params {
+        let parts = type_parts(&p.ty).filter(|_| p.singular.is_some());
+        match parts {
+            Some((type_name, args)) if MAP_TYPES.contains(&type_name) => {
+                push(
+                    format!("{}$key", p.name),
+                    array_list(element(args, 0)),
+                    p.decl,
+                );
+                push(
+                    format!("{}$value", p.name),
+                    array_list(element(args, 1)),
+                    p.decl,
+                );
+            }
+            Some((_, args)) => push(p.name.to_string(), array_list(element(args, 0)), p.decl),
+            None if p.default => {
+                push(format!("{}$value", p.name), p.ty.clone(), p.decl);
+                push(
+                    format!("{}$set", p.name),
+                    TypeRef::Primitive(PrimitiveType::Boolean),
+                    p.decl,
+                );
+            }
+            None => push(p.name.to_string(), p.ty.clone(), p.decl),
+        }
+    }
+}
+
 /// 构建器上每个设置项的方法（`@Singular` 的是逐个添加、整批添加和清空三个），都返回 `ret`。
 fn add_setters(builder: &mut ClassData, params: Vec<BuilderParam>, prefix: &str, ret: &TypeRef) {
+    add_builder_fields(builder, &params);
     let setter = |name: &str| -> Name {
         if prefix.is_empty() {
             Name::new(name)
@@ -1667,6 +1716,7 @@ pub(crate) fn apply(
                 nullness: f.flags.null_annotation(),
                 decl: f.decl,
                 singular: singular_of(input.annotations(*idx), &f.name),
+                default: builder_default(*idx),
             })
             .collect()
     };
@@ -1725,6 +1775,7 @@ pub(crate) fn apply(
                     ty: p.ty.clone(),
                     nullness: p.nullness,
                     decl: m.decl,
+                    default: false,
                 })
             })
             .collect();
