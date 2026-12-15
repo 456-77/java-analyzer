@@ -20,6 +20,20 @@ use crate::CompletionConfig;
 
 const MARKER: &str = "__ja_completion_marker__";
 
+/// 跳过开头的空白和注释（`//` 到行尾、`/* */`，没写完的块注释吞掉剩下的全部），返回其后的文本。
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("//") {
+            text = rest.find('\n').map_or("", |i| &rest[i..]);
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            text = rest.find("*/").map_or("", |i| &rest[i + 2..]);
+        } else {
+            return text;
+        }
+    }
+}
+
 /// 类型名出现的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypeLocation {
@@ -425,12 +439,13 @@ impl<'a> CompletionContext<'a> {
         fake_text.push_str(&text[..pos]);
         fake_text.push_str(MARKER);
         // `foo.` 写到一半、下一行是另一条以标识符开头的语句：不补一个分号的话，
-        // `foo.<占位符>` 会和下一行连成 `类型 变量名` 的声明
-        let rest_of_line = text[pos..].split('\n').next().unwrap_or("");
-        let next_starts_name = text[pos..].trim_start().starts_with(is_ident_char);
+        // `foo.<占位符>` 会和下一行连成 `类型 变量名` 的声明。中间的注释不算（#686）
+        let rest = &text[pos..];
+        let next_code = skip_trivia(rest);
+        let skipped = &rest[..rest.len() - next_code.len()];
         if ctx.prev_token == Some(SyntaxKind::DOT)
-            && rest_of_line.trim().is_empty()
-            && next_starts_name
+            && skipped.contains('\n')
+            && next_code.starts_with(is_ident_char)
         {
             fake_text.push(';');
             ctx.fake_terminator = true;

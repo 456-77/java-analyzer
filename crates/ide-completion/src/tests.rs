@@ -108,6 +108,27 @@ class Main {
     assert!(own < inherited);
 }
 
+/// `s.` 写到一半，下一条语句以名字开头：中间隔着空行或注释，补全的仍是 `s` 的成员（#686）。
+#[test]
+fn members_after_dot_before_next_statement() {
+    for between in [
+        "",
+        "\n",
+        "\n        // a comment line",
+        "\n        /* a block comment */",
+        "\n        /** doc */ // and a line comment",
+        " // a trailing comment",
+        " /* a trailing block comment */",
+    ] {
+        let text = format!(
+            "class Main {{\n    void f(String s) {{\n        s.$0{between}\n        String key = s;\n    }}\n}}\n"
+        );
+        let items = complete(&text);
+        let labels = labels(&items);
+        assert!(labels.contains(&"length"), "{between:?}: {labels:?}");
+    }
+}
+
 /// `p‿q` 里的 `‿` 是标识符字符（Pc），补全替换整个名字，而不是只替换 `q`。
 #[test]
 fn prefix_spans_connector_punctuation() {
