@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use classfile::{access, signature, ClassFileError};
+use classfile::{access, code::Annotation, signature, ClassFileError};
 
 use crate::{
     header::{self, method_header, modifiers, simple_class_name},
@@ -84,6 +84,23 @@ fn declared_names(d: &ClassDecompiler, idx: usize) -> Vec<String> {
         .collect()
 }
 
+/// 每个注解单独一行，放在声明前面。
+fn push_annotations(
+    names: &mut NameTable,
+    env: &dyn ClassEnv,
+    annotations: &[Annotation],
+    pad: &str,
+    out: &mut String,
+) {
+    for a in annotations {
+        if let Some(text) = header::annotation_text(names, env, a) {
+            out.push_str(pad);
+            out.push_str(&text);
+            out.push('\n');
+        }
+    }
+}
+
 fn render_class(
     d: &ClassDecompiler,
     env: &dyn ClassEnv,
@@ -110,6 +127,7 @@ fn render_class(
     if !is_interface && !is_enum {
         acc |= own_access & (access::ABSTRACT | access::FINAL);
     }
+    push_annotations(names, env, &class.annotations, &pad, out);
     out.push_str(&pad);
     let mut mods = modifiers(acc, false);
     if acc & access::ABSTRACT != 0 {
@@ -194,6 +212,7 @@ fn render_class(
         else {
             continue;
         };
+        push_annotations(names, env, &f.annotations, &inner_pad, out);
         out.push_str(&inner_pad);
         out.push_str(&modifiers(f.access, false));
         out.push_str(&names.ty(&ty, env));
@@ -239,6 +258,7 @@ fn render_class(
         }
         let param_names = declared_names(d, idx);
         out.push('\n');
+        push_annotations(names, env, &m.annotations, &inner_pad, out);
         out.push_str(&inner_pad);
         out.push_str(&method_header(names, env, class, m, &param_names));
         if m.code.is_none() {

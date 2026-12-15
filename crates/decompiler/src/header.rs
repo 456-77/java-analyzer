@@ -2,11 +2,15 @@
 
 use classfile::{
     access,
-    code::{CodeClass, CodeMethod},
+    code::{Annotation, CodeClass, CodeMethod, ElementValue},
     signature::{self, JType, TypeParamSig},
 };
 
-use crate::{names::NameTable, types, ClassEnv};
+use crate::{
+    names::{is_valid_identifier, NameTable},
+    render::{char_literal, double_text, float_text, string_literal},
+    types, ClassEnv,
+};
 
 pub fn modifiers(acc: u16, method: bool) -> String {
     let mut s = String::new();
@@ -100,6 +104,71 @@ pub fn simple_class_name(class: &CodeClass) -> String {
         .unwrap_or_else(|| classfile::simple_name(&class.name).to_owned())
 }
 
+/// 声明注解的源码，例如 `@Column(name = "id", length = 8)`。描述符或名字认不出时返回
+/// `None`，这个注解就不输出，免得产生语法错误。
+pub fn annotation_text(
+    names: &mut NameTable,
+    env: &dyn ClassEnv,
+    a: &Annotation,
+) -> Option<String> {
+    let ty = signature::parse_field_type(&a.desc)?;
+    let mut out = format!("@{}", names.ty(&ty, env));
+    match a.elements.as_slice() {
+        [] => {}
+        [(name, value)] if name == "value" => {
+            out.push('(');
+            out.push_str(&element_value(names, env, value)?);
+            out.push(')');
+        }
+        elements => {
+            let mut parts = Vec::with_capacity(elements.len());
+            for (name, value) in elements {
+                if !is_valid_identifier(name) {
+                    return None;
+                }
+                parts.push(format!("{name} = {}", element_value(names, env, value)?));
+            }
+            out.push('(');
+            out.push_str(&parts.join(", "));
+            out.push(')');
+        }
+    }
+    Some(out)
+}
+
+fn element_value(names: &mut NameTable, env: &dyn ClassEnv, v: &ElementValue) -> Option<String> {
+    let text = match v {
+        ElementValue::Int(v) => v.to_string(),
+        ElementValue::Char(c) => char_literal(*c),
+        ElementValue::Bool(b) => b.to_string(),
+        ElementValue::Long(v) => format!("{v}L"),
+        ElementValue::Float(b) => float_text(f32::from_bits(*b)),
+        ElementValue::Double(b) => double_text(f64::from_bits(*b)),
+        ElementValue::Str(units) => string_literal(units),
+        ElementValue::Enum(desc, name) => {
+            if !is_valid_identifier(name) {
+                return None;
+            }
+            let ty = signature::parse_field_type(desc)?;
+            format!("{}.{name}", names.ty(&ty, env))
+        }
+        ElementValue::Class(desc) if desc == "V" => "void.class".to_owned(),
+        ElementValue::Class(desc) => {
+            let ty = signature::parse_field_type(desc)?;
+            format!("{}.class", names.ty(&ty, env))
+        }
+        ElementValue::Annotation(a) => annotation_text(names, env, a)?,
+        ElementValue::Array(items) => {
+            let parts: Option<Vec<String>> = items
+                .iter()
+                .map(|item| element_value(names, env, item))
+                .collect();
+            format!("{{{}}}", parts?.join(", "))
+        }
+    };
+    Some(text)
+}
+
 /// `public <T> List<T> name(T a, int... b) throws IOException`（不含方法体）。
 /// `param_names` 是源码里写出来的那些形参的名字（对齐到末尾）。
 pub fn method_header(
@@ -146,6 +215,14 @@ pub fn method_header(
     for (i, ty) in shown.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
+        }
+        let k = (m.parameter_annotations.len() + i).checked_sub(shown.len());
+        let param_annotations = k.and_then(|k| m.parameter_annotations.get(k));
+        for a in param_annotations.into_iter().flatten() {
+            if let Some(text) = annotation_text(names, env, a) {
+                out.push_str(&text);
+                out.push(' ');
+            }
         }
         let last = i + 1 == shown.len();
         match (ty, varargs && last) {

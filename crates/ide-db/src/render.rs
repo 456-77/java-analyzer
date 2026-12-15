@@ -186,6 +186,16 @@ pub fn method_params(db: &dyn Db, method: MethodId, subst: &Subst) -> Vec<String
 
 /// `public static <T> List<T> of(T... elements) throws IOException`
 pub fn method_signature(db: &dyn Db, method: MethodId, subst: &Subst) -> String {
+    method_signature_with_params(db, method, subst, &method_params(db, method, subst))
+}
+
+/// 和 [`method_signature`] 一样，形参列表由调用方给出（例如在 [`method_params`] 前面加上注解）。
+pub fn method_signature_with_params(
+    db: &dyn Db,
+    method: MethodId,
+    subst: &Subst,
+    params: &[String],
+) -> String {
     let Some(data) = class_data(db, method.class) else {
         return String::new();
     };
@@ -213,7 +223,7 @@ pub fn method_signature(db: &dyn Db, method: MethodId, subst: &Subst) -> String 
     }
     out.push_str(&m.name);
     out.push('(');
-    out.push_str(&method_params(db, method, subst).join(", "));
+    out.push_str(&params.join(", "));
     out.push(')');
     if !sig.throws.is_empty() {
         out.push_str(" throws ");

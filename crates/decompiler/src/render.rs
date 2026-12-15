@@ -120,7 +120,14 @@ pub fn string_literal(units: &[u16]) -> String {
     out
 }
 
-fn float_text(v: f32) -> String {
+pub(crate) fn char_literal(c: u16) -> String {
+    let mut out = String::from("'");
+    escape_char(c, '\'', &mut out);
+    out.push('\'');
+    out
+}
+
+pub(crate) fn float_text(v: f32) -> String {
     if v.is_nan() {
         return "Float.NaN".to_owned();
     }
@@ -135,7 +142,7 @@ fn float_text(v: f32) -> String {
     format!("{v:?}F")
 }
 
-fn double_text(v: f64) -> String {
+pub(crate) fn double_text(v: f64) -> String {
     if v.is_nan() {
         return "Double.NaN".to_owned();
     }
@@ -235,13 +242,7 @@ impl<'p, 'a> Printer<'p, 'a> {
             Lit::Float(b) => self.out.push_str(&float_text(f32::from_bits(*b))),
             Lit::Double(b) => self.out.push_str(&double_text(f64::from_bits(*b))),
             Lit::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
-            Lit::Char(c) => {
-                self.out.push('\'');
-                let mut s = String::new();
-                escape_char(*c, '\'', &mut s);
-                self.out.push_str(&s);
-                self.out.push('\'');
-            }
+            Lit::Char(c) => self.out.push_str(&char_literal(*c)),
             Lit::Str(units) => self.out.push_str(&string_literal(units)),
             Lit::Null => self.out.push_str("null"),
             Lit::Class(t) => {

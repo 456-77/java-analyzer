@@ -1829,6 +1829,75 @@ fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
     }
 }
 
+/// 反编译出来的依赖库类保留类、字段、方法和形参上的声明注解（#694）。
+#[test]
+fn decompiled_library_class_keeps_declaration_annotations() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/demo.jar\"]\n";
+    let use_text = "package app;\n\nclass Use {\n    demo.BillEntity entity;\n}\n";
+    let source = "package demo;\n\nimport java.lang.annotation.*;\n\n@Retention(RetentionPolicy.RUNTIME)\n@Target({ElementType.TYPE, ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER})\n@interface TableField {\n    String value();\n}\n\n@TableField(\"class\")\npublic class BillEntity {\n    @TableField(\"field\")\n    private String dept;\n\n    @TableField(\"method\")\n    public String get(@TableField(\"param\") String id) {\n        return dept;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Use.java", use_text),
+        ("build/demo/BillEntity.java", source),
+    ]);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(javac)
+        .current_dir(project.path("build"))
+        .args(["-g", "-parameters", "-d", "classes", "demo/BillEntity.java"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let class = |name: &str| {
+        std::fs::read(project.path(&format!("build/classes/demo/{name}.class"))).unwrap()
+    };
+    write_jar(
+        &project.path("lib/demo.jar"),
+        &[
+            ("demo/BillEntity.class", class("BillEntity")),
+            ("demo/TableField.class", class("TableField")),
+        ],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url("app/src/app/Use.java"), use_text);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let result = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "demo.BillEntity" }),
+    );
+    let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+    let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    for expected in [
+        "@TableField(\"class\")\npublic class BillEntity",
+        "    @TableField(\"field\")\n    private String dept;",
+        "    @TableField(\"method\")\n    public String get(@TableField(\"param\") String id)",
+    ] {
+        assert!(stub.contains(expected), "缺少 `{expected}`:\n{stub}");
+    }
+    // 注解类型的 `@Target` 只写一次
+    let result = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "demo.TableField" }),
+    );
+    let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+    let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    assert_eq!(stub.matches("Target(").count(), 1, "{stub}");
+    assert!(
+        stub.contains("@Retention(RetentionPolicy.RUNTIME)\n"),
+        "{stub}"
+    );
+    client.shutdown();
+}
+
 /// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
 #[test]
 fn goto_implementation_descends_through_library_classes() {

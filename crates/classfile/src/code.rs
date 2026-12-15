@@ -168,6 +168,35 @@ pub struct Code {
     pub local_variable_types: Vec<LocalVariable>,
 }
 
+/// 声明注解（`Runtime(In)VisibleAnnotations` 里的一项），带元素值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Annotation {
+    /// 类型描述符，例如 `Ljava/lang/Deprecated;`
+    pub desc: String,
+    /// `(元素名, 取值)`，按类文件里的顺序
+    pub elements: Vec<(String, ElementValue)>,
+}
+
+/// 注解的元素值（JVMS 4.7.16.1）。`byte` / `short` / `int` 都记成 `Int`。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElementValue {
+    Int(i32),
+    Char(u16),
+    Bool(bool),
+    Long(i64),
+    /// 按位存储
+    Float(u32),
+    /// 按位存储
+    Double(u64),
+    Str(Vec<u16>),
+    /// 枚举常量：(枚举类型的描述符, 常量名)
+    Enum(String, String),
+    /// 类字面量的描述符，例如 `Ljava/lang/String;`、`V`
+    Class(String),
+    Annotation(Annotation),
+    Array(Vec<ElementValue>),
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CodeMethod {
     pub access: u16,
@@ -177,6 +206,10 @@ pub struct CodeMethod {
     pub exceptions: Vec<String>,
     /// MethodParameters 里的名字（缺名的为 `None`）；没有这个属性时为空
     pub parameter_names: Vec<Option<String>>,
+    pub annotations: Vec<Annotation>,
+    /// 每个形参上的声明注解；没有时为空。个数可能少于描述符里的参数（不含编译器合成的参数），
+    /// 这时和末尾的参数对齐
+    pub parameter_annotations: Vec<Vec<Annotation>>,
     pub code: Option<Code>,
 }
 
@@ -192,6 +225,7 @@ pub struct CodeField {
     pub name: String,
     pub descriptor: String,
     pub signature: Option<String>,
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -210,6 +244,7 @@ pub struct CodeClass {
     pub super_name: Option<String>,
     pub interfaces: Vec<String>,
     pub signature: Option<String>,
+    pub annotations: Vec<Annotation>,
     pub pool: ConstantPool,
     pub fields: Vec<CodeField>,
     pub methods: Vec<CodeMethod>,
@@ -404,6 +439,77 @@ fn attr_name(pool: &ConstantPool, idx: u16) -> &str {
     pool.utf8(idx).unwrap_or("")
 }
 
+/// 读一个注解属性。虚拟机不校验注解属性，所以读不出来时调用方只丢掉这个属性，
+/// 不让整个类解析失败。
+fn read_annotations(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<Vec<Annotation>> {
+    let n = r.u16()?;
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        out.push(read_annotation(pool, r)?);
+    }
+    Ok(out)
+}
+
+/// 读一个形参注解属性，见 [`read_annotations`]。
+fn read_parameter_annotations(
+    pool: &ConstantPool,
+    r: &mut Reader<'_>,
+) -> Result<Vec<Vec<Annotation>>> {
+    let n = r.u8()?;
+    (0..n).map(|_| read_annotations(pool, r)).collect()
+}
+
+fn read_annotation(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<Annotation> {
+    let desc = annotation_utf8(pool, r.u16()?)?;
+    let n = r.u16()?;
+    let mut elements = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let name = annotation_utf8(pool, r.u16()?)?;
+        elements.push((name, read_element_value(pool, r)?));
+    }
+    Ok(Annotation { desc, elements })
+}
+
+fn read_element_value(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<ElementValue> {
+    let tag = r.u8()?;
+    let value = match tag {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' => {
+            match (tag, pool.get(r.u16()?)) {
+                (b'B' | b'I' | b'S', Some(Constant::Int(v))) => ElementValue::Int(*v),
+                (b'C', Some(Constant::Int(v))) => ElementValue::Char(*v as u16),
+                (b'Z', Some(Constant::Int(v))) => ElementValue::Bool(*v != 0),
+                (b'J', Some(Constant::Long(v))) => ElementValue::Long(*v),
+                (b'F', Some(Constant::Float(v))) => ElementValue::Float(*v),
+                (b'D', Some(Constant::Double(v))) => ElementValue::Double(*v),
+                (b's', Some(Constant::Utf8(v))) => ElementValue::Str(v.encode_utf16().collect()),
+                _ => return Err(ClassFileError("注解元素值和常量的类型不符")),
+            }
+        }
+        b'e' => {
+            let ty = annotation_utf8(pool, r.u16()?)?;
+            ElementValue::Enum(ty, annotation_utf8(pool, r.u16()?)?)
+        }
+        b'c' => ElementValue::Class(annotation_utf8(pool, r.u16()?)?),
+        b'@' => ElementValue::Annotation(read_annotation(pool, r)?),
+        b'[' => {
+            let n = r.u16()?;
+            let mut items = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                items.push(read_element_value(pool, r)?);
+            }
+            ElementValue::Array(items)
+        }
+        _ => return Err(ClassFileError("未知的注解元素值标签")),
+    };
+    Ok(value)
+}
+
+fn annotation_utf8(pool: &ConstantPool, idx: u16) -> Result<String> {
+    pool.utf8(idx)
+        .map(str::to_owned)
+        .ok_or(ClassFileError("注解指向了非 Utf8 常量"))
+}
+
 fn read_local_variables(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<Vec<LocalVariable>> {
     let n = r.u16()?;
     let mut res = Vec::with_capacity(n as usize);
@@ -546,7 +652,7 @@ pub fn parse_class_code(data: &[u8]) -> Result<CodeClass> {
             access,
             name: pool.utf8(name).unwrap_or("").to_owned(),
             descriptor: pool.utf8(desc).unwrap_or("").to_owned(),
-            signature: None,
+            ..CodeField::default()
         };
         for _ in 0..r.u16()? {
             let attr = r.u16()?;
@@ -555,8 +661,14 @@ pub fn parse_class_code(data: &[u8]) -> Result<CodeClass> {
                 data: r.bytes(len)?,
                 pos: 0,
             };
-            if attr_name(&pool, attr) == "Signature" {
-                field.signature = pool.utf8(body.u16()?).map(str::to_owned);
+            match attr_name(&pool, attr) {
+                "Signature" => field.signature = pool.utf8(body.u16()?).map(str::to_owned),
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    if let Ok(list) = read_annotations(&pool, &mut body) {
+                        field.annotations.extend(list);
+                    }
+                }
+                _ => {}
             }
         }
         class.fields.push(field);
@@ -598,6 +710,22 @@ pub fn parse_class_code(data: &[u8]) -> Result<CodeClass> {
                             .push(pool.utf8(name).map(str::to_owned));
                     }
                 }
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    if let Ok(list) = read_annotations(&pool, &mut body) {
+                        method.annotations.extend(list);
+                    }
+                }
+                "RuntimeVisibleParameterAnnotations" | "RuntimeInvisibleParameterAnnotations" => {
+                    if let Ok(params) = read_parameter_annotations(&pool, &mut body) {
+                        let all = &mut method.parameter_annotations;
+                        if all.len() < params.len() {
+                            all.resize(params.len(), Vec::new());
+                        }
+                        for (param, list) in all.iter_mut().zip(params) {
+                            param.extend(list);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -613,6 +741,11 @@ pub fn parse_class_code(data: &[u8]) -> Result<CodeClass> {
         };
         match attr_name(&pool, attr) {
             "Signature" => class.signature = pool.utf8(body.u16()?).map(str::to_owned),
+            "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                if let Ok(list) = read_annotations(&pool, &mut body) {
+                    class.annotations.extend(list);
+                }
+            }
             "BootstrapMethods" => {
                 for _ in 0..body.u16()? {
                     let method = body.u16()?;

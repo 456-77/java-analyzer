@@ -618,6 +618,68 @@ fn records() {
     );
 }
 
+const ANNOTATIONS: &str = r#"
+package demo;
+
+import java.lang.annotation.*;
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface TableField {
+    String value();
+    Class<?> typeHandler();
+}
+
+@Retention(RetentionPolicy.CLASS)
+@interface Stored {
+    String value();
+}
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface Mapping {
+    ElementType[] targets();
+    int size() default 0;
+    long id();
+    char c();
+    boolean b();
+    double d();
+    float f();
+    Stored nested();
+    String[] tags();
+}
+
+@TableField(value = "class", typeHandler = String.class)
+@Stored("class")
+public abstract class BillEntity {
+    @TableField(value = "dept_id_", typeHandler = String.class)
+    @Stored("field")
+    private String dept;
+
+    @Mapping(targets = {ElementType.FIELD, ElementType.METHOD}, size = -1, id = 5L, c = '\'', b = true, d = 1.5, f = 2.5f, nested = @Stored("in"), tags = "only")
+    @TableField(value = "method", typeHandler = String.class)
+    @Stored("method")
+    public String get(@TableField(value = "param", typeHandler = String.class) @Stored("param") String id) {
+        return dept;
+    }
+}
+"#;
+
+#[test]
+fn annotations() {
+    let Some(text) = decompile(ANNOTATIONS, "demo/BillEntity", true) else {
+        return;
+    };
+    check(
+        &text,
+        &[
+            "@TableField(value = \"class\", typeHandler = String.class)\n@Stored(\"class\")\npublic abstract class BillEntity",
+            "    @TableField(value = \"dept_id_\", typeHandler = String.class)\n    @Stored(\"field\")\n    private String dept;",
+            "@Mapping(targets = {ElementType.FIELD, ElementType.METHOD}, size = -1, id = 5L, c = '\\'', b = true, d = 1.5, f = 2.5F, nested = @Stored(\"in\"), tags = {\"only\"})",
+            "    @TableField(value = \"method\", typeHandler = String.class)\n    @Stored(\"method\")\n    public String get(@TableField(value = \"param\", typeHandler = String.class) @Stored(\"param\") String ",
+            "import java.lang.annotation.ElementType;",
+        ],
+    );
+}
+
 /// 很多 JDK 自带类：无 panic、无语法错误。设置 `JA_DECOMPILE_JARS`（逗号分隔的 jar 或
 /// JDK 的 `lib/modules`）时用它们，否则用当前 JDK 的 `lib/modules` 里 `java/util/` 下的类。
 #[test]
