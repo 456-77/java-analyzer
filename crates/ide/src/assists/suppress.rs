@@ -33,12 +33,29 @@ fn annotate(ctx: &AssistCtx<'_>, decl: &SyntaxNode, key: &str) -> Option<TextEdi
                     .filter_map(NodeOrToken::into_token)
                     .find(|t| t.kind() == SyntaxKind::R_CURLY)?;
                 let empty = init.syntax().children().next().is_none();
-                let text = if empty {
-                    format!("\"{key}\"")
-                } else {
-                    format!(", \"{key}\"")
-                };
-                Some(TextEdit::insert(close.text_range().start(), text))
+                if empty {
+                    // `{}`，或者只有一个逗号的 `{,}`：整个换掉
+                    return Some(TextEdit::replace(
+                        init.syntax().text_range(),
+                        format!("{{\"{key}\"}}"),
+                    ));
+                }
+                // 已经以逗号结尾（`{"a",}`）时直接接在逗号后面
+                let trailing_comma = init
+                    .syntax()
+                    .children_with_tokens()
+                    .filter(|e| {
+                        !e.kind().is_trivia() && e.text_range().end() <= close.text_range().start()
+                    })
+                    .last()
+                    .and_then(NodeOrToken::into_token)
+                    .filter(|t| t.kind() == SyntaxKind::COMMA);
+                Some(match trailing_comma {
+                    Some(comma) => {
+                        TextEdit::insert(comma.text_range().end(), format!(" \"{key}\""))
+                    }
+                    None => TextEdit::insert(close.text_range().start(), format!(", \"{key}\"")),
+                })
             }
             // `"a"`：换成 `{"a", "key"}`
             single => Some(TextEdit::replace(

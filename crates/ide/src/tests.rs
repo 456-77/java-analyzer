@@ -2555,6 +2555,70 @@ fn assist_generate_constructor_and_accessors() {
 }
 
 #[test]
+fn assist_generate_constructor_calls_super_constructor() {
+    // 父类没有无参构造器、只有一个可用的：形参加在前面、调用 `super(...)`
+    let fx = fixture(
+        "import java.util.List;\nclass Base<T> { Base(List<T> items) {} }\nclass Main extends Base<String> {\n    int value;\n    $0\n}\n",
+    );
+    let text = assist(&fx, "generate_constructor").unwrap();
+    assert!(
+        text.contains(
+            "    public Main(List<String> items, int value) {\n        super(items);\n        this.value = value;\n    }"
+        ),
+        "{text}"
+    );
+    // 父类有无参构造器：照旧靠隐式的 `super()`
+    let fx = fixture(
+        "class Base { Base() {} Base(int x) {} }\nclass Main extends Base {\n    int value;\n    $0\n}\n",
+    );
+    let text = assist(&fx, "generate_constructor").unwrap();
+    assert!(
+        text.contains("    public Main(int value) {\n        this.value = value;\n    }"),
+        "{text}"
+    );
+    // 有多个可选的父类构造器、父类构造器声明了 throws、形参和字段同名：不提供
+    for source in [
+        "class Base { Base(int x) {} Base(String s) {} }\nclass Main extends Base {\n    int value;\n    $0\n}\n",
+        "class Base { Base(int x) throws Exception {} }\nclass Main extends Base {\n    int value;\n    $0\n}\n",
+        "class Base { Base(int value) {} }\nclass Main extends Base {\n    int value;\n    $0\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "generate_constructor").is_none(), "{source}");
+    }
+}
+
+#[test]
+fn assist_equals_hash_code_qualifies_fields_named_like_generated_locals() {
+    let source = "class Main {\n    int o;\n    String that;\n    long result;\n    $0\n}\n";
+    let fx = fixture_with_level(source, 8);
+    let text = assist(&fx, "generate_equals_hash_code").unwrap();
+    assert!(text.contains("return this.o == that.o"), "{text}");
+    assert!(
+        text.contains("java.util.Objects.equals(this.that, that.that)"),
+        "{text}"
+    );
+    assert!(text.contains("result == that.result"), "{text}");
+    let fx = fixture_with_level(source, 6);
+    let text = assist(&fx, "generate_equals_hash_code").unwrap();
+    assert!(
+        text.contains("result = 31 * result + (int) (this.result ^ (this.result >>> 32));"),
+        "{text}"
+    );
+}
+
+#[test]
+fn assist_suppress_warning_merges_into_array_with_trailing_comma() {
+    let fx = fixture(
+        "class Main {\n    @SuppressWarnings({\"unchecked\",})\n    void existing() {\n        int ot$0her = 1;\n    }\n}\n",
+    );
+    let text = assist(&fx, "suppress_method").unwrap();
+    assert!(
+        text.contains("@SuppressWarnings({\"unchecked\", \"unused\"})"),
+        "{text}"
+    );
+}
+
+#[test]
 fn assist_equals_hash_code_follows_language_level() {
     let source = "class Point {\n    int x;\n    String name;\n    int[] data;\n    $0\n}\n";
 

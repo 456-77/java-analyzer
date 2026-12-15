@@ -481,18 +481,37 @@ fn generate_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .into_iter()
         .filter(|f| !f.is_static && !(f.is_final && f.has_initializer))
         .collect();
+    let Some((super_params, imports)) = super_constructor_params(ctx, class, &decl) else {
+        return;
+    };
+    // 父类构造器的形参和字段同名时，赋值和 `super(...)` 分不清，不提供
+    let super_names: Vec<&str> = super_params
+        .iter()
+        .map(|p| p.rsplit(' ').next().unwrap_or(""))
+        .collect();
+    if fields
+        .iter()
+        .any(|f| super_names.contains(&f.name.as_str()))
+    {
+        return;
+    }
     // 已经有参数个数相同的显式构造器就不再提供
+    let arity = super_params.len() + fields.len();
     let exists = data
         .constructors()
-        .any(|(_, ctor)| ctor.params.len() == fields.len() && ctor.decl != data.decl);
+        .any(|(_, ctor)| ctor.params.len() == arity && ctor.decl != data.decl);
     if exists {
         return;
     }
-    let params: Vec<String> = fields
+    let params: Vec<String> = super_params
         .iter()
-        .map(|f| format!("{} {}", f.ty, f.name))
+        .cloned()
+        .chain(fields.iter().map(|f| format!("{} {}", f.ty, f.name)))
         .collect();
     let mut lines = vec![format!("public {}({}) {{", data.name, params.join(", "))];
+    if !super_params.is_empty() {
+        lines.push(format!("    super({});", super_names.join(", ")));
+    }
     lines.extend(
         fields
             .iter()
@@ -502,12 +521,64 @@ fn generate_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(edit) = ctx.insert_members(&decl, &[lines]) else {
         return;
     };
+    let mut edits = vec![edit];
+    edits.extend(imports);
+    edits.sort_by_key(|e| e.range.start());
     out.push(ctx.assist(
         "generate_constructor",
         base_db::trs!("生成构造器", "Generate constructor"),
         AssistKind::Generate,
-        vec![edit],
+        edits,
     ));
+}
+
+/// 生成的构造器怎么调用父类构造器：父类有可用的无参构造器时靠隐式的 `super()`，返回空的形参；
+/// 否则父类只有一个可用的构造器时返回它的形参（`类型 名字`，类型按父类的类型实参替换）和需要的
+/// import。有多个可选、没有可用的，或者要调用的构造器声明了 `throws` 时返回 `None`。
+fn super_constructor_params(
+    ctx: &AssistCtx<'_>,
+    class: ClassId,
+    decl: &ast::TypeDecl,
+) -> Option<(Vec<String>, Vec<TextEdit>)> {
+    let db = ctx.db;
+    let supertypes = hir::class_supertypes(db, class);
+    let Some(Ty::Class(sup, args)) = supertypes.first() else {
+        return Some((Vec::new(), Vec::new()));
+    };
+    let sup_data = class_data(db, *sup)?;
+    if sup_data.is_interface() || sup_data.constructors().next().is_none() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let usable: Vec<u32> = sup_data
+        .constructors()
+        .filter(|(_, ctor)| is_accessible(db, ctor.flags, *sup, Some(class)))
+        .map(|(idx, _)| idx)
+        .collect();
+    let no_arg = usable.iter().copied().find(|idx| {
+        let ctor = &sup_data.methods[*idx as usize];
+        ctor.params.is_empty() || (ctor.params.len() == 1 && ctor.is_varargs())
+    });
+    let (idx, explicit) = match (no_arg, usable.as_slice()) {
+        (Some(idx), _) => (idx, false),
+        (None, [only]) => (*only, true),
+        _ => return None,
+    };
+    let method = hir::MethodId { class: *sup, idx };
+    let sig = hir::method_sig(db, method);
+    if !sig.throws.is_empty() {
+        return None;
+    }
+    if !explicit {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let subst = hir::Subst::for_class(db, *sup, args);
+    let tys: Vec<Ty> = sig.params.iter().map(|ty| ty.subst(&subst)).collect();
+    if tys.iter().any(|ty| ty.contains_unknown()) {
+        return None;
+    }
+    let ty_refs: Vec<&Ty> = tys.iter().collect();
+    let imports = fixes::imports_for_types(ctx, &ty_refs, decl.syntax())?;
+    Some((render::method_params(db, method, &subst), imports))
 }
 
 fn generate_accessors(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -634,28 +705,30 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             equals.push("    return true;".to_owned());
         } else {
             equals.push(format!("    {name} that = ({name}) o;"));
+            // 和形参 `o`、局部变量 `that` 同名的字段被它们遮蔽了，要写成 `this.字段`
             let comparisons: Vec<String> = fields
                 .iter()
                 .map(|f| {
+                    let own = qualified_field(&f.name, &["o", "that"]);
+                    let other = &f.name;
                     let primitive = matches!(
                         f.ty.as_str(),
                         "boolean" | "byte" | "char" | "short" | "int" | "long"
                     );
                     if primitive {
-                        format!("{0} == that.{0}", f.name)
+                        format!("{own} == that.{other}")
                     } else if f.ty == "float" {
-                        format!("Float.compare({0}, that.{0}) == 0", f.name)
+                        format!("Float.compare({own}, that.{other}) == 0")
                     } else if f.ty == "double" {
-                        format!("Double.compare({0}, that.{0}) == 0", f.name)
+                        format!("Double.compare({own}, that.{other}) == 0")
                     } else if f.ty.ends_with("[]") {
-                        format!("java.util.Arrays.equals({0}, that.{0})", f.name)
+                        format!("java.util.Arrays.equals({own}, that.{other})")
                     } else if old_level {
                         format!(
-                            "({0} == null ? that.{0} == null : {0}.equals(that.{0}))",
-                            f.name
+                            "({own} == null ? that.{other} == null : {own}.equals(that.{other}))"
                         )
                     } else {
-                        format!("java.util.Objects.equals({0}, that.{0})", f.name)
+                        format!("java.util.Objects.equals({own}, that.{other})")
                     }
                 })
                 .collect();
@@ -684,7 +757,7 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         } else {
             // 经典写法：`result = 31 * result + 字段的哈希`
             for (idx, f) in fields.iter().enumerate() {
-                let field_hash = legacy_field_hash(&f.ty, &f.name);
+                let field_hash = legacy_field_hash(&f.ty, &qualified_field(&f.name, &["result"]));
                 if idx == 0 {
                     hash.push(format!("    int result = {field_hash};"));
                 } else {
@@ -705,6 +778,15 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 vec![edit],
             ));
         }
+    }
+}
+
+/// 生成的代码里引用字段的写法：和生成的形参、局部变量（`taken`）同名时加上 `this.`。
+fn qualified_field(name: &str, taken: &[&str]) -> String {
+    if taken.contains(&name) {
+        format!("this.{name}")
+    } else {
+        name.to_owned()
     }
 }
 
