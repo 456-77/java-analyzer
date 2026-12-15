@@ -871,6 +871,7 @@ dependencies = [
  "libc",
  "lsp-server",
  "lsp-types",
+ "memchr",
  "mimalloc",
  "notify",
  "project-model",

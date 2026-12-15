@@ -12,6 +12,7 @@ mod global_state;
 mod handlers;
 mod library_files;
 mod library_snapshot;
+mod library_usages;
 mod lsp_ext;
 mod project_classpath;
 mod proto;
@@ -397,6 +398,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::MoveInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::Move as lsp::request::Request>::METHOD,
                 <lsp_ext::FindUsages as lsp::request::Request>::METHOD,
+                // `findUsages` 的 `scope: "all"` 搜索全部依赖库，不只是打开的库源码
+                lsp_ext::FIND_USAGES_IN_LIBRARIES,
                 project_classpath::METHOD,
             ]
             .into_iter()

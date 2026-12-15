@@ -17,7 +17,7 @@ use crate::{
 /// 一次请求里允许物化的依赖库文件个数上限（每个都可能要解压）。
 const LIBRARY_BUDGET: usize = 20;
 
-fn position(
+pub(crate) fn position(
     snap: &Snapshot,
     params: &lsp::TextDocumentPositionParams,
 ) -> anyhow::Result<(FilePosition, Doc)> {

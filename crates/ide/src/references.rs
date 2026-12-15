@@ -21,6 +21,15 @@ pub enum UsagesScope {
     All,
 }
 
+/// 光标下的依赖库符号：用法搜索据此挑出可能引用它的库类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryTarget {
+    /// 符号所在（或本身就是）的类的二进制名
+    pub class: String,
+    /// 字段或方法的名字；类和构造器为 `None`
+    pub member: Option<String>,
+}
+
 /// 语义查找用法的结果：每处用法的位置、访问方式和用法种类，以及结果是否完整。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindUsages {
@@ -116,6 +125,28 @@ fn target_at(db: &dyn Db, position: FilePosition) -> Option<Definition> {
         definition_at(db, file, name)
     })?;
     Some(def)
+}
+
+/// 光标下的符号如果是依赖库里的（不在工作区源码里），返回它的类和成员名。
+pub(crate) fn library_target(db: &dyn Db, position: FilePosition) -> Option<LibraryTarget> {
+    let def = target_at(db, position)?;
+    let (class, member) = match &def {
+        Definition::Class(class) => (*class, None),
+        Definition::Field(field) => (field.class, def.name(db)),
+        Definition::Method(method) => (method.class, def.name(db)),
+        _ => return None,
+    };
+    let data = class_data(db, class)?;
+    if data.is_source {
+        return None;
+    }
+    let member = member
+        .map(|name| name.to_string())
+        .filter(|name| !name.starts_with('<'));
+    Some(LibraryTarget {
+        class: data.binary_name.to_string(),
+        member,
+    })
 }
 
 pub(crate) fn find_all_refs(

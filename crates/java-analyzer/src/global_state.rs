@@ -25,7 +25,7 @@ use crate::{
     config::Config,
     handlers,
     library_files::LibraryFiles,
-    library_snapshot, lsp_ext, project_classpath,
+    library_snapshot, library_usages, lsp_ext, project_classpath,
     proto::{self, Doc},
     task_pool::{TaskPool, Tier},
 };
@@ -48,6 +48,11 @@ pub enum Task {
     PrimeCancelled,
     /// 自带的文件监听发现磁盘上的文件变了
     FilesChanged(Vec<PathBuf>),
+    /// `findUsages` 的库类扫描结束：载入这些库文件再回答请求（`None`：没有要载入的）
+    LibraryUsagesPlanned {
+        request: Request,
+        plan: Option<library_usages::Plan>,
+    },
     /// 依赖库的源码包下载结束（`None` 表示没下载到）
     SourcesDownloaded {
         jar: PathBuf,
@@ -238,6 +243,17 @@ pub struct GlobalState {
     attached_sources: FxHashMap<PathBuf, PathBuf>,
     /// 工程导入期间收到、要等导入完成再处理的请求（结果依赖完整的类路径）
     deferred_requests: Vec<Request>,
+    /// 为 `findUsages` 临时载入数据库的库文件：请求回答之后卸掉
+    library_scans: FxHashMap<RequestId, LibraryScan>,
+    /// 临时载入的库文件被几个搜索用着
+    library_loads: FxHashMap<PathBuf, usize>,
+}
+
+/// 一次 `findUsages` 搜索临时载入的库文件。
+struct LibraryScan {
+    loaded: Vec<PathBuf>,
+    /// 库类都载入了（没有超过上限）
+    complete: bool,
 }
 
 impl GlobalState {
@@ -283,6 +299,8 @@ impl GlobalState {
             downloading_sources: false,
             attached_sources: FxHashMap::default(),
             deferred_requests: Vec::new(),
+            library_scans: FxHashMap::default(),
+            library_loads: FxHashMap::default(),
         }
     }
 
@@ -571,6 +589,116 @@ impl GlobalState {
 
     /// 把请求交给对应的处理函数（在线程池上执行）。
     fn dispatch(&mut self, request: Request) {
+        // 搜依赖库的用法：先在后台找出要载入的库类，载入之后再回答
+        if request.method == lsp_ext::FindUsages::METHOD {
+            if let Some(params) =
+                serde_json::from_value::<lsp_ext::FindUsagesParams>(request.params.clone())
+                    .ok()
+                    .filter(|params| params.scope == lsp_ext::UsagesScope::All)
+            {
+                let snap = self.snapshot();
+                let tx = self.task_tx.clone();
+                self.pool.spawn(Tier::Background, move || {
+                    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        library_usages::plan(&snap, &params)
+                    }));
+                    let plan = match plan {
+                        Ok(Ok(plan)) => plan,
+                        // 被编辑取消时照常回答，让客户端去重发
+                        Ok(Err(err)) => {
+                            if !err.is::<ide::Cancelled>() {
+                                tracing::warn!("无法为 findUsages 载入库类: {err:#}");
+                            }
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    let _ = tx.send(Task::LibraryUsagesPlanned { request, plan });
+                });
+                return;
+            }
+        }
+        self.dispatch_now(request);
+    }
+
+    /// 把临时要搜索的库文件载入数据库。已经在数据库里的（用户打开的）不动。
+    fn load_library_files(&mut self, id: &RequestId, plan: library_usages::Plan) {
+        let mut loaded = Vec::new();
+        for path in plan.files {
+            let known = self
+                .vfs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .file_id(&path)
+                .is_some_and(|file_id| {
+                    self.open_files.contains_key(&file_id) || self.library_loads.contains_key(&path)
+                });
+            if known {
+                continue;
+            }
+            let Some(text) = vfs::read_file(&path, None) else {
+                continue;
+            };
+            self.vfs_mut().set_disk_contents(&path, Some(text));
+            *self.library_loads.entry(path.clone()).or_default() += 1;
+            loaded.push(path);
+        }
+        self.apply_file_changes();
+        self.library_scans.insert(
+            id.clone(),
+            LibraryScan {
+                loaded,
+                complete: plan.complete,
+            },
+        );
+    }
+
+    /// 回答了 `findUsages`：结果的 `complete` 以库类扫描是否完整为准，再卸掉临时载入的文件。
+    fn finish_library_scan(&mut self, response: &mut Response) {
+        let Some(scan) = self.library_scans.remove(&response.id) else {
+            return;
+        };
+        if let Some(result) = response.result.as_mut().and_then(|r| r.as_object_mut()) {
+            result.insert("complete".to_owned(), scan.complete.into());
+        }
+        for path in scan.loaded {
+            let Some(count) = self.library_loads.get_mut(&path) else {
+                continue;
+            };
+            *count -= 1;
+            if *count > 0 {
+                continue;
+            }
+            self.library_loads.remove(&path);
+            let open = self
+                .vfs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .file_id(&path)
+                .is_some_and(|file_id| self.open_files.contains_key(&file_id));
+            if !open {
+                self.vfs_mut().set_disk_contents(&path, None);
+            }
+        }
+        self.apply_file_changes();
+    }
+
+    /// 把 VFS 里累积的变更写进数据库，不推送诊断也不发通知：
+    /// 临时载入的库文件不是用户的编辑。
+    fn apply_file_changes(&mut self) {
+        let (files, opened, resources, _) = self.take_file_changes();
+        if files.is_empty() && opened.is_empty() && resources.is_none() {
+            return;
+        }
+        self.host.apply_change(Change {
+            files,
+            opened,
+            resources,
+            ..Change::default()
+        });
+    }
+
+    fn dispatch_now(&mut self, request: Request) {
         // 只读工程模型，直接在主线程上回答
         if request.method == project_classpath::METHOD {
             self.answer_project_classpath(request);
@@ -1652,7 +1780,20 @@ impl GlobalState {
 
     fn on_task(&mut self, task: Task) {
         match task {
-            Task::Response(response) => self.respond(response),
+            Task::Response(mut response) => {
+                self.finish_library_scan(&mut response);
+                self.respond(response);
+            }
+            Task::LibraryUsagesPlanned { request, plan } => {
+                // 扫描期间客户端取消了请求：已经回复过，不必再搜
+                if self.req_queue.incoming.is_completed(&request.id) {
+                    return;
+                }
+                if let Some(plan) = plan {
+                    self.load_library_files(&request.id, plan);
+                }
+                self.dispatch_now(request);
+            }
             Task::Diagnostics {
                 url,
                 version,

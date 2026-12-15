@@ -95,7 +95,10 @@ pub use crate::{
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
     navigation::{NavFile, NavigationTarget},
-    references::{AccessKind, FindUsages, HighlightedRange, ReferenceItem, UsageKind, UsagesScope},
+    references::{
+        AccessKind, FindUsages, HighlightedRange, LibraryTarget, ReferenceItem, UsageKind,
+        UsagesScope,
+    },
     rename::SourceChange,
     signature_help::{SignatureHelp, SignatureInfo},
     signature_tracker::{SignatureTracker, TrackedSignature},
@@ -628,6 +631,16 @@ impl Analysis {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
             None => references::find_all_refs(db, position, include_declaration),
         })
+    }
+
+    /// 光标下的符号是依赖库里的符号时，它的类和成员名（见 [`LibraryTarget`]）。
+    pub fn library_target(&self, position: FilePosition) -> Cancellable<Option<LibraryTarget>> {
+        self.with_db(|db| references::library_target(db, position))
+    }
+
+    /// 当前的类路径。
+    pub fn class_path(&self) -> Cancellable<Arc<ClassPath>> {
+        self.with_db(|db| workspace(db).class_path(db).clone())
     }
 
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。

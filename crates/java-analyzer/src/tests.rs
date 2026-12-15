@@ -126,6 +126,7 @@ impl Client {
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
             "java-analyzer/findUsages",
+            "java-analyzer/findUsagesInLibraries",
         ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
@@ -5619,6 +5620,100 @@ fn references_locations_are_unchanged_for_lombok_accessors() {
     expected.extend(starts(&without_declaration));
     assert_eq!(starts(&with_declaration), expected, "{with_declaration}");
     client.shutdown();
+}
+
+/// `scope: "all"` 搜索类路径上全部依赖库：别的库里没打开过的类对库符号的引用也找得到，
+/// 搜完就卸掉，之后的 `sources` 搜索和从前一样。
+#[test]
+fn find_usages_in_libraries_searches_unopened_library_classes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/consumer.jar\"]\n";
+    let main = "package app;\n\nimport api.Same;\n\nclass Main {\n    int run() {\n        return Same.id();\n    }\n}\n";
+    let api_src =
+        "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n";
+    let consumer_src = "package lib;\n\nimport api.Same;\n\npublic class Consumer {\n    public static int twice() {\n        return Same.id() * 2;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+    ]);
+    write_jar(
+        &project.path("lib/api.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/api-sources.jar"),
+        &[("api/Same.java", api_src.as_bytes().to_vec())],
+    );
+    // 引用了 `api.Same` 和 `id` 的库类：常量池里有这两个名字
+    write_jar(
+        &project.path("lib/consumer.jar"),
+        &[(
+            "lib/Consumer.class",
+            class_bytes_full(
+                "lib/Consumer",
+                0x0021,
+                "api/Same",
+                &[],
+                Some(("id", "()I", 0x0009)),
+            ),
+        )],
+    );
+    write_jar(
+        &project.path("lib/consumer-sources.jar"),
+        &[("lib/Consumer.java", consumer_src.as_bytes().to_vec())],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let request = |client: &mut Client, scope: &str| {
+        client.request_raw(
+            "java-analyzer/findUsages",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(main, "id()", 0, 0),
+                "scope": scope,
+                "includeDeclaration": false,
+            }),
+        )
+    };
+    let files = |result: &Value| -> Vec<String> {
+        let mut files: Vec<String> = result["usages"]
+            .as_array()
+            .expect("usages 应当返回数组")
+            .iter()
+            .map(|usage| {
+                let uri = usage["location"]["uri"].as_str().unwrap_or_default();
+                uri.rsplit('/').next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        files.sort();
+        files
+    };
+
+    let sources = request(&mut client, "sources");
+    assert_eq!(files(&sources), vec!["Main.java"]);
+
+    let all = request(&mut client, "all");
+    assert_eq!(files(&all), vec!["Consumer.java", "Main.java"]);
+    assert_eq!(all["complete"], true);
+
+    // 临时载入的库文件已经卸掉：搜索范围回到工作区
+    let again = request(&mut client, "sources");
+    assert_eq!(files(&again), vec!["Main.java"]);
+    // 库文件不经过编辑器打开，不会为它们推送诊断
+    assert!(client
+        .notifications
+        .iter()
+        .all(|n| n.method != "textDocument/publishDiagnostics"
+            || !n.params.to_string().contains("Consumer.java")));
 }
 
 /// `java-analyzer/findUsages`：字段的读、写、复合赋值和 `++` 带上访问方式，

@@ -697,6 +697,10 @@ pub struct MoveResult {
     pub problems: Vec<RefactorProblem>,
 }
 
+/// 服务器在 `capabilities.experimental` 里声明了它，说明 [`FindUsages`] 的 `scope: "all"`
+/// 会搜索类路径上全部依赖库的类，而不只是用户打开的库源码。
+pub const FIND_USAGES_IN_LIBRARIES: &str = "java-analyzer/findUsagesInLibraries";
+
 /// `java-analyzer/findUsages`：语义查找用法，带上访问方式和用法种类。
 pub enum FindUsages {}
 
@@ -736,7 +740,8 @@ pub enum UsagesScope {
     /// 工作区源码。
     #[default]
     Sources,
-    /// 再加上打开的依赖库源码。
+    /// 再加上类路径上依赖库的源码：没有源码的类按字节码反编译。
+    /// 依赖库里的符号只搜可能引用它的库类（见 [`FIND_USAGES_IN_LIBRARIES`]）。
     All,
 }
 
