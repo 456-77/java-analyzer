@@ -2011,6 +2011,115 @@ fn library_stubs_of_records_and_constants() {
     }
 }
 
+const TOOL_USE: &str = "package app;\n\npublic class Use {\n    /** Joins **two** parts. */\n    static long join(int left, long right) {\n        return left + right;\n    }\n\n    void run() {\n        join(1, 2L);\n        lib.Tool.run();\n    }\n}\n";
+
+/// 请求重复发送，直到结果不是 `null` / 空数组（工程导入是异步的）。
+fn request_until_found(client: &mut Client, method: &str, params: &Value) -> Value {
+    for () in polling() {
+        let result = client.request_raw(method, params.clone());
+        if !result.is_null() && result.as_array().is_none_or(|items| !items.is_empty()) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{method} 一直没有结果");
+}
+
+/// 签名帮助的参数 label 和文档格式、类重命名是否带文件重命名都按客户端能力来；
+/// 依赖库方法的向外调用是空列表。
+#[test]
+fn responses_follow_client_capabilities() {
+    let config =
+        "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/tool.jar\"]\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("src/app/Use.java", TOOL_USE),
+    ]);
+    write_jar(
+        &project.path("lib/tool.jar"),
+        &[(
+            "lib/Tool.class",
+            class_bytes_full(
+                "lib/Tool",
+                0x0021,
+                "java/lang/Object",
+                &[],
+                Some(("run", "()V", 0x0009)),
+            ),
+        )],
+    );
+    let url = project.url("src/app/Use.java");
+    let help_params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(TOOL_USE, "1, 2L", 0, 0),
+    });
+    let rename_params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(TOOL_USE, "Use {", 0, 0),
+        "newName": "Usage",
+    });
+
+    // 什么能力都没声明的客户端
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&url, TOOL_USE);
+    let items = request_until_found(
+        &mut client,
+        "textDocument/prepareCallHierarchy",
+        &json!({
+            "textDocument": { "uri": url },
+            "position": position_of(TOOL_USE, "run();", 0, 1),
+        }),
+    );
+    let item = items[0].clone();
+    assert_ne!(item["uri"], json!(url), "{item}");
+    let calls = client.request_raw("callHierarchy/outgoingCalls", json!({ "item": item }));
+    assert_eq!(calls, json!([]));
+
+    let help = request_until_found(&mut client, "textDocument/signatureHelp", &help_params);
+    let signature = &help["signatures"][0];
+    assert_eq!(signature["parameters"][0]["label"], "int left", "{help}");
+    assert_eq!(signature["parameters"][1]["label"], "long right", "{help}");
+    assert_eq!(signature["documentation"]["kind"], "markdown", "{help}");
+
+    let id = client.send_request("textDocument/rename", rename_params.clone());
+    let response = client.wait_response(&id);
+    assert_eq!(
+        response.error.map(|e| e.code),
+        Some(lsp_server::ErrorCode::RequestFailed as i32)
+    );
+    client.shutdown();
+
+    // 支持参数偏移、只要纯文本文档、支持重命名文件的客户端
+    let caps = json!({
+        "textDocument": { "signatureHelp": { "signatureInformation": {
+            "documentationFormat": ["plaintext"],
+            "parameterInformation": { "labelOffsetSupport": true },
+        } } },
+        "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["rename"] } },
+    });
+    let mut client = Client::start(&project.root, caps);
+    client.open(&url, TOOL_USE);
+    let help = request_until_found(&mut client, "textDocument/signatureHelp", &help_params);
+    let signature = &help["signatures"][0];
+    let label = signature["label"].as_str().unwrap();
+    let offsets = signature["parameters"][0]["label"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{help}"));
+    let (start, end) = (
+        offsets[0].as_u64().unwrap() as usize,
+        offsets[1].as_u64().unwrap() as usize,
+    );
+    assert_eq!(&label[start..end], "int left");
+    assert_eq!(signature["documentation"]["kind"], "plaintext", "{help}");
+
+    let edit = client.request_raw("textDocument/rename", rename_params);
+    let operations = edit["documentChanges"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{edit}"));
+    assert!(operations.iter().any(|op| op["kind"] == "rename"), "{edit}");
+    client.shutdown();
+}
+
 /// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
 #[test]
 fn goto_implementation_descends_through_library_classes() {

@@ -161,6 +161,10 @@ pub struct Config {
     pub location_links: bool,
     pub label_details: bool,
     pub markdown_hover: bool,
+    /// 签名帮助的参数 label 可以用 `[start, end]` 偏移（`labelOffsetSupport`），否则发字符串
+    pub signature_label_offsets: bool,
+    /// 签名帮助的文档可以用 Markdown（`documentationFormat` 没写或含 markdown）
+    pub markdown_signature_docs: bool,
     /// 客户端支持在 `WorkspaceEdit` 里重命名文件
     pub rename_file_ops: bool,
     /// 客户端支持在 `WorkspaceEdit` 里新建文件
@@ -219,6 +223,10 @@ impl Config {
             .unwrap_or(false);
         let resource_ops = workspace_edit.and_then(|edit| edit.resource_operations.as_ref());
 
+        let signature_information = text_document
+            .and_then(|td| td.signature_help.as_ref())
+            .and_then(|s| s.signature_information.as_ref());
+
         let mut config = Config {
             user: UserConfig::default(),
             encoding,
@@ -254,6 +262,13 @@ impl Config {
             markdown_hover: text_document
                 .and_then(|td| td.hover.as_ref())
                 .and_then(|h| h.content_format.as_ref())
+                .is_none_or(|formats| formats.contains(&lsp_types::MarkupKind::Markdown)),
+            signature_label_offsets: signature_information
+                .and_then(|info| info.parameter_information.as_ref())
+                .and_then(|param| param.label_offset_support)
+                .unwrap_or(false),
+            markdown_signature_docs: signature_information
+                .and_then(|info| info.documentation_format.as_ref())
                 .is_none_or(|formats| formats.contains(&lsp_types::MarkupKind::Markdown)),
             rename_file_ops: document_changes
                 && resource_ops
@@ -464,5 +479,20 @@ mod tests {
             "workspace": { "diagnostics": { "refreshSupport": false } },
         });
         assert!(!config(caps).pull_diagnostics);
+    }
+
+    #[test]
+    fn signature_help_formats_follow_client_capabilities() {
+        let c = config(json!({}));
+        assert!(!c.signature_label_offsets);
+        assert!(c.markdown_signature_docs);
+        let info = json!({
+            "documentationFormat": ["plaintext"],
+            "parameterInformation": { "labelOffsetSupport": true },
+        });
+        let help = json!({ "signatureInformation": info });
+        let c = config(json!({ "textDocument": { "signatureHelp": help } }));
+        assert!(c.signature_label_offsets);
+        assert!(!c.markdown_signature_docs);
     }
 }

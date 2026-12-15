@@ -164,17 +164,32 @@ pub fn signature_help(
                 .params
                 .iter()
                 .map(|(start, end)| lsp::ParameterInformation {
-                    label: lsp::ParameterLabel::LabelOffsets([
-                        proto::utf16_offset(&sig.label, *start),
-                        proto::utf16_offset(&sig.label, *end),
-                    ]),
+                    // 不支持偏移的客户端按子串在 label 里找参数
+                    label: if snap.config.signature_label_offsets {
+                        lsp::ParameterLabel::LabelOffsets([
+                            proto::utf16_offset(&sig.label, *start),
+                            proto::utf16_offset(&sig.label, *end),
+                        ])
+                    } else {
+                        lsp::ParameterLabel::Simple(
+                            sig.label
+                                .get(*start as usize..*end as usize)
+                                .unwrap_or_default()
+                                .to_owned(),
+                        )
+                    },
                     documentation: None,
                 })
                 .collect();
+            let doc_kind = if snap.config.markdown_signature_docs {
+                lsp::MarkupKind::Markdown
+            } else {
+                lsp::MarkupKind::PlainText
+            };
             lsp::SignatureInformation {
                 documentation: sig.docs.map(|docs| {
                     lsp::Documentation::MarkupContent(lsp::MarkupContent {
-                        kind: lsp::MarkupKind::Markdown,
+                        kind: doc_kind.clone(),
                         value: docs,
                     })
                 }),
@@ -784,8 +799,11 @@ pub fn outgoing_calls(
     params: lsp::CallHierarchyOutgoingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp::CallHierarchyOutgoingCall>>> {
     let key = key_from_data(params.item.data.as_ref())?;
-    // 调用点位于被查询方法自己的文件里
-    let file_id = snap.file_id(&params.item.uri)?;
+    // 调用点位于被查询方法自己的文件里。依赖库里的方法（物化出来的源码或桩代码不在 VFS 里）
+    // 没有方法体可分析，没有向外的调用
+    let Ok(file_id) = snap.file_id(&params.item.uri) else {
+        return Ok(Some(Vec::new()));
+    };
     let doc = snap.doc(file_id)?;
     let calls = snap.analysis.outgoing_calls(&key)?;
     let mut res = Vec::with_capacity(calls.len());
@@ -888,6 +906,17 @@ pub fn rename(
 ) -> anyhow::Result<Option<lsp::WorkspaceEdit>> {
     let (position, _) = position(&snap, &params.text_document_position)?;
     match snap.analysis.rename(position, &params.new_name)? {
+        // 重命名公共顶层类要同时改文件名：客户端做不到时不给只改了文本的半截编辑
+        Ok(change) if !change.file_renames.is_empty() && !snap.config.rename_file_ops => {
+            Err(UserError(
+                base_db::trs!(
+                    "客户端不支持在编辑里重命名文件（workspaceEdit.resourceOperations 里没有 rename）",
+                    "The client cannot rename files in a workspace edit (no `rename` in workspaceEdit.resourceOperations)"
+                )
+                .to_owned(),
+            )
+            .into())
+        }
         Ok(change) => Ok(Some(proto::workspace_edit(&snap, &change)?)),
         Err(message) => Err(UserError(message).into()),
     }
