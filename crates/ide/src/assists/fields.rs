@@ -9,7 +9,9 @@ use syntax::{
 
 use super::{
     fixes::import_for,
-    refactor::{group_edits, is_atomic, is_pure_argument, statement_removal_range},
+    refactor::{
+        group_edits, is_atomic, is_pure_argument, local_names_around, statement_removal_range,
+    },
     Assist, AssistCtx, AssistKind,
 };
 use crate::FileId;
@@ -24,7 +26,8 @@ fn node_at(root: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
 /// `static final` 常量：把所有引用换成它的初值，删掉声明。
 ///
 /// 初值里不能有名字（只由字面量和运算符组成），这样在任何地方展开都表示同样的值；
-/// 带名字的初值只在所有引用都位于声明它的类里时才内联。
+/// 带名字的初值只在名字都指向 `final` 字段（或类型）、所有引用都位于声明它的类里、
+/// 使用处没有同名局部变量时才内联。
 pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
@@ -90,6 +93,38 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .syntax()
         .descendants()
         .any(|n| n.kind() == SyntaxKind::NAME_REF);
+    // 初值里的名字必须都是不会变的东西（`final` 字段、类型、包），也不能读数组元素：
+    // 读可变字段的初值只在类初始化时求值一次，展开到使用处会读到之后的新值
+    let stable = init.syntax().descendants().all(|n| {
+        if n.kind() == SyntaxKind::ARRAY_ACCESS {
+            return false;
+        }
+        let Some(name_ref) = ast::NameRef::cast(n) else {
+            return true;
+        };
+        match ctx.sema.classify_name_ref(decl_file, &name_ref) {
+            Some(Definition::Field(used)) => {
+                hir::field_flags(db, used).is_some_and(|f| f.contains(hir::Modifiers::FINAL))
+            }
+            Some(Definition::Class(_) | Definition::Package(_)) => true,
+            _ => false,
+        }
+    });
+    if !stable {
+        return;
+    }
+    // 初值里的简单名在使用处不能被同名的局部变量、形参遮蔽
+    let simple_names: Vec<String> = init
+        .syntax()
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+        .filter(|r| {
+            r.syntax()
+                .parent()
+                .is_some_and(|p| p.kind() == SyntaxKind::NAME_EXPR)
+        })
+        .map(|r| r.text().to_string())
+        .collect();
     let init_text = init.syntax().text().to_string();
     let references = find_references(db, &Definition::Field(field));
     let decl_text: &str = decl_file.text(db);
@@ -121,6 +156,13 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             continue;
         }
         if has_names && ctx.sema.enclosing_class(file, &node) != Some(field.class) {
+            return;
+        }
+        if !simple_names.is_empty()
+            && local_names_around(ctx, &node)
+                .iter()
+                .any(|local| simple_names.contains(local))
+        {
             return;
         }
         // `C.NAME` / `this.NAME` 整个换掉

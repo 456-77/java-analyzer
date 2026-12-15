@@ -2903,6 +2903,62 @@ fn assist_inline_variable_keeps_side_effects_once() {
 }
 
 #[test]
+fn assist_inline_variable_rejects_changed_state_and_shadowed_names() {
+    for source in [
+        // 初值读的字段在使用前被改写
+        "class Main {\n    int f;\n    int g(int v) {\n        int x$0 = f;\n        f = v;\n        return x;\n    }\n}\n",
+        // 数组元素
+        "class Main {\n    int g(int[] arr) {\n        int x$0 = arr[0];\n        arr[0] = 5;\n        return x;\n    }\n}\n",
+        // 中间的调用可能改写字段
+        "class Main {\n    int f;\n    void bump() { f++; }\n    int g() {\n        int x$0 = f;\n        bump();\n        return x;\n    }\n}\n",
+        // 使用处在循环里，每一轮读到的字段值不同
+        "class Main {\n    int f;\n    void g() {\n        int x$0 = f;\n        while (f < 10) { f += x; }\n    }\n}\n",
+        // 调用的结果：中间读了它可能改写的字段
+        "class Main {\n    int f;\n    int next() { return f++; }\n    int g() {\n        int x$0 = next();\n        int before = f;\n        return x + before;\n    }\n}\n",
+        // 使用处有同名的局部变量遮蔽了初值里的字段
+        "class Main {\n    int x = 1;\n    void f() {\n        int y$0 = x;\n        {\n            String x = \"s\";\n            int z = y;\n        }\n    }\n}\n",
+        "class Main {\n    int x = 1;\n    void f() {\n        int y$0 = x;\n        java.util.function.IntUnaryOperator op = x -> x + y;\n    }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_variable").is_none(), "{source}");
+    }
+
+    // 中间只改写局部变量、同名变量的作用域在使用处之前就结束了：仍然可以
+    let fx = fixture(
+        "class Main {\n    int f;\n    int g(int v) {\n        int x$0 = f;\n        int w = v + 1;\n        w++;\n        return x + w;\n    }\n}\n",
+    );
+    let text = assist(&fx, "inline_variable").unwrap();
+    assert!(text.contains("return f + w;"), "{text}");
+    let fx = fixture(
+        "class Main {\n    int x = 1;\n    int f() {\n        int y$0 = x;\n        {\n            String x = \"s\";\n        }\n        return y;\n    }\n}\n",
+    );
+    let text = assist(&fx, "inline_variable").unwrap();
+    assert!(text.contains("return x;"), "{text}");
+}
+
+#[test]
+fn assist_inline_constant_requires_an_unchanging_initializer() {
+    for source in [
+        // 初值读的是可变的静态字段
+        "class Main {\n    static int counter = 1;\n    static final int LI$0MIT = counter;\n    int f() {\n        counter = 2;\n        return LIMIT;\n    }\n}\n",
+        // final 数组的元素也会变
+        "class Main {\n    static final int[] VALUES = {1};\n    static final int FI$0RST = VALUES[0];\n    int f() {\n        return FIRST;\n    }\n}\n",
+        // 使用处的局部变量遮蔽了初值里的常量
+        "class Main {\n    static final int BASE = 10;\n    static final int LI$0MIT = BASE;\n    int f() {\n        int BASE = 3;\n        return LIMIT + BASE;\n    }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_constant").is_none(), "{source}");
+    }
+
+    let fx = fixture(
+        "class Main {\n    static final int BASE = 10;\n    static final int LI$0MIT = BASE * 2;\n    int f() {\n        return LIMIT;\n    }\n}\n",
+    );
+    let text = assist(&fx, "inline_constant").unwrap();
+    assert!(text.contains("return BASE * 2;"), "{text}");
+    assert!(!text.contains("LIMIT"), "{text}");
+}
+
+#[test]
 fn assist_extract_method_from_statements() {
     let source = "class Main {\n    int f(int a, int b) {\n        int sum = a + b;\n        int twice = sum * 2;\n        return twice + a;\n    }\n}\n";
     let text = assist_on_selection(

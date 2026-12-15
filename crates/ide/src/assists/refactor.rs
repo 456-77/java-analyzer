@@ -169,8 +169,101 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         }
     }
 
-    // 初值里用到的局部变量在声明之后不能再被改写，否则内联会读到新值
+    // 初值读的是字段、数组元素，或者调用了方法：从声明到每处使用之间不能有可能改写这些状态的
+    // 代码（调用、`new`、对局部变量以外的赋值），使用处也不能在循环、lambda 里反复求值
     let after_decl = decl.syntax().text_range().end();
+    let impure = !is_pure_argument(&init);
+    let reads_state = impure
+        || init
+            .syntax()
+            .descendants()
+            .any(|n| reads_mutable_state(ctx, &n));
+    if reads_state {
+        let Some(block) = decl.syntax().parent() else {
+            return;
+        };
+        for reference in &refs {
+            let between = TextRange::new(after_decl, reference.range.start());
+            let changed = block
+                .descendants()
+                .filter(|n| between.contains_range(n.text_range()))
+                .any(|n| may_change_state(ctx, &n) || (impure && reads_mutable_state(ctx, &n)));
+            if changed {
+                return;
+            }
+            let usage = ctx.root.covering_element(reference.range);
+            let repeated = usage
+                .ancestors()
+                .take_while(|n| *n != block)
+                .any(|n| match n.kind() {
+                    SyntaxKind::WHILE_STMT
+                    | SyntaxKind::DO_WHILE_STMT
+                    | SyntaxKind::FOR_STMT
+                    | SyntaxKind::LAMBDA_EXPR
+                    | SyntaxKind::CLASS_BODY => true,
+                    SyntaxKind::FOREACH_STMT => ast::ForeachStmt::cast(n)
+                        .and_then(|s| s.iterable())
+                        .is_none_or(|iter| {
+                            !iter.syntax().text_range().contains_range(reference.range)
+                        }),
+                    _ => false,
+                });
+            if repeated {
+                return;
+            }
+        }
+    }
+
+    // 初值里的简单名到了使用处不能被新的声明遮蔽：使用处之前、声明之后出现的同名局部变量、
+    // 形参，只要作用域覆盖了使用处就不提供
+    let simple_names: Vec<String> = init
+        .syntax()
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+        .filter(|r| {
+            r.syntax()
+                .parent()
+                .is_some_and(|p| p.kind() == SyntaxKind::NAME_EXPR)
+        })
+        .map(|r| r.text().to_string())
+        .collect();
+    if let Some(member) = decl.syntax().ancestors().find(|n| {
+        n.parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::CLASS_BODY)
+    }) {
+        let shadowed = member
+            .descendants()
+            .filter_map(ast::Name::cast)
+            .filter(|name| {
+                simple_names.iter().any(|s| *s == name.text())
+                    && name.syntax().text_range().start() >= after_decl
+            })
+            .any(|name| {
+                let scope = name.syntax().ancestors().find(|n| {
+                    matches!(
+                        n.kind(),
+                        SyntaxKind::BLOCK
+                            | SyntaxKind::LAMBDA_EXPR
+                            | SyntaxKind::FOR_STMT
+                            | SyntaxKind::FOREACH_STMT
+                            | SyntaxKind::CATCH_CLAUSE
+                            | SyntaxKind::TRY_STMT
+                            | SyntaxKind::CLASS_BODY
+                    )
+                });
+                refs.iter().any(|r| {
+                    r.range.start() > name.syntax().text_range().start()
+                        && scope
+                            .as_ref()
+                            .is_none_or(|s| s.text_range().contains_range(r.range))
+                })
+            });
+        if shadowed {
+            return;
+        }
+    }
+
+    // 初值里用到的局部变量在声明之后不能再被改写，否则内联会读到新值
     for name_ref in init.syntax().descendants().filter_map(ast::NameRef::cast) {
         let Some(Definition::Local(used)) = ctx.sema.classify_name_ref(ctx.file, &name_ref) else {
             continue;
@@ -1086,9 +1179,58 @@ pub(super) fn is_pure_argument(expr: &ast::Expr) -> bool {
     })
 }
 
+/// 节点是赋值或自增自减时，返回被改写的表达式（左边写坏了是 `Some(None)`）；不是写时返回 `None`。
+fn write_target(node: &SyntaxNode) -> Option<Option<ast::Expr>> {
+    if let Some(assign) = ast::AssignExpr::cast(node.clone()) {
+        return Some(assign.lhs());
+    }
+    if let Some(postfix) = ast::PostfixExpr::cast(node.clone()) {
+        return Some(postfix.operand());
+    }
+    let unary = ast::UnaryExpr::cast(node.clone())?;
+    let op = unary.op_token()?;
+    matches!(op.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS).then(|| unary.operand())
+}
+
+/// 节点求值时可能改变局部变量以外的状态：方法调用、`new`（里面做什么都有可能），
+/// 对字段、数组元素的赋值和自增自减。
+pub(super) fn may_change_state(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> bool {
+    if matches!(
+        node.kind(),
+        SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR | SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL
+    ) {
+        return true;
+    }
+    match write_target(node) {
+        None => false,
+        Some(Some(ast::Expr::NameExpr(name))) => !matches!(
+            name.name_ref()
+                .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r)),
+            Some(Definition::Local(_))
+        ),
+        Some(_) => true,
+    }
+}
+
+/// 节点读取的是别处可能改写的状态：非 `final` 的字段、数组元素。
+pub(super) fn reads_mutable_state(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> bool {
+    if node.kind() == SyntaxKind::ARRAY_ACCESS {
+        return true;
+    }
+    let Some(name_ref) = ast::NameRef::cast(node.clone()) else {
+        return false;
+    };
+    match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
+        Some(Definition::Field(field)) => {
+            !hir::field_flags(ctx.db, field).is_some_and(|f| f.contains(hir::Modifiers::FINAL))
+        }
+        _ => false,
+    }
+}
+
 /// `node` 所在的类成员（方法、构造器、初始化块、字段）里声明的局部变量和形参的名字。
 /// 不区分作用域：宁可多算，多出来的只会让内联多加一个限定。
-fn local_names_around(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Vec<String> {
+pub(super) fn local_names_around(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Vec<String> {
     let Some(member) = node.ancestors().find(|n| {
         n.parent()
             .is_some_and(|p| p.kind() == SyntaxKind::CLASS_BODY)
