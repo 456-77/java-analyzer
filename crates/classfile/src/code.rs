@@ -3,7 +3,7 @@
 //!
 //! 只有反编译用得到；索引和签名级的分析走 [`crate::parse_class`]，不读方法体。
 
-use crate::reader::{access, ClassFileError, InnerClassInfo};
+use crate::reader::{access, ClassFileError, ConstValue, InnerClassInfo};
 
 type Result<T> = std::result::Result<T, ClassFileError>;
 
@@ -226,6 +226,8 @@ pub struct CodeField {
     pub descriptor: String,
     pub signature: Option<String>,
     pub annotations: Vec<Annotation>,
+    /// `ConstantValue` 属性
+    pub constant_value: Option<ConstValue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -666,6 +668,18 @@ pub fn parse_class_code(data: &[u8]) -> Result<CodeClass> {
                 "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
                     if let Ok(list) = read_annotations(&pool, &mut body) {
                         field.annotations.extend(list);
+                    }
+                }
+                "ConstantValue" => {
+                    field.constant_value = match pool.get(body.u16()?) {
+                        Some(Constant::Int(v)) => Some(ConstValue::Int(*v)),
+                        Some(Constant::Long(v)) => Some(ConstValue::Long(*v)),
+                        Some(Constant::Float(v)) => Some(ConstValue::Float(*v)),
+                        Some(Constant::Double(v)) => Some(ConstValue::Double(*v)),
+                        Some(Constant::Str(units)) => {
+                            Some(ConstValue::Str(String::from_utf16_lossy(units)))
+                        }
+                        _ => None,
                     }
                 }
                 _ => {}

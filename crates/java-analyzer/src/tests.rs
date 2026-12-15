@@ -1899,6 +1899,118 @@ fn decompiled_library_class_keeps_declaration_annotations() {
     client.shutdown();
 }
 
+/// 没有源码的记录类写出组件列表、不声明组件字段；接口和类里的静态常量带上 `ConstantValue`
+/// 的初值。反编译出的桩代码能被 javac 编译。
+#[test]
+fn library_stubs_of_records_and_constants() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/demo.jar\"]\n";
+    let use_text = "package app;\n\nclass Use {\n    demo.Point point;\n}\n";
+    let sources = [
+        ("Point", "package demo;\n\npublic record Point(int x, String... tags) {\n    public static final int ORIGIN = 0;\n}\n"),
+        ("Api", "package demo;\n\npublic interface Api {\n    int VERSION = 1;\n    String NAME = \"a\\\"b\\n\";\n}\n"),
+        ("Consts", "package demo;\n\npublic class Consts {\n    public static final long BIG = -5L;\n    public static final char QUOTE = '\\'';\n    public static final boolean ON = true;\n    public static final double NAN = Double.NaN;\n    public static final float HALF = 1.5f;\n    public static final byte SMALL = -3;\n    public final int instance = 7;\n}\n"),
+    ];
+    let mut files = vec![
+        ("java-analyzer.toml".to_owned(), config.to_owned()),
+        ("app/src/app/Use.java".to_owned(), use_text.to_owned()),
+    ];
+    for (name, text) in sources {
+        files.push((format!("build/demo/{name}.java"), text.to_owned()));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let project = TempProject::new(&files);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(&javac)
+        .current_dir(project.path("build"))
+        .args(["-g", "-parameters", "-d", "classes"])
+        .args(sources.map(|(name, _)| format!("demo/{name}.java")))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let entries: Vec<(String, Vec<u8>)> = sources
+        .iter()
+        .map(|(name, _)| {
+            let path = format!("demo/{name}.class");
+            let bytes = std::fs::read(project.path(&format!("build/classes/{path}"))).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let entries: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.clone()))
+        .collect();
+    write_jar(&project.path("lib/demo.jar"), &entries);
+
+    for decompile in [true, false] {
+        let mut client = Client::start_with_options(
+            &project.root,
+            json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+            json!({ "downloadSources": false, "decompiler": decompile }),
+        );
+        client.open(&project.url("app/src/app/Use.java"), use_text);
+        client.wait_server_request("workspace/semanticTokens/refresh");
+        let check_dir = project.path(&format!("check-{decompile}/demo"));
+        std::fs::create_dir_all(&check_dir).unwrap();
+        for (name, _) in sources {
+            let result = client.request_raw(
+                "java-analyzer/classFile",
+                json!({ "binaryName": format!("demo.{name}") }),
+            );
+            let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+            let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+            let expected: &[&str] = match name {
+                "Point" => &[
+                    "public record Point(int x, String... tags) {",
+                    "    public static final int ORIGIN = 0;",
+                ],
+                "Api" => &[
+                    "static final int VERSION = 1;",
+                    "static final String NAME = \"a\\\"b\\n\";",
+                ],
+                _ => &[
+                    "    public static final long BIG = -5L;",
+                    "    public static final char QUOTE = '\\'';",
+                    "    public static final boolean ON = true;",
+                    "    public static final double NAN = 0.0 / 0.0;",
+                    "    public static final float HALF = 1.5F;",
+                    "    public static final byte SMALL = -3;",
+                    "    public final int instance;",
+                ],
+            };
+            for expected in expected {
+                assert!(stub.contains(expected), "缺少 `{expected}`:\n{stub}");
+            }
+            if name == "Point" {
+                assert!(!stub.contains("private final"), "{stub}");
+            }
+            std::fs::write(check_dir.join(format!("{name}.java")), stub).unwrap();
+        }
+        client.shutdown();
+        // 签名桩的方法体是占位注释，编译不过；只检查反编译出的桩代码
+        if decompile {
+            let output = std::process::Command::new(&javac)
+                .current_dir(project.path(&format!("check-{decompile}")))
+                .args(["-d", "out"])
+                .args(sources.map(|(name, _)| format!("demo/{name}.java")))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
 /// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
 #[test]
 fn goto_implementation_descends_through_library_classes() {

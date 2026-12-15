@@ -36,7 +36,7 @@ use classfile::{
 
 pub use crate::{
     class_text::{decompile_class_text, DecompileStats},
-    header::annotation_text,
+    header::{annotation_text, constant_value_text},
     names::NameTable,
 };
 use crate::{

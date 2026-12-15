@@ -4,6 +4,7 @@ use classfile::{
     access,
     code::{Annotation, CodeClass, CodeMethod, ElementValue},
     signature::{self, JType, TypeParamSig},
+    ConstValue,
 };
 
 use crate::{
@@ -102,6 +103,44 @@ pub fn simple_class_name(class: &CodeClass) -> String {
         .find(|ic| ic.inner == class.name)
         .and_then(|ic| ic.inner_name.clone())
         .unwrap_or_else(|| classfile::simple_name(&class.name).to_owned())
+}
+
+/// 字段 `ConstantValue` 属性的初值写法，例如 `1`、`'a'`、`true`、`10L`、`"text"`。
+/// class 文件里 boolean / char / byte / short 都存成 int，按字段描述符还原；NaN 和无穷大
+/// 写成常量表达式（`0.0F / 0.0F`），不依赖 `Float.NaN` 这类字段。值和描述符对不上时返回 `None`。
+pub fn constant_value_text(value: &ConstValue, descriptor: &str) -> Option<String> {
+    fn special(v: f64, suffix: &str) -> Option<String> {
+        let numerator = if v.is_nan() {
+            "0.0"
+        } else if v.is_infinite() {
+            if v > 0.0 {
+                "1.0"
+            } else {
+                "-1.0"
+            }
+        } else {
+            return None;
+        };
+        Some(format!("{numerator}{suffix} / 0.0{suffix}"))
+    }
+    Some(match (value, descriptor) {
+        (ConstValue::Int(v), "Z") => (*v != 0).to_string(),
+        (ConstValue::Int(v), "C") => char_literal(*v as u16),
+        (ConstValue::Int(v), "B" | "S" | "I") => v.to_string(),
+        (ConstValue::Long(v), "J") => format!("{v}L"),
+        (ConstValue::Float(bits), "F") => {
+            let v = f32::from_bits(*bits);
+            special(f64::from(v), "F").unwrap_or_else(|| float_text(v))
+        }
+        (ConstValue::Double(bits), "D") => {
+            let v = f64::from_bits(*bits);
+            special(v, "").unwrap_or_else(|| double_text(v))
+        }
+        (ConstValue::Str(s), "Ljava/lang/String;") => {
+            string_literal(&s.encode_utf16().collect::<Vec<u16>>())
+        }
+        _ => return None,
+    })
 }
 
 /// 声明注解的源码，例如 `@Column(name = "id", length = 8)`。描述符或名字认不出时返回

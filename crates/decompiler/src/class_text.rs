@@ -218,6 +218,18 @@ fn render_class(
         out.push_str(&names.ty(&ty, env));
         out.push(' ');
         out.push_str(&f.name);
+        // 静态常量的值只在 `ConstantValue` 里，静态初始化块不再赋值（接口也没有初始化块）。
+        // 实例字段的常量值构造器里还会再赋一次，不写初值
+        if f.access & access::STATIC != 0 {
+            if let Some(text) = f
+                .constant_value
+                .as_ref()
+                .and_then(|v| header::constant_value_text(v, &f.descriptor))
+            {
+                out.push_str(" = ");
+                out.push_str(&text);
+            }
+        }
         out.push_str(";\n");
     }
     if !is_interface && !is_enum {

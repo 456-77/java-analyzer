@@ -127,6 +127,11 @@ pub fn class_header(db: &dyn Db, class: ClassId) -> String {
         GenericOwner::Class(class),
         data.type_params.len(),
     ));
+    if data.kind == ClassKind::Record {
+        out.push('(');
+        out.push_str(&record_components(db, class).join(", "));
+        out.push(')');
+    }
 
     let supers = class_supertypes(db, class);
     let (mut extends, mut implements): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
@@ -160,6 +165,46 @@ pub fn class_header(db: &dyn Db, class: ClassId) -> String {
         out.push_str(&implements.join(", "));
     }
     out
+}
+
+/// 记录类的组件，例如 `["int x", "String... names"]`。记录类不能声明实例字段，它的实例字段
+/// 就是各个组件，顺序也相同（源码和 class 文件都是）；规范构造器是可变参数时最后一个组件
+/// 写成 `T...`。
+pub fn record_components(db: &dyn Db, class: ClassId) -> Vec<String> {
+    let Some(data) = class_data(db, class) else {
+        return Vec::new();
+    };
+    let fields: Vec<(usize, &hir::FieldData)> = data
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.flags.is_static())
+        .collect();
+    let varargs = data.methods.iter().any(|m| {
+        m.is_constructor
+            && m.flags.contains(Modifiers::VARARGS)
+            && m.params.len() == fields.len()
+            && m.params.iter().zip(&fields).all(|(p, (_, f))| p.ty == f.ty)
+    });
+    let last = fields.len().saturating_sub(1);
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, (idx, f))| {
+            let ty = field_ty(
+                db,
+                FieldId {
+                    class,
+                    idx: *idx as u32,
+                },
+            );
+            let ty_text = match (&ty, varargs && i == last) {
+                (Ty::Array(element), true) => format!("{}...", element.display(db)),
+                _ => ty.display(db),
+            };
+            format!("{ty_text} {}", f.name)
+        })
+        .collect()
 }
 
 /// 形参的展示文本，例如 `["int a", "String... rest"]`。
