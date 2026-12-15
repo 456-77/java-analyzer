@@ -2732,6 +2732,83 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn assist_flip_binary_requires_operands_that_can_swap() {
+    let wrap = |body: &str| {
+        format!(
+            "class Main {{\n    int n;\n    Integer boxed;\n    static boolean first() {{ return false; }}\n    static boolean second() {{ return true; }}\n    boolean f(int a, int b, String s) {{\n        return {body};\n    }}\n}}\n"
+        )
+    };
+    // 有副作用、可能抛异常（空指针、拆箱、除零）的操作数不能交换
+    for body in [
+        "first() $0&& second()",
+        "s != null $0&& s.isEmpty()",
+        "a > 0 $0&& boxed > 0",
+        "b != 0 $0&& a / b > 1",
+        "first() $0== second()",
+    ] {
+        let fx = fixture(&wrap(body));
+        assert!(assist(&fx, "flip_binary").is_none(), "{body}");
+    }
+    // 基本类型的名字和字段、常量：可以
+    for (body, flipped) in [
+        ("a > 0 $0&& this.n < b", "this.n < b && a > 0"),
+        ("a $0< b", "b > a"),
+        ("first() $0== true", "true == first()"),
+    ] {
+        let fx = fixture(&wrap(body));
+        let text = assist(&fx, "flip_binary").unwrap_or_else(|| panic!("{body}"));
+        assert!(text.contains(&format!("return {flipped};")), "{text}");
+    }
+}
+
+#[test]
+fn assist_remove_redundant_else_rejects_name_clashes() {
+    for body in [
+        // else 里的变量和外层的局部变量同名
+        "int y = 3;\n        if (x < 0) {\n            return 0;\n        } e$0lse {\n            int y = x;\n            return y;\n        }",
+        // 后面引用的同名字段会改指向 else 里的变量
+        "if (x < 0) {\n            return 0;\n        } e$0lse {\n            int z = x;\n            System.out.println(z);\n        }\n        return z;",
+    ] {
+        let fx = fixture(&format!(
+            "class Main {{\n    int z;\n    int f(int x) {{\n        {body}\n    }}\n}}\n"
+        ));
+        assert!(assist(&fx, "remove_redundant_else").is_none(), "{body}");
+    }
+    let fx = fixture(
+        "class Main {\n    int f(int x) {\n        if (x < 0) {\n            return 0;\n        } e$0lse {\n            int y = x;\n            return y;\n        }\n    }\n}\n",
+    );
+    let text = assist(&fx, "remove_redundant_else").unwrap();
+    assert!(
+        text.contains("            return 0;\n        }\n        int y = x;\n        return y;\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn assist_convert_to_enhanced_for_rejects_modified_collections() {
+    for body in [
+        // 体里给数组重新赋值
+        "int[] a = {1, 2};\n        int total = 0;\n        f$0or (int i = 0; i < a.length; i++) {\n            if (total == 0) a = new int[]{9, 9};\n            total += a[i];\n        }",
+        // 改别的元素
+        "int[] a = {1, 2};\n        int total = 0;\n        f$0or (int i = 0; i < a.length; i++) {\n            total += a[i];\n            a[1] = 5;\n        }",
+        // 自增当前元素
+        "int[] a = {1, 2};\n        int total = 0;\n        f$0or (int i = 0; i < a.length; i++) {\n            a[i]++;\n        }",
+        // 往列表里加元素
+        "java.util.List<String> list = new java.util.ArrayList<>();\n        int total = 0;\n        f$0or (int i = 0; i < list.size(); i++) {\n            total += list.get(i).length();\n            if (total < 3) list.add(\"x\");\n        }",
+    ] {
+        let fx = fixture(&format!(
+            "class Main {{\n    void f() {{\n        {body}\n    }}\n}}\n"
+        ));
+        assert!(assist(&fx, "convert_to_enhanced_for").is_none(), "{body}");
+    }
+    let fx = fixture(
+        "class Main {\n    int f(int[] values) {\n        int total = 0;\n        f$0or (int i = 0; i < values.length; i++) {\n            total += values[i];\n        }\n        return total;\n    }\n}\n",
+    );
+    let text = assist(&fx, "convert_to_enhanced_for").unwrap();
+    assert!(text.contains("for (int value : values) {"), "{text}");
+}
+
+#[test]
 fn assist_extract_variable_keeps_evaluation_order() {
     let tail = "    static int count;\n    static int first() { count = 1; return 0; }\n    static int second() { return count; }\n    static void use(int a, int b) {}\n    static void use(String a, int b) {}\n}\n";
     // 前面的调用可能改写它读的状态 / 它改写了前面读的局部变量

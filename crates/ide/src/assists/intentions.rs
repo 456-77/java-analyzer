@@ -241,6 +241,50 @@ pub(super) fn join_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ));
 }
 
+/// 只由字面量和不会抛异常的运算组成：放到哪里先求值都一样。
+fn is_constant_operand(expr: &ast::Expr) -> bool {
+    expr.syntax().descendants().all(|n| match n.kind() {
+        SyntaxKind::LITERAL | SyntaxKind::PAREN_EXPR => true,
+        SyntaxKind::BINARY_EXPR => ast::BinaryExpr::cast(n)
+            .and_then(|b| b.op_kind())
+            .is_some_and(|op| !matches!(op, SyntaxKind::SLASH | SyntaxKind::PERCENT)),
+        SyntaxKind::UNARY_EXPR => ast::UnaryExpr::cast(n)
+            .and_then(|u| u.op_token())
+            .is_some_and(|t| !matches!(t.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)),
+        _ => false,
+    })
+}
+
+/// 求值既没有副作用也不会抛异常：字面量、基本类型的局部变量 / 字段（`x`、`this.x`）和
+/// 除 `/`、`%` 以外的运算。引用类型的名字可能因拆箱抛空指针异常，不算。
+fn cannot_fail(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
+    let primitive = |n: &SyntaxNode| {
+        ast::Expr::cast(n.clone())
+            .and_then(|e| ctx.sema.type_of_expr(ctx.file, &e))
+            .is_some_and(|ty| matches!(ty, Ty::Primitive(_)))
+    };
+    expr.syntax().descendants().all(|n| match n.kind() {
+        SyntaxKind::LITERAL | SyntaxKind::PAREN_EXPR | SyntaxKind::NAME_REF => true,
+        SyntaxKind::THIS_EXPR => n
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::FIELD_ACCESS),
+        SyntaxKind::NAME_EXPR => primitive(&n),
+        SyntaxKind::FIELD_ACCESS => {
+            ast::FieldAccess::cast(n.clone())
+                .and_then(|f| f.receiver())
+                .is_some_and(|r| matches!(r, ast::Expr::ThisExpr(_)))
+                && primitive(&n)
+        }
+        SyntaxKind::BINARY_EXPR => ast::BinaryExpr::cast(n)
+            .and_then(|b| b.op_kind())
+            .is_some_and(|op| !matches!(op, SyntaxKind::SLASH | SyntaxKind::PERCENT)),
+        SyntaxKind::UNARY_EXPR => ast::UnaryExpr::cast(n)
+            .and_then(|u| u.op_token())
+            .is_some_and(|t| !matches!(t.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)),
+        _ => false,
+    })
+}
+
 /// 翻转比较：`a == b` → `b == a`，`a < b` → `b > a`；`a.equals(b)` → `b.equals(a)`。
 pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -269,6 +313,18 @@ pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         };
         // `a == b == c` 这类链只翻转最外层两边的写法会改变结合方式，不提供
         if matches!(rhs, ast::Expr::BinaryExpr(_)) && !matches!(op.text(), "&&" | "||") {
+            return;
+        }
+        // 交换两边会改变求值顺序：`&&` / `||` 还会改变哪一边被短路掉，两边都必须既没有副作用
+        // 也不会抛异常；比较运算两边都要没有副作用，或者有一边是常量
+        let safe = if matches!(op.text(), "&&" | "||") {
+            cannot_fail(ctx, &lhs) && cannot_fail(ctx, &rhs)
+        } else {
+            (super::refactor::is_pure_argument(&lhs) && super::refactor::is_pure_argument(&rhs))
+                || is_constant_operand(&lhs)
+                || is_constant_operand(&rhs)
+        };
+        if !safe {
             return;
         }
         let text = format!("{} {flipped} {}", rhs.syntax().text(), lhs.syntax().text());
@@ -997,16 +1053,73 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         let Some(access) = access else {
             return;
         };
-        // 不能是赋值的左边：`a[i] = x`
+        // 不能是赋值的左边：`a[i] = x`，也不能自增自减：`a[i]++`
         if access
             .parent()
-            .and_then(ast::AssignExpr::cast)
-            .and_then(|a| a.lhs())
-            .is_some_and(|lhs| lhs.syntax() == &access)
+            .and_then(|p| super::refactor::write_target(&p))
+            .flatten()
+            .is_some_and(|target| target.syntax() == &access)
         {
             return;
         }
         accesses.push(access);
+    }
+    // 增强 for 只在开始时取一次集合、每轮开始时取一次元素；体里改写了集合（重新赋值、
+    // 改元素、增删元素）时两者看到的不一样，不提供
+    let collection_defs: Vec<Definition> = collection
+        .syntax()
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+        .filter_map(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+        .filter(|d| matches!(d, Definition::Local(_) | Definition::Field(_)))
+        .collect();
+    let modified = body.syntax().descendants().any(|n| {
+        if let Some(target) = super::refactor::write_target(&n) {
+            let Some(target) = target else {
+                return true;
+            };
+            // 写的是集合本身（或者它所在的对象）
+            let name_ref = match &target {
+                ast::Expr::NameExpr(name) => name.name_ref(),
+                ast::Expr::FieldAccess(access) => access.name_ref(),
+                _ => None,
+            };
+            if name_ref
+                .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+                .is_some_and(|d| collection_defs.contains(&d))
+            {
+                return true;
+            }
+            // 写的是数组元素：`a[j] = x`
+            return is_array
+                && matches!(&target, ast::Expr::ArrayAccess(a)
+                    if a.array().is_some_and(|arr| arr.syntax().text() == collection_text.as_str()));
+        }
+        // 列表上会改变内容的调用：`list.add(x)`、`list.set(j, x)`……
+        !is_array
+            && ast::MethodCall::cast(n).is_some_and(|call| {
+                call.receiver()
+                    .is_some_and(|r| r.syntax().text() == collection_text.as_str())
+                    && call.name_ref().is_none_or(|name| {
+                        !matches!(
+                            name.text().as_str(),
+                            "get"
+                                | "size"
+                                | "isEmpty"
+                                | "contains"
+                                | "containsAll"
+                                | "indexOf"
+                                | "lastIndexOf"
+                                | "equals"
+                                | "hashCode"
+                                | "toString"
+                                | "stream"
+                        )
+                    })
+            })
+    });
+    if modified {
+        return;
     }
     let Some(element_ty) = (if is_array {
         match ctx.sema.type_of_expr(ctx.file, &collection) {
@@ -1571,13 +1684,41 @@ pub(super) fn remove_redundant_else(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
             })
             .collect();
         if !declared.is_empty() {
+            // 后面的声明会重复，后面对同名字段的引用会改指向这个局部变量
             let later = block
                 .children()
                 .filter(|c| c.text_range().start() >= if_stmt.syntax().text_range().end())
                 .flat_map(|c| c.descendants().collect::<Vec<_>>())
-                .filter_map(ast::Name::cast)
-                .any(|n| declared.iter().any(|d| n.text() == d.as_str()));
+                .any(|n| {
+                    let text = ast::Name::cast(n.clone())
+                        .map(|n| n.text().to_string())
+                        .or_else(|| ast::NameRef::cast(n).map(|r| r.text().to_string()));
+                    text.is_some_and(|t| declared.contains(&t))
+                });
             if later {
+                return;
+            }
+            // 移到外层后作用域变大，可能和外层已有的同名局部变量、形参重复：不细分作用域，
+            // 所在方法里 else 块之外有同名的局部变量就不提供
+            let else_range = else_block.syntax().text_range();
+            let member = if_stmt.syntax().ancestors().find(|n| {
+                n.parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::CLASS_BODY)
+            });
+            let earlier = member.is_none_or(|member| {
+                member
+                    .descendants()
+                    .filter_map(ast::Name::cast)
+                    .filter(|n| !else_range.contains_range(n.syntax().text_range()))
+                    .filter(|n| declared.iter().any(|d| n.text() == d.as_str()))
+                    .any(|n| {
+                        matches!(
+                            ctx.sema.classify_name(ctx.file, &n),
+                            Some(Definition::Local(_))
+                        )
+                    })
+            });
+            if earlier {
                 return;
             }
         }
