@@ -3086,6 +3086,42 @@ class F implements K { public void g() { K.super.g(); } }
         assert_eq!(codes, Vec::<(DiagnosticCode, &str)>::new(), "{diags:?}");
     }
 
+    /// #681：`C.super.m()` 在 `C` 自身内部是合法的（JLS 15.11.2），调用的是 `C` 的父类方法；
+    /// javac 接受，`CPlatformWindow.super.dispose()` 这类写法在 JDK 源码里真实存在。
+    /// 类限定符是当前类时不能被判成 not-enclosing-class。
+    #[test]
+    fn qualified_super_current_class() {
+        let diags = check(
+            r#"
+class A { void dispose() {} }
+class C extends A {
+    void dispose() { C.super.dispose(); }
+    String s() { return C.super.toString(); }
+}
+"#,
+        );
+        let enclosing: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(enclosing, Vec::<&str>::new(), "{diags:?}");
+
+        // 边界：限定符是父类而非当前类、也不是词法外层类时，仍要报错（防止过度放宽）
+        let diags = check(
+            r#"
+class P { void f() {} }
+class Q extends P { void g() { P.super.f(); } }
+"#,
+        );
+        let enclosing: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(enclosing, ["P"], "{diags:?}");
+    }
+
     /// #648：`Outer.super.x` 指的是外层类的父类，不能绕过字段隐藏；通过 `T.super.m(...)`
     /// 的调用照常检查实参；类限定符不是外层类时不解析成员。
     #[test]

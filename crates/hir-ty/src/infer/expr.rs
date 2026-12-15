@@ -5568,9 +5568,16 @@ impl InferCtx<'_> {
             return None;
         }
         if !header.is_interface() {
-            // `X.super` 的 X 必须是词法外层类，当前类自己不算（`C.super` 在 C 里不合法）。
+            // `X.super` 的 X 必须是词法外层类。当前类 C 也算：JLS 15.11.2 允许
+            // `C.super.m()` 在 C 内部调用 C 父类的方法，javac 接受（#681）。
+            // `lexically_encloses` 把当前类算作链上的第一个。但只有接口、没有类父类时
+            // （`class C implements I`）解析不出 `C.super` 的成员，维持旧判断以免把
+            // default 方法误报成 UnresolvedMethod（#648）。
             if matches!(self.this_ty(), Ty::Class(current, _) if current == class) {
-                return Some(false);
+                let super_ty = self.qualified_super_ty(class);
+                if super_ty == Ty::object(db) || super_ty == Ty::Unknown {
+                    return Some(false);
+                }
             }
             return self.lexically_encloses(class);
         }
