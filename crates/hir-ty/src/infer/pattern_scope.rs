@@ -15,7 +15,7 @@
 use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode, TextRange, TextSize,
+    SmolStr, SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
 /// 模式变量（以声明处名字的范围为键）→ 它有效的文本范围。不在表里的模式变量不受限制。
@@ -338,13 +338,28 @@ fn constant_bool(expr: &ast::Expr) -> Option<bool> {
 
 /// 循环里有没有跳出它的 `break`：不带标签、且不在内层循环 / `switch` 里的，
 /// 或者带着这个循环的标签的。lambda 和类体里的不算。
+///
+/// `a: b: while (..)` 里外层标签 `a` 的 `break` 也跳出循环，但 javac 只算它扫描时认为可达的
+/// `break`（扫描时不为内层循环登记 `break`，内层循环之后的代码算不可达）；这里只在明显可达时
+/// 才算（见 `plainly_reachable`），判断不了就和没有外层标签一样。
 fn has_break_to(loop_stmt: &SyntaxNode) -> bool {
-    let label = loop_stmt
-        .parent()
+    let mut labeled = loop_stmt.parent().and_then(ast::LabeledStmt::cast);
+    let label = labeled.as_ref().and_then(|l| l.label()).map(|l| l.text());
+    let mut outer = Vec::new();
+    while let Some(parent) = labeled
+        .and_then(|l| l.syntax().parent())
         .and_then(ast::LabeledStmt::cast)
-        .and_then(|l| l.label())
-        .map(|l| l.text());
-    fn walk(node: &SyntaxNode, label: Option<&str>, nested: bool) -> bool {
+    {
+        outer.extend(parent.label().map(|l| l.text()));
+        labeled = Some(parent);
+    }
+    fn walk(
+        node: &SyntaxNode,
+        loop_stmt: &SyntaxNode,
+        label: Option<&str>,
+        outer: &[SmolStr],
+        nested: bool,
+    ) -> bool {
         for child in node.children() {
             match child.kind() {
                 SyntaxKind::BREAK_STMT => {
@@ -353,7 +368,10 @@ fn has_break_to(loop_stmt: &SyntaxNode) -> bool {
                         .map(|l| l.text());
                     let hits = match &target {
                         None => !nested,
-                        Some(target) => label == Some(target.as_str()),
+                        Some(target) => {
+                            label == Some(target.as_str())
+                                || (outer.contains(target) && plainly_reachable(&child, loop_stmt))
+                        }
                     };
                     if hits {
                         return true;
@@ -366,12 +384,12 @@ fn has_break_to(loop_stmt: &SyntaxNode) -> bool {
                 | SyntaxKind::FOREACH_STMT
                 | SyntaxKind::SWITCH_STMT
                 | SyntaxKind::SWITCH_EXPR => {
-                    if walk(&child, label, true) {
+                    if walk(&child, loop_stmt, label, outer, true) {
                         return true;
                     }
                 }
                 _ => {
-                    if walk(&child, label, nested) {
+                    if walk(&child, loop_stmt, label, outer, nested) {
                         return true;
                     }
                 }
@@ -379,7 +397,38 @@ fn has_break_to(loop_stmt: &SyntaxNode) -> bool {
         }
         false
     }
-    walk(loop_stmt, label.as_deref(), false)
+    walk(loop_stmt, loop_stmt, label.as_deref(), &outer, false)
+}
+
+/// 从循环体到 `stmt` 只经过块和 `if`，且每层块里排在它前面的都是表达式、局部变量声明或空语句。
+fn plainly_reachable(stmt: &SyntaxNode, loop_stmt: &SyntaxNode) -> bool {
+    let mut node = stmt.clone();
+    while let Some(parent) = node.parent() {
+        if &parent == loop_stmt {
+            return true;
+        }
+        match parent.kind() {
+            SyntaxKind::IF_STMT => {}
+            SyntaxKind::BLOCK => {
+                let simple = parent.children().take_while(|c| c != &node).all(|c| {
+                    matches!(
+                        ast::Stmt::cast(c),
+                        Some(
+                            ast::Stmt::ExprStmt(_)
+                                | ast::Stmt::LocalVarDecl(_)
+                                | ast::Stmt::EmptyStmt(_)
+                        )
+                    )
+                });
+                if !simple {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        node = parent;
+    }
+    false
 }
 
 /// 偏移 `offset` 处的引用能否看到模式变量 `decl`。

@@ -14708,6 +14708,63 @@ class PS1 {
         assert_eq!(unresolved, ["s"], "{diags:?}");
     }
 
+    /// `a: b: while (..)` 里的 `break a` 同样跳出循环：循环之后，条件为假时引入的模式变量不再有效，
+    /// 同名的字段重新可见。javac 扫描循环体时不为内层循环登记 `break`，
+    /// 所以内层 `while (true) break;` 之后的 `break a` 不算。
+    #[test]
+    fn break_to_any_label_of_a_loop_leaves_it() {
+        let diags = check(
+            r#"
+class NL1 {
+    static void w(Object o, boolean x) {
+        a: b: while (!(o instanceof String s)) { if (x) break a; }
+        s.length();
+    }
+    static void d(Object o, boolean x) {
+        a: b: do { if (x) break a; } while (!(o instanceof String s));
+        s.length();
+    }
+    static void triple(Object o, boolean x) {
+        a: b: c: while (!(o instanceof String s)) { if (x) break a; }
+        s.length();
+    }
+}
+class NL2 {
+    static void cont(Object o) {
+        a: b: while (!(o instanceof String s)) { continue b; }
+        s.length();
+    }
+    static void outerBlock(Object o, boolean x) {
+        c: { a: b: while (!(o instanceof String s)) { if (x) break c; } s.length(); }
+    }
+    static void afterInnerLoop(Object o, boolean x) {
+        a: b: while (!(o instanceof String s)) { while (true) break; if (x) break a; o = ""; }
+        s.length();
+    }
+}
+class NL3 {
+    String s = "f";
+    int field(Object o, boolean x) {
+        a: b: while (!(o instanceof Integer s)) { if (x) break a; o = 1; }
+        return s.length();
+    }
+}
+"#,
+        );
+        let unresolved: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedName)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unresolved, ["s", "s", "s"], "{diags:?}");
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::UnresolvedMethod),
+            "{diags:?}"
+        );
+    }
+
     /// issue #649：重复的 case 标签在常量折叠之后比较，命名的常量、算术表达式和字符串
     /// 常量的结果也要参与。
     #[test]
