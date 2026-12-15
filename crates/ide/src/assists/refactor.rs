@@ -332,6 +332,8 @@ struct Flow {
     params: Vec<(String, String)>,
     /// 选区里产生、选区之后还要用的值：`(类型, 名字, 是否在选区里声明)`
     output: Option<(String, String, bool)>,
+    /// 形参和返回值的类型：写进新方法的签名，要补上 import
+    types: Vec<Ty>,
 }
 
 fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) -> Option<Flow> {
@@ -339,6 +341,7 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
     let infer = hir::infer(ctx.db, body);
     let mut params = Vec::new();
     let mut outputs = Vec::new();
+    let mut types = Vec::new();
 
     for data in infer.locals() {
         if matches!(
@@ -373,6 +376,7 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
             data.ty.display(ctx.db),
             data.name.to_string(),
         ));
+        types.push(data.ty.clone());
         let written_inside = refs.iter().filter(inside).any(|r| r.kind.is_write());
         if written_inside && used_after {
             outputs.push((data.ty.clone(), data.name.to_string(), false));
@@ -387,13 +391,18 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
         {
             return None;
         }
-        Some((ty, name, declared)) => Some((ty.display(ctx.db), name, declared)),
+        Some((ty, name, declared)) => {
+            let text = ty.display(ctx.db);
+            types.push(ty);
+            Some((text, name, declared))
+        }
         None => None,
     };
     params.sort();
     Some(Flow {
         params: params.into_iter().map(|(_, ty, name)| (ty, name)).collect(),
         output,
+        types,
     })
 }
 
@@ -697,9 +706,14 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if let Some(var) = tail {
             body.push_str(&format!("\n{body_indent}return {var};"));
         }
-        let Some((throws, imports)) = extracted_throws(ctx, &statements, selection, throws) else {
+        let Some((throws, mut imports)) = extracted_throws(ctx, &statements, selection, throws)
+        else {
             return;
         };
+        let signature: Vec<&Ty> = flow.types.iter().collect();
+        if !add_signature_imports(ctx, &signature, &callable, &mut imports) {
+            return;
+        }
         let signature_types: Vec<&str> = flow
             .params
             .iter()
@@ -750,15 +764,16 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some((callable, is_static, throws)) = enclosing_callable(expr.syntax()) else {
         return;
     };
-    let ret_ty = match ctx.sema.type_of_expr(ctx.file, &expr) {
+    let ret = match ctx.sema.type_of_expr(ctx.file, &expr) {
         Some(ty)
             if !ty.contains_unknown()
                 && !matches!(ty, Ty::Null | Ty::Void | Ty::Intersection(_)) =>
         {
-            ty.display(ctx.db)
+            ty
         }
         _ => return,
     };
+    let ret_ty = ret.display(ctx.db);
     let Some(flow) = analyze_flow(ctx, selection, expr.syntax()) else {
         return;
     };
@@ -770,9 +785,13 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let method_indent = ctx.indent_at(callable.text_range().start());
     let body = format!("{method_indent}    return {};", expr.syntax().text());
     let nodes = [expr.syntax().clone()];
-    let Some((throws, imports)) = extracted_throws(ctx, &nodes, selection, throws) else {
+    let Some((throws, mut imports)) = extracted_throws(ctx, &nodes, selection, throws) else {
         return;
     };
+    let signature: Vec<&Ty> = flow.types.iter().chain([&ret]).collect();
+    if !add_signature_imports(ctx, &signature, &callable, &mut imports) {
+        return;
+    }
     let signature_types: Vec<&str> = flow
         .params
         .iter()
@@ -802,6 +821,25 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         AssistKind::RefactorExtract,
         edits,
     ));
+}
+
+/// 新方法签名里的类型按简单名写出：把需要的 import 并进 `imports`。有类型只能写全限定名时
+/// 返回 `false`。
+fn add_signature_imports(
+    ctx: &AssistCtx<'_>,
+    types: &[&Ty],
+    callable: &SyntaxNode,
+    imports: &mut Vec<TextEdit>,
+) -> bool {
+    let Some(needed) = super::fixes::imports_for_types(ctx, types, callable) else {
+        return false;
+    };
+    for import in needed {
+        if !imports.contains(&import) {
+            imports.push(import);
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1180,7 +1218,7 @@ pub(super) fn is_pure_argument(expr: &ast::Expr) -> bool {
 }
 
 /// 节点是赋值或自增自减时，返回被改写的表达式（左边写坏了是 `Some(None)`）；不是写时返回 `None`。
-fn write_target(node: &SyntaxNode) -> Option<Option<ast::Expr>> {
+pub(super) fn write_target(node: &SyntaxNode) -> Option<Option<ast::Expr>> {
     if let Some(assign) = ast::AssignExpr::cast(node.clone()) {
         return Some(assign.lhs());
     }
@@ -1193,11 +1231,29 @@ fn write_target(node: &SyntaxNode) -> Option<Option<ast::Expr>> {
 }
 
 /// 节点求值时可能改变局部变量以外的状态：方法调用、`new`（里面做什么都有可能），
-/// 对字段、数组元素的赋值和自增自减。
+/// 对字段、数组元素的赋值和自增自减。`String` 的实例方法和 `Math` 的静态方法不改变状态。
 pub(super) fn may_change_state(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> bool {
+    if let Some(call) = ast::MethodCall::cast(node.clone()) {
+        return !call
+            .name_ref()
+            .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+            .is_some_and(|def| match def {
+                Definition::Method(method) => {
+                    let is_static = class_data(ctx.db, method.class)
+                        .and_then(|d| d.methods.get(method.idx as usize).map(|m| m.flags))
+                        .is_some_and(|f| f.is_static());
+                    match method.class.binary_name(ctx.db).as_str() {
+                        "java/lang/String" => !is_static,
+                        "java/lang/Math" => is_static,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            });
+    }
     if matches!(
         node.kind(),
-        SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR | SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL
+        SyntaxKind::NEW_EXPR | SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL
     ) {
         return true;
     }

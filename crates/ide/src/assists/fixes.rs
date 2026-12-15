@@ -282,6 +282,65 @@ pub(super) fn import_for(ctx: &AssistCtx<'_>, ty: &Ty, at: &SyntaxNode) -> Optio
     }
 }
 
+/// 用 [`Ty::display`] 写出来的类型（连同类型实参、数组元素、通配符的界）在 `at` 处都要能
+/// 按简单名解析：返回需要加的 import。有类的简单名已被别的类型占用、只能写全限定名时返回 `None`。
+pub(super) fn imports_for_types(
+    ctx: &AssistCtx<'_>,
+    tys: &[&Ty],
+    at: &SyntaxNode,
+) -> Option<Vec<TextEdit>> {
+    fn collect(db: &dyn base_db::Db, ty: &Ty, out: &mut Vec<hir::ClassId>) {
+        match ty {
+            Ty::Class(class, args) => {
+                // 成员类写成 `Outer.Inner`：要能解析的是最外层的名字
+                let mut outer = *class;
+                while let Some(next) = hir::outer_class(db, outer) {
+                    outer = next;
+                }
+                if !out.contains(&outer) {
+                    out.push(outer);
+                }
+                for arg in args.iter() {
+                    collect(db, arg, out);
+                }
+            }
+            Ty::Array(element) => collect(db, element, out),
+            Ty::Wildcard(
+                hir::Wildcard::Extends(bound)
+                | hir::Wildcard::Super(bound)
+                | hir::Wildcard::Capture {
+                    lower: Some(bound), ..
+                }
+                | hir::Wildcard::Capture { upper: bound, .. },
+            ) => collect(db, bound, out),
+            Ty::Intersection(parts) => {
+                for part in parts.iter() {
+                    collect(db, part, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut classes = Vec::new();
+    for ty in tys {
+        collect(ctx.db, ty, &mut classes);
+    }
+    let scope = ctx.sema.type_scope(ctx.file, at);
+    let mut edits: Vec<TextEdit> = Vec::new();
+    for class in classes {
+        match ide_db::imports::import_action(ctx.db, ctx.file, &scope, class) {
+            ide_db::imports::ImportAction::None => {}
+            ide_db::imports::ImportAction::Add(edit) => {
+                if !edits.contains(&edit) {
+                    edits.push(edit);
+                }
+            }
+            ide_db::imports::ImportAction::Qualify => return None,
+        }
+    }
+    Some(edits)
+}
+
 /// 光标处没有处理的受检异常：加到方法的 `throws` 上，或者用 try/catch 包起来。
 pub(super) fn handle_exception(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let unhandled = ide_diagnostics::unhandled_exceptions(ctx.db, ctx.file);

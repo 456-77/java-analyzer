@@ -937,6 +937,10 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if !hoistable(expr.syntax(), &stmt) {
         return;
     }
+    // 提到语句之前就跑到了同一条语句里排在它前面的部分之前：两边会互相影响时不提供
+    if !whole_statement && reorders_evaluation(ctx, &expr, &stmt) {
+        return;
+    }
     // 用到的局部符号必须在语句之前就已声明（排除 `for` 的循环变量、同一条声明里靠前的变量、
     // 模式变量、lambda 形参）
     let stmt_range = stmt.text_range();
@@ -958,17 +962,22 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
 
     let ty = ctx.sema.type_of_expr(ctx.file, &expr);
-    let ty_text = match &ty {
+    // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
+    let (ty_text, imports) = match &ty {
         Some(Ty::Void) => return,
         Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
             let scope = enclosing_classes(ctx, expr.syntax());
-            fill_unbound_class_params(ctx.db, ty, &scope).display(ctx.db)
+            let filled = fill_unbound_class_params(ctx.db, ty, &scope);
+            let Some(imports) = fixes::imports_for_types(ctx, &[&filled], &stmt) else {
+                return;
+            };
+            (filled.display(ctx.db), imports)
         }
         // `var` 要 Java 10，更低的级别退回 `Object`
         _ if ide_diagnostics::language_level(ctx.db, ctx.file).is_some_and(|l| l < 10) => {
-            "Object".to_owned()
+            ("Object".to_owned(), Vec::new())
         }
-        _ => "var".to_owned(),
+        _ => ("var".to_owned(), Vec::new()),
     };
     let name = fresh_local_name(&expr, &stmt);
     let stmt_start = stmt_range.start();
@@ -997,6 +1006,7 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                     .map(|range| TextEdit::replace(*range, name.as_str())),
             );
         }
+        edits.extend(imports.iter().cloned());
         edits.sort_by_key(|e| e.range.start());
         edits
     };
@@ -1036,6 +1046,77 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             make_edits(true),
         ));
     }
+}
+
+/// 把 `expr` 提到 `stmt` 之前，会不会和语句里原本先于它求值的部分（按源码顺序排在它前面的
+/// 子表达式）互换顺序而改变结果：
+/// - 前面有调用、`new`、对字段 / 数组元素的写：`expr` 不能再读字段、数组元素，不能调用方法；
+/// - 前面写了局部变量：`expr` 不能用到它；
+/// - `expr` 自己直接写了字段、数组元素或局部变量：前面不能读可变状态或用到被写的局部变量。
+///
+/// lambda 体、类体不在这里求值，不算。
+fn reorders_evaluation(ctx: &AssistCtx<'_>, expr: &ast::Expr, stmt: &SyntaxNode) -> bool {
+    let start = expr.syntax().text_range().start();
+    let evaluated_here = |node: &SyntaxNode, top: &SyntaxNode| {
+        !node
+            .ancestors()
+            .take_while(|a| a != top)
+            .any(|a| matches!(a.kind(), SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY))
+    };
+    let earlier: Vec<SyntaxNode> = stmt
+        .descendants()
+        .filter(|n| n.text_range().end() <= start && evaluated_here(n, stmt))
+        .collect();
+    if earlier.is_empty() {
+        return false;
+    }
+    let inner: Vec<SyntaxNode> = expr
+        .syntax()
+        .descendants()
+        .filter(|n| evaluated_here(n, expr.syntax()))
+        .collect();
+    let classify = |node: &SyntaxNode| {
+        ast::NameRef::cast(node.clone()).and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+    };
+    // 被直接写的局部变量
+    let written_locals = |nodes: &[SyntaxNode]| -> Vec<Definition> {
+        nodes
+            .iter()
+            .filter_map(|n| match refactor::write_target(n) {
+                Some(Some(ast::Expr::NameExpr(name))) => name
+                    .name_ref()
+                    .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+                    .filter(|d| matches!(d, Definition::Local(_))),
+                _ => None,
+            })
+            .collect()
+    };
+    let mentions = |nodes: &[SyntaxNode], defs: &[Definition]| {
+        !defs.is_empty()
+            && nodes
+                .iter()
+                .any(|n| classify(n).is_some_and(|d| defs.contains(&d)))
+    };
+
+    let earlier_changes = earlier.iter().any(|n| refactor::may_change_state(ctx, n));
+    // 调用、`new` 里读什么都有可能（不改变状态的 `String` / `Math` 方法除外）
+    let expr_reads = inner.iter().any(|n| {
+        refactor::reads_mutable_state(ctx, n)
+            || (matches!(n.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+                && refactor::may_change_state(ctx, n))
+    });
+    if earlier_changes && expr_reads {
+        return true;
+    }
+    if mentions(&inner, &written_locals(&earlier)) {
+        return true;
+    }
+    let expr_writes = inner.iter().any(|n| refactor::write_target(n).is_some());
+    expr_writes
+        && (earlier
+            .iter()
+            .any(|n| refactor::reads_mutable_state(ctx, n))
+            || mentions(&earlier, &written_locals(&inner)))
 }
 
 /// 把 `expr` 提到 `stmt` 之前，它是否仍然恰好在原来的时机求值一次。

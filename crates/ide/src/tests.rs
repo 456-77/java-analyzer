@@ -2668,6 +2668,73 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn assist_extract_variable_keeps_evaluation_order() {
+    let tail = "    static int count;\n    static int first() { count = 1; return 0; }\n    static int second() { return count; }\n    static void use(int a, int b) {}\n    static void use(String a, int b) {}\n}\n";
+    // 前面的调用可能改写它读的状态 / 它改写了前面读的局部变量
+    for (body, needle) in [
+        ("use(first(), second());", "second()"),
+        ("use(first(), count);", "count"),
+        ("int i = 0;\n        use(i, i++);", "i++"),
+    ] {
+        let source = format!(
+            "class Main {{\n    void f(int k, String s) {{\n        {body}\n    }}\n{tail}"
+        );
+        assert!(
+            assist_on_selection(&source, needle, "extract_variable").is_none(),
+            "{body}"
+        );
+    }
+    // 只读没被改写的局部变量；前面只有不改变状态的 `String` 方法：仍然可以
+    let source = format!("class Main {{\n    void f(int k, String s) {{\n        use(first(), k + 1);\n        use(s.trim(), second());\n    }}\n{tail}");
+    let text = assist_on_selection(&source, "k + 1", "extract_variable").unwrap();
+    assert!(
+        text.contains("int extracted = k + 1;\n        use(first(), extracted);"),
+        "{text}"
+    );
+    let text = assist_on_selection(&source, "second()", "extract_variable").unwrap();
+    assert!(
+        text.contains(" = second();\n        use(s.trim(), "),
+        "{text}"
+    );
+}
+
+#[test]
+fn assist_extract_adds_imports_for_shortened_types() {
+    let source = "class Main {\n    int f() {\n        return new java.util.ArrayList<String>().size();\n    }\n}\n";
+    let text = assist_on_selection(
+        source,
+        "new java.util.ArrayList<String>()",
+        "extract_variable",
+    )
+    .unwrap();
+    assert!(text.contains("import java.util.ArrayList;"), "{text}");
+    assert!(
+        text.contains("ArrayList<String> arrayList = new java.util.ArrayList<String>();"),
+        "{text}"
+    );
+    let text = assist_on_selection(
+        source,
+        "new java.util.ArrayList<String>()",
+        "extract_method",
+    )
+    .unwrap();
+    assert!(text.contains("import java.util.ArrayList;"), "{text}");
+    assert!(
+        text.contains("private ArrayList<String> extracted()"),
+        "{text}"
+    );
+
+    // 简单名被文件里自己的类占用了：只能写全限定名，不提供
+    let source = "class Main {\n    int f() {\n        return new java.util.ArrayList<String>().size();\n    }\n}\nclass ArrayList {}\n";
+    assert!(assist_on_selection(
+        source,
+        "new java.util.ArrayList<String>()",
+        "extract_variable"
+    )
+    .is_none());
+}
+
+#[test]
 fn assist_extract_variable_fills_unbound_diamond_arguments() {
     // A diamond without a target type leaves the constructed class's own type parameters; they
     // are not in scope at the declaration, so they become `Object`. Type variables that are in
