@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 dirs.workspace = true
+hashlink.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
 rkyv.workspace = true

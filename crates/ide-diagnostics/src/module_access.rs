@@ -23,6 +23,9 @@ pub(crate) struct ModuleAccess {
 /// 文件所在命名模块的可见性信息。整个文件只算一次：import、类型引用、lambda 目标类型共用。
 #[salsa::tracked]
 pub(crate) fn module_access(db: &dyn Db, file: SourceFile) -> Option<Arc<ModuleAccess>> {
+    if !hir::has_source_modules(db) {
+        return None;
+    }
     let graph = hir::module_graph(db);
     ModuleAccess::for_file(db, file, &graph).map(Arc::new)
 }
@@ -52,16 +55,18 @@ pub(crate) fn in_unnamed_module(db: &dyn Db, file: SourceFile) -> bool {
     let Some(entry) = base_db::file_entry(db, file.file_id(db)) else {
         return false;
     };
-    let graph = hir::module_graph(db);
     let has_module_info = match entry.kind {
         FileKind::Workspace {
             module: Some(module),
             root: SourceRootKind::Main,
-        } => graph.iter().any(|info| {
-            info.source
-                .is_some_and(|source| main_module_of(db, source) == Some(module))
-        }),
-        FileKind::Workspace { module: None, .. } => graph.iter().any(|info| info.source.is_some()),
+        } => {
+            hir::has_source_modules(db)
+                && hir::module_graph(db).iter().any(|info| {
+                    info.source
+                        .is_some_and(|source| main_module_of(db, source) == Some(module))
+                })
+        }
+        FileKind::Workspace { module: None, .. } => hir::has_source_modules(db),
         _ => return false,
     };
     !has_module_info

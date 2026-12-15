@@ -280,7 +280,7 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut candidates: Vec<(String, Option<ClassId>)> = source
         .exact(&name)
         .into_iter()
-        .chain(binary.exact(&name).cloned())
+        .chain(binary.exact(ctx.db, &name))
         .filter_map(|entry| {
             let Definition::Class(class) = &entry.def else {
                 return None;

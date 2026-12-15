@@ -659,7 +659,17 @@ impl Analysis {
         query: &str,
         limit: usize,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| navigation::workspace_symbols(db, query, limit))
+        self.workspace_symbols_with_library_limit(query, limit, limit)
+    }
+
+    /// 在解析导航目标前应用宿主的库位置上限。工作区和已打开的库源码不受此限制。
+    pub fn workspace_symbols_with_library_limit(
+        &self,
+        query: &str,
+        limit: usize,
+        library_limit: usize,
+    ) -> Cancellable<Vec<NavigationTarget>> {
+        self.with_db(|db| navigation::workspace_symbols(db, query, limit, library_limit))
     }
 
     pub fn file_structure(&self, file_id: FileId) -> Cancellable<Vec<StructureNode>> {

@@ -1,4 +1,4 @@
-//! 依赖包（jar、sources jar）的只读访问：目录读一次后缓存，文件句柄只在一次读取期间打开。
+//! 依赖包（jar、sources jar）的只读访问：最近用过的目录缓存在内存里，文件句柄只在一次读取期间打开。
 //!
 //! Windows 上被打开着的文件不能被改名覆盖，而 Maven 更新 SNAPSHOT 正是把下载好的新包
 //! 改名覆盖旧包；一直持有句柄会让构建失败。包被替换（大小或修改时间变了）后，下次
@@ -8,7 +8,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::SystemTime,
 };
 
@@ -79,40 +82,91 @@ struct Loaded {
     zip: zip::ZipArchive<Reopening>,
 }
 
+// ZIP 目录的开销主要取决于条目数。按最近一次使用的顺序淘汰，避免一次
+// 工作区扫描把所有依赖包的目录常驻内存。只计空闲的目录，读取期间不持有全局锁。
+const MAX_ENTRIES: usize = 64 * 1024;
+const MAX_ARCHIVES: usize = 128;
+
+#[derive(Default)]
+struct Directories {
+    idle: hashlink::LinkedHashMap<usize, Loaded>,
+    entries: usize,
+}
+
+impl Directories {
+    fn take(&mut self, id: usize) -> Option<Loaded> {
+        let loaded = self.idle.remove(&id)?;
+        self.entries -= loaded.zip.len();
+        Some(loaded)
+    }
+
+    fn put(&mut self, id: usize, loaded: Loaded) {
+        let len = loaded.zip.len();
+        if len > MAX_ENTRIES {
+            return;
+        }
+        while self.entries + len > MAX_ENTRIES || self.idle.len() >= MAX_ARCHIVES {
+            let (_, old) = self.idle.pop_front().unwrap();
+            self.entries -= old.zip.len();
+        }
+        self.entries += len;
+        self.idle.insert(id, loaded);
+    }
+}
+
+static DIRECTORIES: LazyLock<Mutex<Directories>> = LazyLock::new(Default::default);
+
 pub(crate) struct CachedZip {
+    // 同一个路径可能有多个独立的源码索引，fresh 必须按实例判断。
+    id: usize,
     path: Arc<Path>,
-    loaded: Mutex<Option<Loaded>>,
+    access: Mutex<()>,
     handle: Arc<Mutex<Option<File>>>,
+}
+
+impl Drop for CachedZip {
+    fn drop(&mut self) {
+        DIRECTORIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(self.id);
+    }
 }
 
 impl CachedZip {
     pub(crate) fn new(path: PathBuf) -> CachedZip {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         CachedZip {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             path: path.into(),
-            loaded: Mutex::new(None),
+            access: Mutex::new(()),
             handle: Arc::default(),
         }
     }
 
-    /// 对压缩包执行 `f`；`fresh` 表示目录是这次才读的（第一次访问或包被替换过）。
+    /// 对压缩包执行 `f`；`fresh` 表示目录是这次才读的（首次访问、淘汰或包被替换）。
     /// 返回前关掉文件句柄。包不存在或读不出目录时返回 `None`。
     pub(crate) fn with<T>(
         &self,
         f: impl FnOnce(&mut zip::ZipArchive<Reopening>, bool) -> T,
     ) -> Option<T> {
-        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loaded = DIRECTORIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(self.id);
         let result = (|| {
             let stamp = Stamp::of(&self.path)?;
             let fresh = loaded.as_ref().is_none_or(|l| l.stamp != stamp);
             if fresh {
-                *loaded = None;
+                loaded = None;
                 let reader = Reopening {
                     path: self.path.clone(),
                     handle: self.handle.clone(),
                     pos: 0,
                 };
                 match zip::ZipArchive::new(reader) {
-                    Ok(zip) => *loaded = Some(Loaded { stamp, zip }),
+                    Ok(zip) => loaded = Some(Loaded { stamp, zip }),
                     Err(err) => {
                         tracing::warn!("无法打开 {}: {err}", self.path.display());
                         return None;
@@ -122,6 +176,12 @@ impl CachedZip {
             loaded.as_mut().map(|l| f(&mut l.zip, fresh))
         })();
         *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(loaded) = loaded {
+            DIRECTORIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(self.id, loaded);
+        }
         result
     }
 }
@@ -149,6 +209,23 @@ mod tests {
             Some(text)
         })
         .flatten()
+    }
+
+    #[test]
+    fn idle_directories_are_evicted_and_reopened() {
+        let dir = std::env::temp_dir().join(format!("ja-zip-lru-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lib.jar");
+        write_jar(&path, &[("A.class", "data")]);
+        let archives: Vec<_> = (0..=MAX_ARCHIVES)
+            .map(|_| CachedZip::new(path.clone()))
+            .collect();
+        for zip in &archives {
+            assert_eq!(read(zip, "A.class").as_deref(), Some("data"));
+        }
+        assert_eq!(archives[0].with(|_, fresh| fresh), Some(true));
+        assert_eq!(read(&archives[0], "A.class").as_deref(), Some("data"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

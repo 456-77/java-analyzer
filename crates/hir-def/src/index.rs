@@ -652,11 +652,8 @@ fn has_versioned_copy_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId)
     let class_path = workspace(db).class_path(db);
     let name = id.binary_name(db);
     !class_path.is_jdk_container(container)
-        && versioned_entries(&name).any(|entry| {
-            !class_path
-                .read_resources(&format!("{entry}.class"))
-                .is_empty()
-        })
+        && class_path
+            .has_any_resource(&versioned_entries(&format!("{name}.class")).collect::<Vec<_>>())
 }
 
 /// 类所在的源码文件（二进制类返回 `None`）。

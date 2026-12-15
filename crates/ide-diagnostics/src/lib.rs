@@ -981,12 +981,11 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
         package_exists(db, &i.segments.join("/"))
             || resolve_qualified_class(db, &i.segments).is_some()
     });
-    let graph = hir::module_graph(db);
-    let module_imports_ok = tree
-        .module_imports
-        .iter()
-        .all(|module| graph.get(module).is_some());
-    on_demand_ok && module_imports_ok
+    on_demand_ok
+        && tree
+            .module_imports
+            .iter()
+            .all(|module| hir::module_graph(db).get(module).is_some())
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
@@ -1450,13 +1449,13 @@ fn import_diagnostics(
     // 只有简单名相同而全名不同才报错。
     let mut single_type: FxHashMap<String, String> = FxHashMap::default();
 
-    let graph = hir::module_graph(db);
     let access = module_access::module_access(db, file);
     for import in cu.imports() {
         let Some(name) = import.name() else { continue };
         // 模块导入：模块不存在、或者当前模块没有读取它时报错（类路径上一个模块也没有时说明没找到
         // JDK，不报）；不提示"未使用"
         if import.is_module() {
+            let graph = hir::module_graph(db);
             let module = name.text();
             if graph.get(&module).is_none() && !graph.is_empty() {
                 out.push(Diagnostic {
@@ -1562,6 +1561,7 @@ fn import_diagnostics(
 
         // 命名模块里只能导入读得到、并且导出了的包里的类
         if let Some(access) = &access {
+            let graph = hir::module_graph(db);
             let class_segments = if is_static && !on_demand {
                 &segments[..segments.len() - 1]
             } else {

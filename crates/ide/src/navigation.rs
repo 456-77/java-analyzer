@@ -693,7 +693,12 @@ pub(crate) fn goto_implementation(
     })
 }
 
-pub(crate) fn workspace_symbols(db: &dyn Db, query: &str, limit: usize) -> Vec<NavigationTarget> {
+pub(crate) fn workspace_symbols(
+    db: &dyn Db,
+    query: &str,
+    limit: usize,
+    mut library_limit: usize,
+) -> Vec<NavigationTarget> {
     // 带 `/` 的查询是在找 Web 端点（`/api/users`、`GET /orders`）
     if query.contains('/') {
         return crate::endpoints::search(db, query, limit);
@@ -702,6 +707,18 @@ pub(crate) fn workspace_symbols(db: &dyn Db, query: &str, limit: usize) -> Vec<N
     // 它们的位置要由宿主物化源码或桩代码才知道，宿主只物化排在前面的一部分
     search_symbols(db, query, limit, !query.is_empty())
         .into_iter()
-        .filter_map(|symbol| to_nav(db, &symbol.entry.def))
+        .filter_map(|symbol| {
+            // to_nav 会读取 class 文件并解析签名。用完库位置预算后，只处理有源码的类。
+            if library_limit == 0 {
+                if let Definition::Class(class) = &symbol.entry.def {
+                    hir::class_decl_file(db, *class)?;
+                }
+            }
+            let nav = to_nav(db, &symbol.entry.def)?;
+            if matches!(nav.file, NavFile::Library { .. }) {
+                library_limit = library_limit.checked_sub(1)?;
+            }
+            Some(nav)
+        })
         .collect()
 }

@@ -402,13 +402,11 @@ pub fn library_metadata(db: &dyn Db) -> Arc<ConfigMetadata> {
     let class_path = workspace(db).class_path(db);
     let mut out = ConfigMetadata::default();
     let mut hints = Vec::new();
-    for entry in [
-        format!("META-INF/{METADATA_FILE}"),
-        format!("META-INF/{ADDITIONAL_METADATA_FILE}"),
-    ] {
-        for (_, bytes) in class_path.read_resources(&entry) {
-            parse_metadata_json(&String::from_utf8_lossy(&bytes), &mut out, &mut hints);
-        }
+    for (_, bytes) in class_path.read_resources_many(&[
+        &format!("META-INF/{METADATA_FILE}"),
+        &format!("META-INF/{ADDITIONAL_METADATA_FILE}"),
+    ]) {
+        parse_metadata_json(&String::from_utf8_lossy(&bytes), &mut out, &mut hints);
     }
     apply_hints(&mut out, &hints);
     Arc::new(out)

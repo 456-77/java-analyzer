@@ -216,6 +216,7 @@ name = "classfile"
 version = "0.3.26"
 dependencies = [
  "dirs",
+ "hashlink",
  "memmap2",
  "rayon",
  "rkyv",

@@ -169,13 +169,15 @@ pub struct SymbolEntry {
     pub deprecated: bool,
 }
 
+/// 只保留简单名和类路径摘要下标。命中后再驻留二进制名、分配 ClassId 和构造包名。
 pub struct SymbolIndex {
-    index: NameIndex<SymbolEntry>,
+    class_path: Arc<classfile::ClassPath>,
+    index: NameIndex<u32>,
 }
 
 impl PartialEq for SymbolIndex {
     fn eq(&self, other: &Self) -> bool {
-        self.index.entries == other.index.entries
+        Arc::ptr_eq(&self.class_path, &other.class_path)
     }
 }
 
@@ -190,13 +192,47 @@ impl std::fmt::Debug for SymbolIndex {
 }
 
 impl SymbolIndex {
-    pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &SymbolEntry)> {
-        self.index.search(query, limit)
+    fn entry(&self, db: &dyn Db, idx: u32) -> SymbolEntry {
+        let summary = &self.class_path.summaries()[idx as usize];
+        let kind = if summary.access & access::ANNOTATION != 0 {
+            SymbolKind::Annotation
+        } else if summary.access & access::INTERFACE != 0 {
+            SymbolKind::Interface
+        } else if summary.access & access::ENUM != 0 {
+            SymbolKind::Enum
+        } else {
+            SymbolKind::Class
+        };
+        SymbolEntry {
+            def: Definition::Class(ClassId::from_binary_name(db, &summary.name)),
+            kind,
+            container: container_of(&summary.name),
+            deprecated: false,
+        }
+    }
+
+    pub fn search(
+        &self,
+        db: &dyn Db,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        self.index
+            .search(query, limit)
+            .into_iter()
+            .map(|(score, name, &idx)| (score, name, self.entry(db, idx)))
+            .collect()
     }
 
     /// 名字恰好是 `name` 的全部条目（不截断）。
-    pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a SymbolEntry> + 'a {
-        self.index.exact(name).map(|(_, entry)| entry)
+    pub fn exact<'a>(
+        &'a self,
+        db: &'a dyn Db,
+        name: &'a str,
+    ) -> impl Iterator<Item = SymbolEntry> + 'a {
+        self.index
+            .exact(name)
+            .map(move |(_, &idx)| self.entry(db, idx))
     }
 
     pub fn len(&self) -> usize {
@@ -477,37 +513,21 @@ fn binary_preference(binary_name: &str) -> (bool, u8) {
 #[salsa::tracked]
 pub fn binary_class_index(db: &dyn Db) -> Arc<SymbolIndex> {
     let class_path = workspace(db).class_path(db);
-    let mut summaries: Vec<_> = class_path
-        .summaries()
+    let summaries = class_path.summaries();
+    let mut indices: Vec<u32> = summaries
         .iter()
-        .filter(|s| s.is_public() && !s.is_anonymous_or_local())
+        .enumerate()
+        .filter(|(_, s)| s.is_public() && !s.is_anonymous_or_local())
+        .map(|(idx, _)| idx as u32)
         .collect();
     // 稳定排序：同一档里保持类路径顺序；`NameIndex::build` 按名字排序也是稳定的
-    summaries.sort_by_cached_key(|s| binary_preference(&s.name));
-    let items = summaries
+    indices.sort_by_cached_key(|&idx| binary_preference(&summaries[idx as usize].name));
+    let items = indices
         .into_iter()
-        .map(|summary| {
-            let kind = if summary.access & access::ANNOTATION != 0 {
-                SymbolKind::Annotation
-            } else if summary.access & access::INTERFACE != 0 {
-                SymbolKind::Interface
-            } else if summary.access & access::ENUM != 0 {
-                SymbolKind::Enum
-            } else {
-                SymbolKind::Class
-            };
-            (
-                SmolStr::new(summary.simple_name()),
-                SymbolEntry {
-                    def: Definition::Class(ClassId::from_binary_name(db, &summary.name)),
-                    kind,
-                    container: container_of(&summary.name),
-                    deprecated: false,
-                },
-            )
-        })
+        .map(|idx| (SmolStr::new(summaries[idx as usize].simple_name()), idx))
         .collect();
     Arc::new(SymbolIndex {
+        class_path: class_path.clone(),
         index: NameIndex::build(items),
     })
 }
@@ -526,22 +546,22 @@ pub fn search_symbols(
     limit: usize,
     include_libraries: bool,
 ) -> Vec<Symbol> {
-    let to_symbol = |(score, name, entry): (i32, &SmolStr, &SymbolEntry), bonus: i32| Symbol {
+    let to_symbol = |(score, name, entry): (i32, &SmolStr, SymbolEntry), bonus: i32| Symbol {
         name: name.clone(),
-        entry: entry.clone(),
+        entry,
         score: score + bonus,
     };
     let source = source_symbol_index(db);
     let mut res: Vec<Symbol> = source
         .search(query, limit)
         .into_iter()
-        .map(|(score, name, entry)| to_symbol((score, name, &entry), 5))
+        .map(|hit| to_symbol(hit, 5))
         .collect();
     if include_libraries {
         let binary = binary_class_index(db);
         res.extend(
             binary
-                .search(query, limit)
+                .search(db, query, limit)
                 .into_iter()
                 .map(|hit| to_symbol(hit, 0)),
         );

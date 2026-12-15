@@ -343,12 +343,36 @@ impl ClassPath {
 
     /// 每个容器里名为 `entry` 的资源（按容器顺序），附带容器的磁盘路径。
     pub fn read_resources(&self, entry: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        map_containers(&self.containers, |c| {
-            Some((c.path().to_path_buf(), c.read_resource(entry)?))
-        })
-        .into_iter()
-        .flatten()
-        .collect()
+        self.read_resources_many(&[entry])
+    }
+
+    /// 同一个 jar 只扫一轮，避免按资源名反复遍历类路径时挤掉刚读过的 ZIP 目录。
+    /// 结果顺序和按名字依次调用 `read_resources` 一致（同名时按类路径顺序）。
+    pub fn read_resources_many(&self, entries: &[&str]) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut groups = vec![Vec::new(); entries.len()];
+        for (container, hits) in self
+            .containers
+            .iter()
+            .zip(map_containers(&self.containers, |c| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, entry)| c.read_resource(entry).map(|bytes| (i, bytes)))
+                    .collect::<Vec<_>>()
+            }))
+        {
+            for (i, bytes) in hits {
+                groups[i].push((container.path().to_path_buf(), bytes));
+            }
+        }
+        groups.into_iter().flatten().collect()
+    }
+
+    /// 在每个容器里一次查完所有候选名（例如多版本 jar 的各个版本）。
+    pub fn has_any_resource(&self, entries: &[String]) -> bool {
+        self.containers
+            .iter()
+            .any(|c| entries.iter().any(|entry| c.read_resource(entry).is_some()))
     }
 
     /// 类所在容器对应的磁盘路径（jar 文件等）。
@@ -512,6 +536,30 @@ mod tests {
         assert!(missing.class_names().is_empty());
         assert!(missing.read_class("a/b/C").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_resources_keep_name_then_classpath_order() {
+        let dir = std::env::temp_dir().join(format!("ja-resources-{}", std::process::id()));
+        let mut containers: Vec<Arc<dyn ClassContainer>> = Vec::new();
+        for name in ["one", "two"] {
+            let root = dir.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            for file in ["a", "b"] {
+                std::fs::write(root.join(file), format!("{name}-{file}")).unwrap();
+            }
+            containers.push(Arc::new(DirContainer::new(root)));
+        }
+        let path = ClassPath::build(containers);
+        let entries = path.read_resources_many(&["b", "missing", "a"]);
+        let contents: Vec<_> = entries
+            .iter()
+            .map(|(_, bytes)| std::str::from_utf8(bytes).unwrap())
+            .collect();
+        assert_eq!(contents, ["one-b", "two-b", "one-a", "two-a"]);
+        assert!(path.has_any_resource(&["missing".into(), "b".into()]));
+        assert!(!path.has_any_resource(&["missing".into()]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

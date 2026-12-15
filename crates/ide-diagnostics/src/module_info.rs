@@ -275,13 +275,10 @@ pub(crate) fn declared_package_diagnostics(
     if package.is_empty() {
         return;
     }
-    let graph = hir::module_graph(db);
-    if graph.is_empty() {
-        return;
-    }
-    let Some(access) = ModuleAccess::for_file(db, file, &graph) else {
+    let Some(access) = crate::module_access::module_access(db, file) else {
         return;
     };
+    let graph = hir::module_graph(db);
     let own = access.own();
     for info in graph.iter() {
         if info.name == own || !access.reads(&info.name) {

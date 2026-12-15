@@ -2,7 +2,7 @@
 //!
 //! 缓存键 = 容器路径 + 文件大小 + 修改时间 + 变体 + 格式版本。任何一项变化都会得到不同的
 //! 缓存文件名，旧文件自然失效。读缓存失败（损坏、版本不符）时静默回退到重新索引。
-//! 目前是整体反序列化；以后可以改为 `rkyv::access` 零拷贝访问 mmap。
+//! 从校验过的归档直接构造摘要，避免反序列化成临时的 String 和 Vec。
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -82,19 +82,23 @@ fn read_cache(path: &std::path::Path) -> Option<Vec<ClassSummary>> {
     // rkyv 要求缓冲区按 16 字节对齐，`Vec<u8>` 不保证
     let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
     aligned.extend_from_slice(&bytes);
-    let index = rkyv::from_bytes::<CachedIndex, rancor::Error>(&aligned).ok()?;
-    if index.version != FORMAT_VERSION {
+    let index = rkyv::access::<ArchivedCachedIndex, rancor::Error>(&aligned).ok()?;
+    if index.version.to_native() != FORMAT_VERSION {
         return None;
     }
     Some(
         index
             .classes
-            .into_iter()
+            .iter()
             .map(|c| ClassSummary {
-                name: SmolStr::new(c.name),
-                access: c.access,
-                super_name: c.super_name.map(SmolStr::new),
-                interfaces: c.interfaces.into_iter().map(SmolStr::new).collect(),
+                name: SmolStr::new(c.name.as_str()),
+                access: c.access.to_native(),
+                super_name: c.super_name.as_ref().map(|s| SmolStr::new(s.as_str())),
+                interfaces: c
+                    .interfaces
+                    .iter()
+                    .map(|s| SmolStr::new(s.as_str()))
+                    .collect(),
             })
             .collect(),
     )

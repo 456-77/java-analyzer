@@ -47,7 +47,10 @@ pub use crate::{
         is_compact_source, lower_file, lower_file_with, lower_modifiers, lower_param_type,
         lower_type, param_null_annotation, SourceMap,
     },
-    modules::{module_graph, module_import_candidates, module_imports, ModuleGraph, ModuleInfo},
+    modules::{
+        has_source_modules, module_graph, module_import_candidates, module_imports, ModuleGraph,
+        ModuleInfo,
+    },
     resolver::{
         local_class_declared_later, local_class_owner, lookup_class_in_scope, member_type,
         on_demand_import_candidates, resolve_qualified_class, resolve_qualified_class_from,

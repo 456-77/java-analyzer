@@ -1768,6 +1768,67 @@ fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
     jar.finish().unwrap();
 }
 
+#[test]
+fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
+    use base_db::Db;
+    use std::sync::Arc;
+
+    let source = "class NeedleSource {}";
+    let project = TempProject::new(&[("src/NeedleSource.java", source)]);
+    let library = |package: &str| {
+        let jar = project.path(&format!("{package}.jar"));
+        let name = format!("{package}/Needle");
+        write_jar(
+            &jar,
+            &[
+                (&format!("{name}.class"), class_bytes(&name)),
+                ("lib/Unrelated.class", class_bytes("lib/Unrelated")),
+            ],
+        );
+        Arc::new(classfile::ClassPath::build(vec![Arc::new(
+            classfile::JarContainer::new(jar),
+        )]))
+    };
+    let file = ide::FileChange::at_path(
+        "/src/NeedleSource.java",
+        Arc::from(source),
+        ide::FileKind::Workspace {
+            module: None,
+            root: base_db::SourceRootKind::Main,
+        },
+    );
+    let mut host = ide::AnalysisHost::new();
+    host.apply_change(ide::Change {
+        class_path: Some(library("original")),
+        files: vec![(ide::FileId(0), Some(file))],
+        ..Default::default()
+    });
+    host.analysis().prime_caches().unwrap();
+    assert_eq!(host.raw_database().interner().get("original/Needle"), None);
+    let hits = host
+        .analysis()
+        .workspace_symbols_with_library_limit("Needle", 10, 0)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "NeedleSource");
+    assert_eq!(host.raw_database().interner().get("lib/Unrelated"), None);
+    // 相同的简单名和摘要下标，类路径替换后必须使用新包名。
+    for package in ["original", "replacement"] {
+        if package == "replacement" {
+            host.apply_change(ide::Change {
+                class_path: Some(library(package)),
+                ..Default::default()
+            });
+        }
+        let hits = host.analysis().workspace_symbols("Needle", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        let expected = format!("{package}/Needle");
+        assert!(hits.iter().any(|hit| {
+            matches!(&hit.file, ide::NavFile::Library { class, .. } if class.as_str() == expected)
+        }));
+    }
+}
+
 /// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
 #[test]
 fn goto_implementation_descends_through_library_classes() {

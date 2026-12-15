@@ -78,6 +78,21 @@ impl ModuleGraph {
     }
 }
 
+/// 只查源码声明。普通类路径工程不需要为可见性检查读取每个 jar 的模块描述。
+pub fn has_source_modules(db: &dyn Db) -> bool {
+    has_source_modules_tracked(db, workspace(db))
+}
+
+#[salsa::tracked]
+fn has_source_modules_tracked(db: &dyn Db, _ws: base_db::Workspace) -> bool {
+    crate::index::workspace_class_names(db).iter().any(|chunk| {
+        chunk
+            .files
+            .iter()
+            .any(|(_, _, names)| names.module.is_some())
+    })
+}
+
 pub fn module_graph(db: &dyn Db) -> Arc<ModuleGraph> {
     module_graph_tracked(db, workspace(db))
 }

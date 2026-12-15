@@ -417,6 +417,14 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
 }
 
 fn run_server() -> anyhow::Result<()> {
+    // 索引后工作线程可能直接空闲，等不到下一次分配触发延迟回收。
+    // 缩短 mimalloc 的回收延迟，保留 MIMALLOC_PURGE_DELAY 的显式设置。
+    extern "C" {
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    const PURGE_DELAY: std::ffi::c_int = 15; // mi_option_purge_delay，单位毫秒
+    unsafe { mi_option_set_default(PURGE_DELAY, 1) };
+
     let (connection, io_threads) = Connection::stdio();
     serve(connection)?;
     io_threads.join()?;

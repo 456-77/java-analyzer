@@ -4611,24 +4611,21 @@ mod class_path_reads_in_queries {
         }
     }
 
-    fn check(resources: bool) {
+    fn check(resources: bool, source: &str, expect_reads: bool) {
         let kind = FileKind::Workspace {
             module: None,
             root: SourceRootKind::Main,
         };
         // 有 JDK（minicore）时才做语义诊断
-        let files: Vec<_> = [(
-            "/p/A.java".to_string(),
-            "package p;\nclass A {}\n".to_string(),
-        )]
-        .into_iter()
-        .chain(test_fixture::split_fixture(test_fixture::MINICORE))
-        .enumerate()
-        .map(|(i, (path, text))| {
-            let change = FileChange::at_path(&path, Arc::from(text.as_str()), kind);
-            (FileId(i as u32), Some(change))
-        })
-        .collect();
+        let files: Vec<_> = [("/p/A.java".to_string(), source.to_string())]
+            .into_iter()
+            .chain(test_fixture::split_fixture(test_fixture::MINICORE))
+            .enumerate()
+            .map(|(i, (path, text))| {
+                let change = FileChange::at_path(&path, Arc::from(text.as_str()), kind);
+                (FileId(i as u32), Some(change))
+            })
+            .collect();
         let config_id = FileId(files.len() as u32);
         let pending = Arc::new(Mutex::new(Vec::new()));
         let probe = || {
@@ -4650,7 +4647,7 @@ mod class_path_reads_in_queries {
             }])),
             ..Change::default()
         });
-        // 设置文件的诊断要读 jar 里的元数据，Java 文件的诊断要读模块声明
+        // 设置文件的诊断要读 jar 里的元数据，模块导入要读模块声明
         let file = if resources { config_id } else { FileId(0) };
         let analysis = host.analysis();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -4663,6 +4660,10 @@ mod class_path_reads_in_queries {
                 .unwrap()
         });
         let pending = pending.lock().unwrap();
+        if !expect_reads {
+            assert!(pending.is_empty(), "{pending:?}");
+            return;
+        }
         assert!(pending.len() >= 2, "{pending:?}");
         assert!(
             pending.iter().all(|p| *p == Some(rayon::Yield::Idle)),
@@ -4671,13 +4672,26 @@ mod class_path_reads_in_queries {
     }
 
     #[test]
+    fn plain_java_skips_binary_modules() {
+        check(
+            false,
+            "package p; import java.lang.String; class A { String s; }",
+            false,
+        );
+    }
+
+    #[test]
     fn modules() {
-        check(false);
+        check(
+            false,
+            "package p; import module java.base; class A {}",
+            true,
+        );
     }
 
     #[test]
     fn resources() {
-        check(true);
+        check(true, "package p; class A {}", true);
     }
 }
 
