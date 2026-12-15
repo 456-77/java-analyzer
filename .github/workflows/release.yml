@@ -16,6 +16,9 @@ env:
   # 发布包不带调试信息，保留符号表以便 panic 回溯有函数名
   CARGO_PROFILE_RELEASE_STRIP: debuginfo
   CARGO_PROFILE_RELEASE_DEBUG: "0"
+  # 发布包用 fat LTO + 单 codegen unit：体积小约 10%，只在这里开，日常 release 构建不受影响
+  CARGO_PROFILE_RELEASE_LTO: fat
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
