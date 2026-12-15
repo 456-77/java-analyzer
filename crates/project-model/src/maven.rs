@@ -1377,6 +1377,13 @@ impl Resolver {
         }
 
         eff.groovy_sources |= raw.groovy_sources;
+        // #673: a child's own dependency declaration overrides an inherited one.
+        // Parent declarations were copied above and resolution keeps the first
+        // declaration, so drop parent entries the child redeclares (same
+        // group:artifact:type:classifier) before appending the child's.
+        let local_keys: FxHashSet<_> = raw.deps.iter().map(|dep| dep.managed_key()).collect();
+        eff.raw_deps
+            .retain(|dep| !local_keys.contains(&dep.managed_key()));
         eff.raw_deps.extend(raw.deps.iter().cloned());
         eff.deps = eff
             .raw_deps
@@ -4941,6 +4948,44 @@ The following files have been resolved:\n\
                 artifact: "a".into()
             }
         ));
+    }
+
+    /// #673: a child module must be able to override an inherited dependency (version,
+    /// scope, exclusions). Maven's effective POM uses the child's declaration.
+    #[test]
+    fn child_overrides_inherited_dependency() {
+        let dir = temp_dir("child-dep-override");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1", "");
+        install_version(&repo, "lib", "2", "");
+        write(
+            &dir.join("parent/pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1</version></dependency>\
+             </dependencies></project>",
+        );
+        write(
+            &dir.join("child/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <relativePath>../parent/pom.xml</relativePath></parent><artifactId>child</artifactId>\
+             <dependencies>\
+             <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>2</version>\
+             <scope>runtime</scope></dependency>\
+             </dependencies></project>",
+        );
+        let mut resolver = resolver(repo);
+        let eff = resolver.effective(&dir.join("child/pom.xml"), 0).unwrap();
+        let resolved = resolver.resolve_dependencies(&eff);
+        let libs: Vec<_> = resolved
+            .iter()
+            .filter_map(|dep| match dep {
+                ResolvedDep::Library { name, scope, .. } => Some((name.as_str(), *scope)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(libs, [("g:lib:2", Scope::Runtime)], "{libs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

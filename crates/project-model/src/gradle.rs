@@ -424,15 +424,62 @@ pub fn included_builds(root: &Path) -> Vec<PathBuf> {
     res
 }
 
-/// 所有可能影响工程模型的构建文件（根目录和两层以内的子目录，外加版本目录和被包含构建的构建文件）。
+/// `settings.gradle(.kts)` 里 `include ':mods:a:b'` 引入的子项目目录。Gradle 把
+/// `':mods:a:b'` 映射为 `root/mods/a/b`。只认字面量路径。
+fn included_project_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut res = Vec::new();
+    for name in ["settings.gradle", "settings.gradle.kts"] {
+        let Ok(text) = std::fs::read_to_string(root.join(name)) else {
+            continue;
+        };
+        let mut rest = text.as_str();
+        while let Some(idx) = rest.find("include") {
+            let after = &rest[idx + "include".len()..];
+            // `includeBuild` 由 included_builds 处理，不算子项目
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '(' || c == '\'' || c == '"')
+            {
+                rest = after;
+                continue;
+            }
+            let end = after.find('\n').unwrap_or(after.len());
+            let (stmt, tail) = after.split_at(end);
+            rest = tail;
+            // 一条语句可能有多个字面量：include ':a', ':b'
+            let mut s = stmt;
+            while let Some(q) = s.find(['\'', '"']) {
+                let quote = s[q..].chars().next().unwrap();
+                s = &s[q + quote.len_utf8()..];
+                let Some(e) = s.find(quote) else { break };
+                let lit = &s[..e];
+                s = &s[e + quote.len_utf8()..];
+                let rel = lit.trim_start_matches(':').replace(':', "/");
+                if rel.is_empty() {
+                    continue;
+                }
+                if let Ok(dir) = crate::canonicalize(&root.join(rel)) {
+                    if dir.is_dir() && !res.contains(&dir) {
+                        res.push(dir);
+                    }
+                }
+            }
+        }
+    }
+    res
+}
+
+/// 所有可能影响工程模型的构建文件（根目录和两层以内的子目录，外加 settings 里
+/// `include` 的子项目、版本目录和被包含构建的构建文件）。
 pub fn build_files(root: &Path) -> Vec<PathBuf> {
     let mut out = own_build_files(root);
-    let canonical_root = crate::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    for included in included_builds(root) {
-        // 在根目录里面的已经算过了
-        if !included.starts_with(&canonical_root) {
-            out.extend(own_build_files(&included));
-        }
+    for included in included_builds(root)
+        .into_iter()
+        .chain(included_project_dirs(root))
+    {
+        // root 扫描只到两层：root 内更深的被包含构建/子项目也要单独补扫
+        out.extend(own_build_files(&included));
     }
     out.sort();
     out.dedup();
@@ -1930,6 +1977,37 @@ fi
             "{files:?}"
         );
         assert!(files.contains(&real("tools/gen/build.gradle")), "{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #673: build files deeper than two directories (e.g. `mods/a/b/build.gradle`
+    /// from `include ':mods:a:b'`) and build files of an included build nested inside
+    /// the root must be part of the cache key. Otherwise editing them reloads nothing.
+    #[test]
+    fn deep_build_files_are_cached() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods/a/b")).unwrap();
+        std::fs::create_dir_all(dir.join("platform/lib/deep")).unwrap();
+        std::fs::write(
+            dir.join("settings.gradle"),
+            "rootProject.name = 'app'\ninclude ':mods:a:b'\nincludeBuild 'platform/lib/deep'\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("mods/a/b/build.gradle"), "").unwrap();
+        std::fs::write(dir.join("platform/lib/deep/build.gradle"), "").unwrap();
+
+        let files = build_files(&dir);
+        assert!(
+            files.iter().any(|p| p.ends_with("mods/a/b/build.gradle")),
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|p| p.ends_with("platform/lib/deep/build.gradle")),
+            "{files:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
