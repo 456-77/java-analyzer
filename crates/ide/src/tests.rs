@@ -3800,6 +3800,39 @@ class Main {
 }
 
 #[test]
+fn anonymous_to_lambda_rejects_implicit_this() {
+    for body in [
+        // 匿名类自己（从 Object 继承来）的实例方法
+        "System.out.println(getClass());",
+        "System.out.println(hashCode());",
+        // 函数式接口的默认方法
+        "helper();",
+    ] {
+        let source = format!(
+            "interface Task {{\n    void run();\n    default void helper() {{}}\n}}\nclass Main {{\n    static Task t = new Ta$0sk() {{\n        public void run() {{ {body} }}\n    }};\n}}\n"
+        );
+        let fx = fixture_with_level(&source, 8);
+        assert_eq!(assist(&fx, "anonymous_to_lambda"), None, "{body}");
+    }
+    // 外层类的成员、静态方法：仍然可以
+    let fx = fixture_with_level(
+        "class Main {\n    int count;\n    static void log(Object o) {}\n    void f() {\n        Runnable r = new Run$0nable() {\n            public void run() { log(count); }\n        };\n    }\n}\n",
+        8,
+    );
+    let text = assist(&fx, "anonymous_to_lambda").unwrap();
+    assert!(text.contains("Runnable r = () -> log(count);"), "{text}");
+}
+
+#[test]
+fn method_ref_to_lambda_keeps_array_dimensions() {
+    let source =
+        "interface F { String[][] make(int n); }\nclass Main { F f = String[][]::n$0ew; }\n";
+    let fx = fixture(source);
+    let text = assist(&fx, "method_ref_to_lambda").unwrap();
+    assert!(text.contains("F f = i -> new String[i][];"), "{text}");
+}
+
+#[test]
 fn switch_to_arrow_needs_java_14() {
     let source = r#"
 class Main {

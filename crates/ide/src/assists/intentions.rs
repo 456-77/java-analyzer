@@ -836,10 +836,21 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             return;
         };
         if matches!(ty, ast::Type::ArrayType(_)) {
+            // `String[][]::new` → `new String[n][]`：长度给第一维，其余的维照写在后面
+            let mut element = ty.clone();
+            let mut dims = 0;
+            while let ast::Type::ArrayType(array) = &element {
+                let Some(inner) = array.element() else {
+                    return;
+                };
+                element = inner;
+                dims += 1;
+            }
             format!(
-                "new {}[{}]",
-                ty.syntax().text().to_string().trim_end_matches("[]"),
-                names.join(", ")
+                "new {}[{}]{}",
+                element.syntax().text(),
+                names.join(", "),
+                "[]".repeat(dims - 1)
             )
         } else {
             format!("new {}({})", ty.syntax().text(), names.join(", "))

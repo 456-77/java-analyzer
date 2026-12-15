@@ -1971,6 +1971,40 @@ pub(super) fn anonymous_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if unsupported {
         return;
     }
+    // 不带接收者的实例方法调用、字段访问隐式地用了 `this`：在匿名类里指向匿名类自己继承来的
+    // 成员（`getClass()`、`hashCode()`、接口的默认方法……），换成 lambda 后会改指向外层类，
+    // 静态上下文里还编不过。解析不出来的也不提供。
+    let implicit_this = body
+        .syntax()
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+        .filter(|r| {
+            r.syntax().parent().is_some_and(|p| match p.kind() {
+                SyntaxKind::METHOD_CALL => {
+                    ast::MethodCall::cast(p).is_some_and(|call| call.receiver().is_none())
+                }
+                SyntaxKind::NAME_EXPR => true,
+                _ => false,
+            })
+        })
+        .any(|r| match ctx.sema.classify_name_ref(ctx.file, &r) {
+            Some(Definition::Method(m)) => {
+                !hir::method_flags(db, m).is_some_and(|f| f.is_static())
+                    && hir::is_subtype(db, &ty, &Ty::class(m.class))
+            }
+            Some(Definition::Field(f)) => {
+                !hir::field_flags(db, f).is_some_and(|f| f.is_static())
+                    && hir::is_subtype(db, &ty, &Ty::class(f.class))
+            }
+            Some(_) => false,
+            None => r
+                .syntax()
+                .parent()
+                .is_some_and(|p| p.kind() == SyntaxKind::METHOD_CALL),
+        });
+    if implicit_this {
+        return;
+    }
     let params: Vec<String> = method
         .param_list()
         .map(|l| {
