@@ -15,6 +15,7 @@ use crate::{
     hover::HoverResult,
     navigation::{to_nav, NavigationTarget},
     references::{AccessKind, ReferenceItem, UsageKind},
+    spring_config::workspace_property_uses,
     RangeInfo,
 };
 
@@ -203,10 +204,15 @@ pub(crate) fn find_all_refs(
         .into_iter()
         .find(|p| p.key_range.contains_inclusive(offset))?;
     let mut sees_resource: rustc_hash::FxHashMap<Option<ModuleId>, bool> = Default::default();
+    let wanted = spring::canonical(&property.key);
     let mut res = Vec::new();
-    for (file_id, file) in base_db::workspace(db).files(db).workspace_files() {
-        db.unwind_if_revision_cancelled();
-        let module = match base_db::file_entry(db, file_id).map(|e| e.kind) {
+    // 工作区里读配置键的位置已经按文件收集过（Spring 配置关联也用它）：这里只按
+    // 键和模块可见性筛选，不要再解析、检查一遍每个 Java 文件。
+    for site in workspace_property_uses(db)
+        .iter()
+        .filter(|site| spring::canonical(&site.key) == wanted)
+    {
+        let module = match base_db::file_entry(db, site.file_id).map(|e| e.kind) {
             Some(base_db::FileKind::Workspace { module, .. }) => module,
             _ => continue,
         };
@@ -218,18 +224,14 @@ pub(crate) fn find_all_refs(
         if !visible {
             continue;
         }
-        res.extend(
-            spring::property_references_in_file(db, file, &property.key)
-                .into_iter()
-                .map(|range| ReferenceItem {
-                    file_id,
-                    range,
-                    access: AccessKind::Read,
-                    kind: UsageKind::Unknown,
-                    is_write: false,
-                    is_declaration: false,
-                }),
-        );
+        res.push(ReferenceItem {
+            file_id: site.file_id,
+            range: site.range,
+            access: AccessKind::Read,
+            kind: UsageKind::Unknown,
+            is_write: false,
+            is_declaration: false,
+        });
     }
     if include_declaration {
         res.push(ReferenceItem {

@@ -2,7 +2,7 @@
 
 use base_db::{workspace, Db};
 use hir::{
-    class_data, direct_supers, source_class_index, BodyId, ClassId, ClassKind, Definition,
+    class_data, direct_supers, source_direct_subtypes, BodyId, ClassId, ClassKind, Definition,
     MethodId, Modifiers, Resolution, Semantics,
 };
 use ide_db::search::find_references;
@@ -196,12 +196,11 @@ pub(crate) fn subtypes(db: &dyn Db, key: &DefKey) -> Vec<NavigationTarget> {
     };
     let mut res = Vec::new();
 
-    let index = source_class_index(db);
-    for (binary_name, file, _) in index.iter_all() {
-        let candidate = hir::class_in_file(db, file, binary_name);
+    // 复用"父类型 → 直接子类型"索引，不要为一次请求遍历工作区里的每个类。
+    for candidate in source_direct_subtypes(db).get(&class).into_iter().flatten() {
         // 局部类和匿名类也列出（匿名类用 `new X() {…}` 当名字）
-        if candidate != class && direct_supers(db, candidate).contains(&class) {
-            res.extend(to_nav(db, &Definition::Class(candidate)));
+        if *candidate != class {
+            res.extend(to_nav(db, &Definition::Class(*candidate)));
         }
     }
     res.extend(crate::navigation::diamond_anonymous_navs(db, class, true));

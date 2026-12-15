@@ -218,9 +218,16 @@ pub(crate) fn inlay_hints(
         if count.is_multiple_of(1024) {
             db.unwind_if_revision_cancelled();
         }
-        if range.is_some_and(|r| r.intersect(node.text_range()).is_none()) {
-            preorder.skip_subtree();
-            continue;
+        if let Some(range) = range {
+            let span = node.text_range();
+            // 越过后面的兄弟节点就不会再和范围相交
+            if span.start() > range.end() {
+                break;
+            }
+            if span.end() < range.start() {
+                preorder.skip_subtree();
+                continue;
+            }
         }
         match node.kind() {
             SyntaxKind::LOCAL_VAR_DECL => {

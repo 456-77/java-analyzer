@@ -4,7 +4,7 @@
 
 use hir::{class_data, ClassId, Definition, LocalDef, LocalKind, Ty};
 use ide_db::{
-    search::{find_references, references_in_file, Reference},
+    search::{find_references, has_reference_in_file, references_in_file, Reference},
     TextEdit,
 };
 use syntax::{
@@ -889,7 +889,7 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         return;
     };
     let param_name = name.text().to_string();
-    if !references_in_file(db, ctx.file, &Definition::Local(local), &param_name).is_empty() {
+    if has_reference_in_file(db, ctx.file, &Definition::Local(local), &param_name) {
         return;
     }
 

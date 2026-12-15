@@ -305,7 +305,7 @@ pub(crate) fn complete_dot(
             instance_members(acc, ctx, &local.ty, method_ref);
             return Some(local.ty);
         }
-        for class in ctx.enclosing_classes() {
+        for &class in ctx.enclosing_classes() {
             if let Some(field) = lookup_field(db, &this_ty(db, class), name) {
                 instance_members(acc, ctx, &field.ty, method_ref);
                 return Some(field.ty);
@@ -506,7 +506,7 @@ pub(crate) fn types_in_scope(
                 }
             }
         }
-        for class in ctx.enclosing_classes() {
+        for &class in ctx.enclosing_classes() {
             if let Some(data) = class_data(db, class) {
                 add_params(data.type_params.iter().map(|p| p.name.clone()).collect());
             }
@@ -525,7 +525,7 @@ pub(crate) fn types_in_scope(
     }
 
     // 外层类及其父类的成员类型
-    for class in ctx.enclosing_classes() {
+    for &class in ctx.enclosing_classes() {
         let anonymous = class_data(db, class)
             .is_some_and(|data| data.flags.contains(hir::Modifiers::ANONYMOUS));
         if !anonymous {
@@ -870,7 +870,7 @@ pub(crate) fn complete_expr(
         );
     }
 
-    for (depth, class) in ctx.enclosing_classes().into_iter().enumerate() {
+    for (depth, &class) in ctx.enclosing_classes().iter().enumerate() {
         // 静态上下文说的是体所属的具名类；它里面的局部类 / 匿名类有自己的实例
         let filter = MemberFilter::Unqualified {
             static_only: Some(class) == ctx.enclosing_class && ctx.in_static_context,

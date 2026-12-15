@@ -208,6 +208,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) original_root: SyntaxNode,
     /// 可见性检查共用的包名，不随候选类型改变。
     pub(crate) package: std::cell::OnceCell<String>,
+    /// 由内到外的各层类，按请求缓存：类型位置的每个候选都会用到。
+    enclosing_classes: std::cell::OnceCell<Vec<ClassId>>,
     /// 光标前已经输入的标识符部分
     pub(crate) prefix: String,
     /// `prefix` 在原文里的范围
@@ -393,6 +395,7 @@ impl<'a> CompletionContext<'a> {
             offset,
             original_root,
             package: std::cell::OnceCell::new(),
+            enclosing_classes: std::cell::OnceCell::new(),
             prefix,
             source_range,
             kind: ContextKind::Expr {
@@ -995,21 +998,23 @@ impl<'a> CompletionContext<'a> {
     }
 
     /// 由内到外的各层类（光标在局部类 / 匿名类里时从它们开始）。
-    pub(crate) fn enclosing_classes(&self) -> Vec<ClassId> {
-        let mut res = Vec::new();
-        // 局部类 / 匿名类的外层链最终也到具名类
-        // 在局部类的声明头里（`class L implements Consumer<|>`）时从这个局部类开始
-        let mut current = self
-            .local_classes
-            .first()
-            .copied()
-            .or(self.scope.class.filter(|_| self.scope.in_class_header))
-            .or(self.enclosing_class);
-        while let Some(class) = current {
-            res.push(class);
-            current = hir::outer_class(self.db, class);
-        }
-        res
+    pub(crate) fn enclosing_classes(&self) -> &[ClassId] {
+        self.enclosing_classes.get_or_init(|| {
+            let mut res = Vec::new();
+            // 局部类 / 匿名类的外层链最终也到具名类
+            // 在局部类的声明头里（`class L implements Consumer<|>`）时从这个局部类开始
+            let mut current = self
+                .local_classes
+                .first()
+                .copied()
+                .or(self.scope.class.filter(|_| self.scope.in_class_header))
+                .or(self.enclosing_class);
+            while let Some(class) = current {
+                res.push(class);
+                current = hir::outer_class(self.db, class);
+            }
+            res
+        })
     }
 }
 

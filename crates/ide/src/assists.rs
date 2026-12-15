@@ -400,7 +400,7 @@ fn organize_imports(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(first), Some(last)) = (imports.first(), imports.last()) else {
         return;
     };
-    let used = ide_diagnostics::used_identifiers(&cu);
+    let used = ide_diagnostics::used_identifiers_in_file(ctx.db, ctx.file);
 
     let mut modules: Vec<String> = Vec::new();
     let mut entries: Vec<(String, bool, String)> = Vec::new();

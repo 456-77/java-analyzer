@@ -189,7 +189,7 @@ pub(crate) fn javadoc_declared_throws(acc: &mut Completions, ctx: &CompletionCon
 /// 文档引用里 `#` 前面的类型：为空时是被注释的类自己，再往外层类找（和解析文档引用时一样）。
 fn referenced_classes(ctx: &CompletionContext<'_>, ty: &[SmolStr]) -> Vec<ClassId> {
     if ty.is_empty() {
-        ctx.enclosing_classes()
+        ctx.enclosing_classes().to_vec()
     } else {
         match resolve_type_path(ctx.db, &ctx.scope, ty) {
             Some(TypeNs::Class(class)) => vec![class],

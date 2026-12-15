@@ -405,7 +405,7 @@ fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>> 
 
 /// 工作区 Java 源码里引用配置键的全部位置。
 #[salsa::tracked]
-fn workspace_property_uses(db: &dyn Db) -> Arc<Vec<ConfigUseSite>> {
+pub(crate) fn workspace_property_uses(db: &dyn Db) -> Arc<Vec<ConfigUseSite>> {
     let files = workspace(db).files(db);
     let mut out = Vec::new();
     for (_, file) in files.workspace_files() {

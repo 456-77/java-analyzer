@@ -990,6 +990,31 @@ class Dot extends Circle {}
 }
 
 #[test]
+fn type_hierarchy_subtypes_reuses_the_direct_subtype_index() {
+    let fx = fixture(
+        r#"
+interface Sha$0pe {}
+class Circle implements Shape {}
+class Square implements Shape {}
+class Unrelated {}
+"#,
+    );
+    let items = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
+    let key = items[0].key.clone().unwrap();
+    // 先建好索引；之后的子类型请求不应再逐个类查父类型。
+    let _ = hir::source_direct_subtypes(&fx.db);
+    let (subs, executions) =
+        ide_db::record_executions(&fx.db, || hierarchy::subtypes(&fx.db, &key));
+    let names: Vec<_> = subs.into_iter().map(|n| n.name.to_string()).collect();
+    assert_eq!(names, ["Circle", "Square"]);
+    assert_eq!(
+        executions.count("direct_supers_query_tracked"),
+        0,
+        "{executions:?}"
+    );
+}
+
+#[test]
 fn type_hierarchy_lists_local_and_anonymous_subtypes() {
     let fx = fixture(
         r#"

@@ -1425,6 +1425,14 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     used
 }
 
+/// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
+/// 在同一次编辑上共用一次遍历。
+#[salsa::tracked(lru = 64)]
+pub fn used_identifiers_in_file(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
+    let cu = base_db::parse(db, file).tree();
+    Arc::new(used_identifiers(&cu))
+}
+
 fn import_diagnostics(
     db: &dyn Db,
     file: SourceFile,
@@ -1432,7 +1440,7 @@ fn import_diagnostics(
     out: &mut Vec<Diagnostic>,
 ) {
     let cu = base_db::parse(db, file).tree();
-    let used = used_identifiers(&cu);
+    let used = used_identifiers_in_file(db, file);
     let mut seen: FxHashSet<(bool, bool, String)> = FxHashSet::default();
     // JLS 7.5.1：单类型 import 的简单名不能和本编译单元的顶层类型重名。
     let top_level: FxHashSet<String> = cu
