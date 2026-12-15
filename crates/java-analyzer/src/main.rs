@@ -367,14 +367,15 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 },
             ),
         ),
-        diagnostic_provider: Some(lsp::DiagnosticServerCapabilities::Options(
-            lsp::DiagnosticOptions {
+        // 推送模式下不声明，免得客户端既拉取又收到推送，同一处诊断显示两遍
+        diagnostic_provider: config.pull_diagnostics.then(|| {
+            lsp::DiagnosticServerCapabilities::Options(lsp::DiagnosticOptions {
                 identifier: Some("java-analyzer".to_owned()),
                 inter_file_dependencies: true,
                 workspace_diagnostics: true,
                 work_done_progress_options: Default::default(),
-            },
-        )),
+            })
+        }),
         // 扩展请求：客户端据此探测服务器支持哪些（见 docs/editors.md）
         experimental: Some(serde_json::Value::Object(
             [

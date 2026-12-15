@@ -225,7 +225,10 @@ impl Config {
             snippets: completion_item
                 .and_then(|c| c.snippet_support)
                 .unwrap_or(false),
-            pull_diagnostics: text_document.is_some_and(|td| td.diagnostic.is_some()),
+            // 拉取模式要靠 `workspace/diagnostic/refresh` 通知客户端重新拉（导入完成、别的文件改了
+            // 影响到这个文件）。客户端不支持时用推送：否则编辑之后它可能一直显示旧的诊断
+            pull_diagnostics: text_document.is_some_and(|td| td.diagnostic.is_some())
+                && diagnostic_refresh_support(raw_caps),
             work_done_progress: caps
                 .window
                 .as_ref()
@@ -443,5 +446,23 @@ mod tests {
         let caps = json!({ "workspace": { "diagnostics": { "refreshSupport": false } } });
         assert!(!config(caps).diagnostic_refresh);
         assert!(!config(json!({})).diagnostic_refresh);
+    }
+
+    /// 客户端声明了拉取诊断、却不支持 `workspace/diagnostic/refresh` 时，服务器推送诊断：
+    /// 它没法得知其它文件的修改让这个文件的诊断变了（#704）。
+    #[test]
+    fn pull_diagnostics_need_refresh_support() {
+        let caps = json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "diagnostics": { "refreshSupport": true } },
+        });
+        assert!(config(caps).pull_diagnostics);
+        let caps = json!({ "textDocument": { "diagnostic": {} } });
+        assert!(!config(caps).pull_diagnostics);
+        let caps = json!({
+            "textDocument": { "diagnostic": {} },
+            "workspace": { "diagnostics": { "refreshSupport": false } },
+        });
+        assert!(!config(caps).pull_diagnostics);
     }
 }
