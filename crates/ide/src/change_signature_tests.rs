@@ -574,6 +574,65 @@ class Shape {
     assert!(text.contains("@param round"), "{text}");
 }
 
+/// Renaming a parameter onto a name that a local in the method body already uses is
+/// refused: a method-scope local would be a redeclaration, and a rewritten use of the
+/// parameter after a nested-block local or inside a lambda with an equal parameter
+/// name would re-bind. The same rename is applied when nothing re-binds.
+#[test]
+fn dialog_edit_refuses_parameter_names_that_collide_with_body_locals() {
+    let request = |name: &str| crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: String::new(),
+        return_type: "void".to_owned(),
+        method_name: "f".to_owned(),
+        parameters: vec![crate::ChangeSignatureParameterEdit {
+            name: name.to_owned(),
+            ty: "int".to_owned(),
+            default_value: None,
+        }],
+        exceptions: Vec::new(),
+    };
+    // A method-scope local with the new name is a redeclaration after the edit
+    let fx = fixture(
+        "class Main {\n    void f$0(int a) {\n        int b = 2;\n        System.out.println(a);\n    }\n}\n",
+    );
+    let mut req = request("b");
+    let err = dialog_edit(&fx, &mut req).expect_err("method-scope local collision");
+    assert!(err.contains('b'), "{err}");
+
+    // The same redeclaration even when the parameter itself is never used in the body
+    let fx = fixture("class Main {\n    void f$0(int a) {\n        int b = 2;\n        System.out.println(\"ok\");\n    }\n}\n");
+    let mut req = request("b");
+    let err = dialog_edit(&fx, &mut req).expect_err("unused parameter over a method-scope local");
+    assert!(err.contains('b'), "{err}");
+
+    // The renamed parameter is used after a same-name local in a nested block
+    let fx = fixture(
+        "class Main {\n    void f$0(int a) {\n        { int b = 2; System.out.println(a); }\n    }\n}\n",
+    );
+    let mut req = request("b");
+    let err = dialog_edit(&fx, &mut req).expect_err("use after a nested-block local");
+    assert!(err.contains('b'), "{err}");
+
+    // The renamed parameter is used inside a lambda with an equal parameter name
+    let fx = fixture(
+        "class Main {\n    void f$0(int a) {\n        java.util.function.IntUnaryOperator op = b -> a + 1;\n    }\n}\n",
+    );
+    let mut req = request("b");
+    let err = dialog_edit(&fx, &mut req).expect_err("use inside a lambda with an equal parameter");
+    assert!(err.contains('b'), "{err}");
+
+    // No use of the renamed parameter inside the equal-name local's scope: legal shadowing
+    let fx = fixture(
+        "class Main {\n    void f$0(int a) {\n        { int b = 2; }\n        System.out.println(a);\n    }\n}\n",
+    );
+    let mut req = request("b");
+    let files = dialog_edit(&fx, &mut req).unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(text.contains("void f(int b) {"), "{text}");
+    assert!(text.contains("System.out.println(b);"), "{text}");
+}
+
 #[test]
 fn dialog_edit_widens_overrides_and_updates_throws() {
     let fx = fixture(

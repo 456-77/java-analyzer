@@ -1634,6 +1634,47 @@ fn rename_record_component_rejects_conflict_in_canonical_constructor() {
     }
 }
 
+/// A new name that collides with an existing zero-parameter method whose return
+/// type differs from the component makes the implicit accessor invalid: refuse.
+/// An explicit accessor with the same return type as the component stays legal: rename.
+#[test]
+fn rename_record_component_rejects_incompatible_accessor() {
+    let fx = fixture("record Point(int $0x) {\n    String y() { return \"\"; }\n}\n");
+    let err = crate::rename::rename(&fx.db, position(&fx), "y")
+        .expect_err("conflict with an existing accessor");
+    assert!(err.contains("y"), "{err}");
+
+    let fx = fixture("record Point(int $0x) {\n    int y() { return 1; }\n}\n");
+    let change = crate::rename::rename(&fx.db, position(&fx), "y").unwrap();
+    let text = &apply_change(&fx, &change)[0].1;
+    assert!(text.contains("record Point(int y)"), "{text}");
+}
+
+/// Renaming a type parameter to a name already present in the same parameter list
+/// is refused; renaming to a free name still works.
+#[test]
+fn rename_type_param_rejects_duplicate_in_the_same_list() {
+    let fx = fixture("class C<T, $0U> { U field; }\n");
+    let err =
+        crate::rename::rename(&fx.db, position(&fx), "T").expect_err("duplicate type parameter");
+    assert!(err.contains("T"), "{err}");
+
+    let fx = fixture("class C<T, $0U> { U field; }\n");
+    let change = crate::rename::rename(&fx.db, position(&fx), "V").unwrap();
+    let text = &apply_change(&fx, &change)[0].1;
+    assert!(text.contains("class C<T, V>"), "{text}");
+    assert!(text.contains("V field;"), "{text}");
+}
+
+/// A duplicate inside a method's own type-parameter list is refused as well.
+#[test]
+fn rename_method_type_param_rejects_duplicate_in_the_same_list() {
+    let fx = fixture("class C {\n    <T, $0U> void f(U u) { System.out.println(u); }\n}\n");
+    let err =
+        crate::rename::rename(&fx.db, position(&fx), "T").expect_err("duplicate type parameter");
+    assert!(err.contains("T"), "{err}");
+}
+
 /// 构造器里局部类、匿名类的方法形参和新名字同名，但类体里没用到被改名的组件：是合法的遮蔽，
 /// 照常改名（局部类自己的 `px` 不动）；类体里用到了组件（改名后会被捕获）、或者 lambda 形参
 /// 同名（同一个作用域）时拒绝。

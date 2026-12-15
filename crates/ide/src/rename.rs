@@ -537,6 +537,43 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                     "The class already has a field named `{new_name}`"
                 ));
             }
+            // Renaming a record component introduces an implicit accessor `new_name()`:
+            // an existing zero-parameter method with the same name and a different return
+            // type makes that accessor invalid. An explicit accessor with the component's
+            // exact type matches the implicit declaration and stays legal.
+            if let Some(data) = class_data(db, field.class) {
+                let is_component = data.kind == ClassKind::Record
+                    && data
+                        .fields
+                        .get(field.idx as usize)
+                        .is_some_and(|f| !f.flags.is_static());
+                if is_component {
+                    let component_ty = hir::field_ty(db, *field);
+                    let mut clash = false;
+                    for (idx, m) in data.methods_named(new_name) {
+                        if m.is_constructor || !m.params.is_empty() {
+                            continue;
+                        }
+                        let sig = method_sig(
+                            db,
+                            MethodId {
+                                class: field.class,
+                                idx,
+                            },
+                        );
+                        if sig.ret != component_ty {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    if clash {
+                        return Err(base_db::tr!(
+                            "记录里已经有返回类型不同的空参方法 `{new_name}`，改名后隐式访问器会变成非法声明",
+                            "The record already has a `{new_name}` method with a different return type; the implicit accessor would become invalid"
+                        ));
+                    }
+                }
+            }
         }
         Definition::Class(class) => {
             let binary_name = class.binary_name(db);
@@ -587,7 +624,34 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                 }
             }
         }
-        Definition::TypeParam(_) | Definition::Package(_) => {}
+        Definition::TypeParam(param) => {
+            // Names inside one type-parameter list must stay unique
+            let duplicated = match param.owner {
+                hir::GenericOwner::Class(class) => class_data(db, class).is_some_and(|d| {
+                    d.type_params
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, tp)| idx != param.idx as usize && tp.name == new_name)
+                }),
+                hir::GenericOwner::Method(method) => {
+                    class_data(db, method.class).is_some_and(|d| {
+                        d.methods.get(method.idx as usize).is_some_and(|m| {
+                            m.type_params
+                                .iter()
+                                .enumerate()
+                                .any(|(idx, tp)| idx != param.idx as usize && tp.name == new_name)
+                        })
+                    })
+                }
+            };
+            if duplicated {
+                return Err(base_db::tr!(
+                    "同一个泛型参数表里已经有 `{new_name}`",
+                    "A type parameter `{new_name}` already exists in the same parameter list"
+                ));
+            }
+        }
+        Definition::Package(_) => {}
     }
     Ok(())
 }

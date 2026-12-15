@@ -26,7 +26,7 @@
 use base_db::{Db, SourceFile};
 use hir::{
     class_data, infer, is_assignable, method_sig, ClassId, ClassKind, Definition, LocalData,
-    LocalKind, MethodId, Semantics, Ty, Visibility,
+    LocalKind, MethodId, Resolution, Semantics, Ty, Visibility,
 };
 use ide_db::TextEdit;
 use rustc_hash::FxHashSet;
@@ -920,6 +920,92 @@ fn request_param_decl(param: &ChangeSignatureParameterEdit) -> Result<String, St
     ))
 }
 
+/// The requested parameter name meets an equal-name local symbol in the method body:
+/// a local in the body's outermost block becomes a redeclaration, and a use of the
+/// renamed parameter after a same-name local in a nested block, inside a local class
+/// body, or inside a lambda with an equal parameter name would re-bind after the edit.
+/// Returns the conflicting name; `None` when the rename is safe.
+fn body_local_conflict(
+    db: &dyn Db,
+    file: SourceFile,
+    decl: &SyntaxNode,
+    old: &Sig,
+    name: &str,
+    index: usize,
+) -> Option<String> {
+    // The name is unchanged, or the parameter is new (added in the dialog): the dialog
+    // already rejects duplicated parameter names
+    if old.params.get(index).is_some_and(|p| p.name == name) {
+        return None;
+    }
+    let sema = Semantics::new(db);
+    let body = sema.body_of(file, decl)?;
+    let result = infer(db, body);
+    let root = base_db::parse(db, file).syntax_node();
+    let body_block = decl
+        .children()
+        .find(|n| n.kind() == SyntaxKind::BLOCK)?
+        .text_range();
+    let pid = old
+        .params
+        .get(index)
+        .and_then(|p| p.node.name())
+        .and_then(|name| result.local_at_decl(name.syntax().text_range()));
+    let uses: Vec<TextRange> = match pid {
+        Some(pid) => result
+            .resolutions()
+            .filter(|(_, r)| matches!(r, Resolution::Local(id) if *id == pid))
+            .map(|(range, _)| range)
+            .collect(),
+        None => Vec::new(),
+    };
+    // The scope the equal-name symbol belongs to, so that a legal shadow in a nested
+    // construct is not refused when nothing re-binds
+    let scope_of = |local: &LocalData| {
+        let kind = match local.kind {
+            LocalKind::CatchParam => SyntaxKind::CATCH_CLAUSE,
+            LocalKind::Resource => SyntaxKind::TRY_STMT,
+            LocalKind::ForeachVar => SyntaxKind::FOREACH_STMT,
+            LocalKind::LambdaParam => SyntaxKind::LAMBDA_EXPR,
+            LocalKind::LocalClassField => SyntaxKind::CLASS_BODY,
+            _ => SyntaxKind::BLOCK,
+        };
+        root.covering_element(local.decl_range)
+            .ancestors()
+            .find(|n| n.kind() == kind)
+    };
+    for (lid, local) in result.locals().iter().enumerate() {
+        if local.name != name || local.kind == LocalKind::Param || pid == Some(lid as u32) {
+            continue;
+        }
+        let Some(scope) = scope_of(local) else {
+            continue;
+        };
+        let range = scope.text_range();
+        let rebinds = |use_range: &TextRange| {
+            if !range.contains_range(*use_range) {
+                return false;
+            }
+            match scope.kind() {
+                // In scope for the whole construct from its declaration
+                SyntaxKind::LAMBDA_EXPR
+                | SyntaxKind::CLASS_BODY
+                | SyntaxKind::TRY_STMT
+                | SyntaxKind::CATCH_CLAUSE
+                | SyntaxKind::FOREACH_STMT => true,
+                // A block local hides the parameter only from its declaration on
+                _ => use_range.start() >= local.decl_range.end(),
+            }
+        };
+        // A local in the body's outermost block is a plain redeclaration
+        let definite = scope.kind() == SyntaxKind::BLOCK && range == body_block;
+        if definite || uses.iter().any(rebinds) {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
 /// `java-analyzer/changeSignature` 的底层查询：用当前文本和对话框的签名重新计算。
 pub(crate) fn change_signature_edit(
     db: &dyn Db,
@@ -950,12 +1036,21 @@ pub(crate) fn change_signature_edit(
     }
     let mut seen = FxHashSet::default();
     let mut params = Vec::with_capacity(request.parameters.len());
-    for param in &request.parameters {
+    for (index, param) in request.parameters.iter().enumerate() {
         if !seen.insert(param.name.as_str()) {
             return Err(base_db::tr!(
                 "形参名 `{}` 重复",
                 "The parameter name `{}` is duplicated",
                 param.name
+            ));
+        }
+        if let Some(conflict) =
+            body_local_conflict(db, file, &decl, &old, param.name.as_str(), index)
+        {
+            return Err(base_db::tr!(
+                "形参 `{}` 与方法体里的局部符号重名：改签名后会重声明或重绑定",
+                "The parameter name `{}` is already used by a local symbol in the method body; the new signature would redeclare or re-bind it",
+                conflict
             ));
         }
         params.push(request_param_decl(param)?);
