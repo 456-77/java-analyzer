@@ -139,9 +139,12 @@ set `preview = true`.
   drop changing/SNAPSHOT dependencies (or the rest of a subproject's class path). A source set
   left with an empty class path and unresolved dependencies is reported as a warning.
   The cached model is reused when the build files are unchanged.
-  - When an older wrapper cannot run on the JDK from `JAVA_HOME` or `java` on `PATH`, the
-    importer tries the newest installed JDK that can run it. Gradle handles
-    `org.gradle.java.home` from project or user `gradle.properties` itself.
+  - Gradle runs on the JDK set with `jdkHome` or `[jdk] home` when one is configured and
+    can run the wrapper's Gradle version; otherwise on the JDK from `JAVA_HOME` or `java` on
+    `PATH`. When an older wrapper cannot run on that JDK, the importer tries the newest
+    installed JDK that can run it. Gradle handles `org.gradle.java.home` from project or user
+    `gradle.properties` itself. An import error names the JDK that ran Gradle and, when the
+    wrapper failed to download its distribution, the distribution URL.
   - Projects from `includeBuild(...)` are imported as modules. Dependencies with substituted
     coordinates point to those modules' sources, and changes to included build files trigger
     a reimport.

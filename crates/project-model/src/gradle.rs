@@ -545,8 +545,12 @@ fn cache_dir() -> Option<PathBuf> {
 
 /// 运行 Gradle 导出模型，返回 JSON 文本（各工程的模型组成的数组）。`discovered` 是导入时找到的
 /// JDK（显式配置 → `JAVA_HOME` → 装着的最高版本），环境里找不到 `java` 时用它运行 Gradle。
-fn run_gradle(root: &Path, discovered: Option<&JdkInfo>) -> Result<String, String> {
-    let java_home = gradle_java_home(root, discovered);
+fn run_gradle(
+    root: &Path,
+    discovered: Option<&JdkInfo>,
+    configured: bool,
+) -> Result<String, String> {
+    let java_home = gradle_java_home(root, discovered, configured);
     let java_home = java_home.as_deref();
     let launcher = launcher(root, java_home)?;
 
@@ -785,12 +789,24 @@ fn gradle_on_path() -> Option<PathBuf> {
     })
 }
 
+/// wrapper 配置里的 `distributionUrl`（去掉属性文件对 `:` 的转义）。
+fn wrapper_distribution_url(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(WRAPPER_PROPERTIES)).ok()?;
+    let value = text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("distributionUrl")?;
+        Some(
+            rest.trim_start()
+                .strip_prefix(['=', ':'])?
+                .trim()
+                .to_owned(),
+        )
+    })?;
+    Some(value.replace("\\:", ":").replace("\\=", "="))
+}
+
 /// wrapper 指定的 Gradle 版本：`distributionUrl` 里 `gradle-6.9.4-bin.zip` 的 (主, 次) 版本号。
 fn wrapper_gradle_version(root: &Path) -> Option<(u32, u32)> {
-    let text = std::fs::read_to_string(root.join(WRAPPER_PROPERTIES)).ok()?;
-    let url = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("distributionUrl"))?;
+    let url = wrapper_distribution_url(root)?;
     let name = url.rsplit(['/', '\\']).next()?;
     let version = name.strip_prefix("gradle-")?.split('-').next()?;
     let mut parts = version.split('.');
@@ -836,30 +852,52 @@ fn max_java_for_gradle(version: (u32, u32)) -> Option<u32> {
 
 /// 运行 Gradle 用的 `JAVA_HOME`，`None` 表示沿用环境里的，见 [`pick_java_home`]。工程或用户的
 /// `gradle.properties` 用 `org.gradle.java.home` 指定了 JDK 时 Gradle 自己会换，不按版本换。
-fn gradle_java_home(root: &Path, discovered: Option<&JdkInfo>) -> Option<PathBuf> {
+fn gradle_java_home(
+    root: &Path,
+    discovered: Option<&JdkInfo>,
+    configured: bool,
+) -> Option<PathBuf> {
     let env = crate::jdk::env_has_java().then(crate::jdk::default_jdk);
+    let version = wrapper_gradle_version(root);
     let max = if java_home_pinned(root) {
         None
     } else {
-        wrapper_gradle_version(root).and_then(max_java_for_gradle)
+        version.and_then(max_java_for_gradle)
     };
-    pick_java_home(env, discovered, max, crate::jdk::jdk_at_most)
+    // 配置的 JDK 太旧、跑不了 wrapper 的 Gradle 时不用它（Gradle 9 起要 Java 17）
+    let min = version.map_or(8, min_java_for_gradle);
+    let configured = configured && discovered.is_some_and(|jdk| jdk.version >= min);
+    pick_java_home(env, discovered, configured, max, crate::jdk::jdk_at_most)
+}
+
+/// 这个版本的 Gradle 至少要运行在哪个 Java 版本上。
+fn min_java_for_gradle(version: (u32, u32)) -> u32 {
+    if version >= (9, 0) {
+        17
+    } else {
+        8
+    }
 }
 
 /// - `env`：环境里的 `java`（`JAVA_HOME`，没有设置时 `PATH` 上的 `java`）对应的 JDK；`None` 表示
 ///   环境里没有 `java`，`Some(None)` 表示有但认不出来；
 /// - `discovered`：导入时找到的 JDK；
+/// - `configured`：`discovered` 是显式配置的，而且能运行 wrapper 的 Gradle；
 /// - `max`：wrapper 的 Gradle 能运行在其上的最高 Java 版本。
 ///
-/// 默认用环境里的 JDK，环境里没有时用 `discovered`（否则启动脚本找不到 `java`，必然失败）；默认的
-/// JDK 太新、Gradle 跑不了时，换成 `older` 找到的、它能运行的 JDK。
+/// 显式配置了 JDK 时用它：编辑器通常把工程的 JDK 传过来，环境里的 `JAVA_HOME` 可能是另一个旧 JDK，
+/// 信任库里没有公司仓库或代理的证书（#687）。否则默认用环境里的 JDK，环境里没有时用 `discovered`
+/// （否则启动脚本找不到 `java`，必然失败）；默认的 JDK 太新、Gradle 跑不了时，换成 `older` 找到的、
+/// 它能运行的 JDK。
 fn pick_java_home(
     env: Option<Option<JdkInfo>>,
     discovered: Option<&JdkInfo>,
+    configured: bool,
     max: Option<u32>,
     older: impl FnOnce(u32, Option<&JdkInfo>) -> Option<JdkInfo>,
 ) -> Option<PathBuf> {
     let (default, fallback) = match env {
+        _ if configured && discovered.is_some() => (discovered.cloned(), discovered),
         Some(jdk) => (jdk, None),
         None => (discovered.cloned(), discovered),
     };
@@ -874,11 +912,19 @@ fn pick_java_home(
         }
     }
     let jdk = fallback?;
-    tracing::info!(
-        "没有设置 JAVA_HOME，PATH 上也没有 java，导入时用 JDK {}: {}",
-        jdk.version,
-        jdk.home.display()
-    );
+    if configured {
+        tracing::info!(
+            "用配置的 JDK {} 运行 Gradle: {}",
+            jdk.version,
+            jdk.home.display()
+        );
+    } else {
+        tracing::info!(
+            "没有设置 JAVA_HOME，PATH 上也没有 java，导入时用 JDK {}: {}",
+            jdk.version,
+            jdk.home.display()
+        );
+    }
     Some(jdk.home.clone())
 }
 
@@ -936,10 +982,46 @@ fn export(
     })?;
     if !result.status.success() {
         let _ = std::fs::remove_dir_all(output);
+        let mut detail = failure_detail(&result.stdout, &result.stderr, result.status);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        // wrapper 下载发行包失败时栈里只有异常，没有地址（`-q` 下也不打印 `Downloading`）
+        if stderr.contains("org.gradle.wrapper.") {
+            if let Some(url) = wrapper_distribution_url(root) {
+                detail.push('\n');
+                detail.push_str(&base_db::tr!(
+                    "Gradle wrapper 下载的是 {url}",
+                    "The Gradle wrapper was downloading {url}"
+                ));
+            }
+        }
+        let jdk = java_home
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("JAVA_HOME").map(PathBuf::from));
+        detail.push('\n');
+        detail.push_str(&match &jdk {
+            Some(home) => base_db::tr!(
+                "运行 Gradle 的 JDK: {}",
+                "JDK running Gradle: {}",
+                home.display()
+            ),
+            None => base_db::trs!(
+                "运行 Gradle 的 JDK: PATH 上的 java",
+                "JDK running Gradle: java on PATH"
+            )
+            .to_owned(),
+        });
+        if detail.contains("PKIX path building failed") || detail.contains("SSLHandshakeException")
+        {
+            detail.push('\n');
+            detail.push_str(base_db::trs!(
+                "这个 JDK 不信任服务器的证书：把公司的 CA 证书导入它的 cacerts，或者用 jdkHome / java-analyzer.toml 里的 [jdk] home 指定一个信任它的 JDK",
+                "This JDK does not trust the server's certificate: import your company's CA certificate into its cacerts, or point jdkHome / [jdk] home in java-analyzer.toml at a JDK that trusts it"
+            ));
+        }
         return Err(base_db::tr!(
             "Gradle 导入失败:\n{}",
             "Gradle import failed:\n{}",
-            failure_detail(&result.stdout, &result.stderr, result.status)
+            detail
         ));
     }
     let json = read_model_dir(output).map_err(|e| {
@@ -952,15 +1034,39 @@ fn export(
     json
 }
 
-/// 导出失败时给用户看的说明：stderr 的最后几行；stderr 是空的时取 stdout 的（`gradlew.bat` 把
+/// 导出失败时给用户看的说明：Gradle 的 `* What went wrong:` 一段；没有时取 stderr 去掉 Java 栈帧
+/// 之后的最后几行（异常和各层 `Caused by`），stderr 是空的时取 stdout 的（`gradlew.bat` 把
 /// "JAVA_HOME is not set" 之类的启动错误输出到 stdout）。认得出的找不到 `java` 的错误再加一句提示。
 fn failure_detail(stdout: &[u8], stderr: &[u8], status: impl std::fmt::Display) -> String {
+    fn is_frame(line: &str) -> bool {
+        let line = line.trim();
+        line.starts_with("at ") || (line.starts_with("...") && line.ends_with(" more"))
+    }
     fn tail(bytes: &[u8]) -> String {
         let text = String::from_utf8_lossy(bytes);
-        let lines: Vec<&str> = text.trim().lines().rev().take(15).collect();
+        let lines: Vec<&str> = text
+            .trim()
+            .lines()
+            .filter(|line| !is_frame(line))
+            .rev()
+            .take(15)
+            .collect();
         lines.into_iter().rev().collect::<Vec<_>>().join("\n")
     }
-    let mut detail = tail(stderr);
+    fn what_went_wrong(bytes: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines = text
+            .lines()
+            .skip_while(|line| line.trim() != "* What went wrong:");
+        lines.next()?;
+        let section: Vec<&str> = lines
+            .take_while(|line| !line.starts_with("* ") && !line.starts_with("BUILD FAILED"))
+            .filter(|line| !line.trim().is_empty())
+            .take(25)
+            .collect();
+        (!section.is_empty()).then(|| section.join("\n"))
+    }
+    let mut detail = what_went_wrong(stderr).unwrap_or_else(|| tail(stderr));
     if detail.trim().is_empty() {
         detail = tail(stdout);
     }
@@ -1291,8 +1397,14 @@ pub fn cache_file(root: &Path) -> Option<PathBuf> {
 }
 
 /// 导入 Gradle 工程。`allow_run` 为假时只使用缓存，不调用 Gradle。`jdk` 是导入时找到的 JDK，
-/// 环境里没有 `java` 时用它运行 Gradle。
-pub fn import(root: &Path, allow_run: bool, jdk: Option<&JdkInfo>) -> Option<GradleImport> {
+/// `configured` 表示它是显式配置的（`jdkHome`、`java-analyzer.toml` 的 `[jdk] home`）：这时用它
+/// 运行 Gradle，否则只在环境里没有 `java` 时用它。
+pub fn import(
+    root: &Path,
+    allow_run: bool,
+    jdk: Option<&JdkInfo>,
+    configured: bool,
+) -> Option<GradleImport> {
     let cache_file = cache_file(root);
 
     let cached = cache_file
@@ -1300,7 +1412,7 @@ pub fn import(root: &Path, allow_run: bool, jdk: Option<&JdkInfo>) -> Option<Gra
         .and_then(|path| std::fs::read_to_string(path).ok());
     let (json, from_cache) = match cached {
         Some(json) => (json, true),
-        None if allow_run => match run_gradle(root, jdk) {
+        None if allow_run => match run_gradle(root, jdk, configured) {
             Ok(json) => (json, false),
             Err(message) => {
                 return Some(GradleImport {
@@ -1435,41 +1547,130 @@ mod tests {
 
         // 环境里没有 java：用导入时找到的 JDK
         assert_eq!(
-            pick_java_home(None, Some(&jdk17), None, older),
+            pick_java_home(None, Some(&jdk17), false, None, older),
             home("/jdks/17")
         );
         assert_eq!(
-            pick_java_home(None, Some(&jdk17), Some(18), older),
+            pick_java_home(None, Some(&jdk17), false, Some(18), older),
             home("/jdks/17")
         );
         // 找到的 JDK 对 wrapper 的 Gradle 来说太新：换成它能运行的
         assert_eq!(
-            pick_java_home(None, Some(&jdk21), Some(18), older),
+            pick_java_home(None, Some(&jdk21), false, Some(18), older),
             home("/jdks/17")
         );
         // 没有能运行的更旧的 JDK 时还是用找到的，总比没有 JAVA_HOME 强
         assert_eq!(
-            pick_java_home(None, Some(&jdk21), Some(8), older),
+            pick_java_home(None, Some(&jdk21), false, Some(8), older),
             home("/jdks/21")
         );
         // 什么 JDK 都没找到时只能看装着的
         assert_eq!(
-            pick_java_home(None, None, Some(15), older),
+            pick_java_home(None, None, false, Some(15), older),
             home("/jdks/11")
         );
-        assert_eq!(pick_java_home(None, None, None, older), None);
+        assert_eq!(pick_java_home(None, None, false, None, older), None);
 
         // 环境里有能用的 java：不改环境
         assert_eq!(
-            pick_java_home(Some(Some(jdk17.clone())), Some(&jdk21), Some(18), older),
+            pick_java_home(
+                Some(Some(jdk17.clone())),
+                Some(&jdk21),
+                false,
+                Some(18),
+                older
+            ),
             None
         );
-        assert_eq!(pick_java_home(Some(None), Some(&jdk21), None, older), None);
+        assert_eq!(
+            pick_java_home(Some(None), Some(&jdk21), false, None, older),
+            None
+        );
         // 环境里的太新：换
         assert_eq!(
-            pick_java_home(Some(Some(jdk21.clone())), Some(&jdk21), Some(15), older),
+            pick_java_home(
+                Some(Some(jdk21.clone())),
+                Some(&jdk21),
+                false,
+                Some(15),
+                older
+            ),
             home("/jdks/11")
         );
+
+        // 显式配置的 JDK 优先于环境里的（#687）
+        assert_eq!(
+            pick_java_home(
+                Some(Some(jdk11.clone())),
+                Some(&jdk17),
+                true,
+                Some(18),
+                older
+            ),
+            home("/jdks/17")
+        );
+        assert_eq!(
+            pick_java_home(Some(None), Some(&jdk17), true, None, older),
+            home("/jdks/17")
+        );
+        // 配置的太新：照样换成 Gradle 能运行的
+        assert_eq!(
+            pick_java_home(
+                Some(Some(jdk11.clone())),
+                Some(&jdk21),
+                true,
+                Some(18),
+                older
+            ),
+            home("/jdks/17")
+        );
+    }
+
+    #[test]
+    fn configured_jdk_too_old_for_gradle_is_not_used() {
+        assert_eq!(min_java_for_gradle((8, 14)), 8);
+        assert_eq!(min_java_for_gradle((9, 0)), 17);
+    }
+
+    /// #687：失败信息取 Gradle 的 “What went wrong” 一段；只有 Java 异常时去掉栈帧，留下各层原因。
+    #[test]
+    fn failure_detail_keeps_the_reason_and_drops_stack_frames() {
+        let stderr = "\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nCould not resolve all files for configuration ':app:compileClasspath'.\n> Could not GET 'https://repo.example/lib.pom'.\n   > PKIX path building failed\n\n* Try:\n> Run with --stacktrace\n\nBUILD FAILED in 2s\n";
+        let detail = failure_detail(b"", stderr.as_bytes(), "exit code: 1");
+        assert!(
+            detail.starts_with("Could not resolve all files"),
+            "{detail}"
+        );
+        assert!(detail.contains("https://repo.example/lib.pom"), "{detail}");
+        assert!(!detail.contains("Try"), "{detail}");
+
+        let stderr = "Exception in thread \"main\" javax.net.ssl.SSLHandshakeException: PKIX path building failed\n\tat sun.security.ssl.Alerts.getSSLException(Alerts.java:192)\n\tat org.gradle.wrapper.Download.downloadInternal(Download.java:58)\nCaused by: sun.security.validator.ValidatorException: PKIX path building failed\n\tat sun.security.validator.PKIXValidator.doBuild(PKIXValidator.java:387)\n\t... 17 more\n";
+        let detail = failure_detail(b"", stderr.as_bytes(), "exit code: 1");
+        assert_eq!(
+            detail.lines().collect::<Vec<_>>(),
+            [
+                "Exception in thread \"main\" javax.net.ssl.SSLHandshakeException: PKIX path building failed",
+                "Caused by: sun.security.validator.ValidatorException: PKIX path building failed",
+            ]
+        );
+    }
+
+    #[test]
+    fn wrapper_distribution_url_is_unescaped() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gradle/wrapper")).unwrap();
+        std::fs::write(
+            dir.join(WRAPPER_PROPERTIES),
+            "distributionBase=GRADLE_USER_HOME\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip\n",
+        )
+        .unwrap();
+        assert_eq!(
+            wrapper_distribution_url(&dir).as_deref(),
+            Some("https://services.gradle.org/distributions/gradle-8.9-bin.zip")
+        );
+        assert_eq!(wrapper_gradle_version(&dir), Some((8, 9)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1586,7 +1787,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let err = run_gradle(&root, None).unwrap_err();
+        let err = run_gradle(&root, None, false).unwrap_err();
         std::fs::remove_dir_all(&root).unwrap();
         assert!(err.contains("ERROR: JAVA_HOME is not set"), "{err}");
     }
@@ -1667,7 +1868,7 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
         )
         .unwrap();
         std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let json = run_gradle(&root, None);
+        let json = run_gradle(&root, None, false);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
             json.unwrap().replace(char::is_whitespace, ""),
@@ -1703,7 +1904,7 @@ fi
         )
         .unwrap();
         std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let json = run_gradle(&root, None);
+        let json = run_gradle(&root, None, false);
         std::fs::remove_dir_all(&root).unwrap();
         let projects: Vec<GradleProject> = serde_json::from_str(&json.unwrap()).unwrap();
         let set = &projects[0].source_sets[0];
