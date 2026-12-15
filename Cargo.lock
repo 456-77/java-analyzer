@@ -218,6 +218,7 @@ dependencies = [
  "dirs",
  "hashlink",
  "memmap2",
+ "miniz_oxide",
  "rayon",
  "rkyv",
  "rustc-hash 2.1.3",

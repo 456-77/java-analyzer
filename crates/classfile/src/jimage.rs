@@ -14,6 +14,11 @@
 //!
 //! location 属性流：每个属性一个头字节 `(kind << 3) | (len - 1)`，后跟 `len` 字节大端数值；
 //! kind 为 0 表示结束。
+//!
+//! `jlink --compress` 生成的镜像里资源是压缩过的：内容前面是一层或多层 29 字节的压缩头
+//! （magic `0xCAFEFAFA`、压缩后大小 u64、原始大小 u64、解压器名在字符串表里的偏移 u32、
+//! 配置偏移 u32、是否末层 u8，按镜像字节序），解压器有 `zip`（zlib）和 `compact-cp`
+//! （常量池字符串共享）两种。
 
 use std::{fs::File, io, path::Path};
 
@@ -32,6 +37,9 @@ const ATTR_OFFSET: u8 = 5;
 const ATTR_COMPRESSED: u8 = 6;
 const ATTR_UNCOMPRESSED: u8 = 7;
 
+const COMPRESSED_MAGIC: u32 = 0xCAFE_FAFA;
+const COMPRESSED_HEADER_SIZE: usize = 29;
+
 #[derive(Clone, Copy)]
 struct Resource {
     offset: u64,
@@ -41,7 +49,10 @@ struct Resource {
 
 pub struct JImage {
     mmap: Mmap,
-    /// 资源区在文件里的起始偏移
+    little_endian: bool,
+    /// 字符串表在文件里的起始偏移
+    strings_start: usize,
+    /// 资源区在文件里的起始偏移（也是字符串表的结束位置）
     data_start: usize,
     classes: FxHashMap<String, Resource>,
     /// 各模块的 `module-info.class`
@@ -157,12 +168,22 @@ impl JImage {
             classes.entry(binary_name).or_insert(resource);
         }
 
-        Ok(JImage {
+        let image = JImage {
             mmap,
+            little_endian,
+            strings_start,
             data_start,
             classes,
             module_infos,
-        })
+        };
+        // 读不出 `Object` 说明资源用了不认识的压缩方式或镜像已损坏：让打开失败，
+        // 调用方会改用 `ct.sym` 等其它来源，而不是得到一个所有类都读不出的容器。
+        if image.classes.contains_key("java/lang/Object")
+            && image.read_class("java/lang/Object").is_none()
+        {
+            return Err(invalid("jimage 资源无法读取（不支持的压缩方式？）"));
+        }
+        Ok(image)
     }
 
     /// 各模块 `module-info.class` 的内容。
@@ -183,13 +204,262 @@ impl JImage {
     }
 
     fn read_resource(&self, resource: &Resource) -> Option<Vec<u8>> {
-        if resource.compressed != 0 {
-            // 用 `jlink --compress` 生成的镜像才会压缩；标准 JDK 发行版不压缩。
-            tracing::debug!("跳过被压缩的 jimage 资源");
+        let start = self.data_start.checked_add(resource.offset as usize)?;
+        if resource.compressed == 0 {
+            let end = start.checked_add(resource.uncompressed as usize)?;
+            return self.mmap.get(start..end).map(<[u8]>::to_vec);
+        }
+        // 用 `jlink --compress` 生成的镜像才会压缩；标准 JDK 发行版不压缩。
+        let end = start.checked_add(resource.compressed as usize)?;
+        let mut content = self.mmap.get(start..end)?.to_vec();
+        // 压缩可以叠好几层，每层一个头：逐层解开，直到内容不再以压缩头开始
+        while let Some(header) = self.compressed_header(&content) {
+            let payload = content.get(COMPRESSED_HEADER_SIZE..)?;
+            content = match self.string_bytes(header.decompressor)? {
+                b"zip" => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+                    payload,
+                    header.uncompressed,
+                )
+                .ok()?,
+                b"compact-cp" => self.expand_shared_strings(payload)?,
+                other => {
+                    tracing::debug!("不支持的 jimage 解压器 {}", String::from_utf8_lossy(other));
+                    return None;
+                }
+            };
+        }
+        Some(content)
+    }
+
+    fn compressed_header(&self, content: &[u8]) -> Option<CompressedHeader> {
+        let header = content.get(..COMPRESSED_HEADER_SIZE)?;
+        let u32_at = |pos: usize| {
+            let b = [
+                header[pos],
+                header[pos + 1],
+                header[pos + 2],
+                header[pos + 3],
+            ];
+            if self.little_endian {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }
+        };
+        let u64_at = |pos: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&header[pos..pos + 8]);
+            if self.little_endian {
+                u64::from_le_bytes(b)
+            } else {
+                u64::from_be_bytes(b)
+            }
+        };
+        if u32_at(0) != COMPRESSED_MAGIC {
             return None;
         }
-        let start = self.data_start.checked_add(resource.offset as usize)?;
-        let end = start.checked_add(resource.uncompressed as usize)?;
-        self.mmap.get(start..end).map(<[u8]>::to_vec)
+        // 4..12 是压缩后大小，24..28 是配置偏移，28 是末层标记，解压都用不到
+        Some(CompressedHeader {
+            uncompressed: usize::try_from(u64_at(12)).ok()?,
+            decompressor: u32_at(20),
+        })
+    }
+
+    /// 字符串表里 `offset` 处以 NUL 结尾的字符串（原始的 modified UTF-8 字节）。
+    fn string_bytes(&self, offset: u32) -> Option<&[u8]> {
+        let strings = self.mmap.get(self.strings_start..self.data_start)?;
+        let tail = strings.get(offset as usize..)?;
+        let end = tail.iter().position(|b| *b == 0)?;
+        Some(&tail[..end])
+    }
+
+    /// `compact-cp`：常量池里的 UTF8 常量被换成了字符串表的引用，还原成原来的 class 文件。
+    /// 做法和 OpenJDK 的 `StringSharingDecompressor` 一致。
+    fn expand_shared_strings(&self, input: &[u8]) -> Option<Vec<u8>> {
+        const CONSTANT_UTF8: u8 = 1;
+        const EXTERNALIZED_STRING: u8 = 23;
+        const EXTERNALIZED_STRING_DESCRIPTOR: u8 = 25;
+
+        let push_utf8 = |out: &mut Vec<u8>, bytes: &[u8]| -> Option<()> {
+            out.push(CONSTANT_UTF8);
+            out.extend_from_slice(&u16::try_from(bytes.len()).ok()?.to_be_bytes());
+            out.extend_from_slice(bytes);
+            Some(())
+        };
+
+        let mut reader = ByteReader {
+            data: input,
+            pos: 0,
+        };
+        let mut out = Vec::with_capacity(input.len() * 2);
+        // magic、minor、major
+        out.extend_from_slice(reader.take(8)?);
+        let count = reader.u16()?;
+        out.extend_from_slice(&count.to_be_bytes());
+        let mut i = 1;
+        while i < count {
+            let tag = reader.u8()?;
+            match tag {
+                CONSTANT_UTF8 => {
+                    let len = reader.u16()?;
+                    out.push(tag);
+                    out.extend_from_slice(&len.to_be_bytes());
+                    out.extend_from_slice(reader.take(len as usize)?);
+                }
+                EXTERNALIZED_STRING => {
+                    let index = reader.compressed_int()?;
+                    push_utf8(&mut out, self.string_bytes(index)?)?;
+                }
+                EXTERNALIZED_STRING_DESCRIPTOR => {
+                    let desc = self.reconstruct_descriptor(&mut reader)?;
+                    push_utf8(&mut out, &desc)?;
+                }
+                _ => {
+                    let size = match tag {
+                        3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 4,
+                        5 | 6 => 8,
+                        7 | 8 | 16 | 19 | 20 => 2,
+                        15 => 3,
+                        _ => return None,
+                    };
+                    out.push(tag);
+                    out.extend_from_slice(reader.take(size)?);
+                    // long / double 占两个常量池槽位
+                    if matches!(tag, 5 | 6) {
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        out.extend_from_slice(&input[reader.pos..]);
+        Some(out)
+    }
+
+    /// 描述符模板里每个 `L` 后面补上“包名/”和简单类名，名字都是字符串表的引用。
+    fn reconstruct_descriptor(&self, reader: &mut ByteReader<'_>) -> Option<Vec<u8>> {
+        let template = self.string_bytes(reader.compressed_int()?)?;
+        let flow_len = reader.compressed_int()? as usize;
+        let mut flow = ByteReader {
+            data: reader.take(flow_len)?,
+            pos: 0,
+        };
+        let mut desc = Vec::with_capacity(template.len() * 2);
+        for &b in template {
+            desc.push(b);
+            if b == b'L' {
+                let package = self.string_bytes(flow.compressed_int()?)?;
+                if !package.is_empty() {
+                    desc.extend_from_slice(package);
+                    desc.push(b'/');
+                }
+                desc.extend_from_slice(self.string_bytes(flow.compressed_int()?)?);
+            }
+        }
+        Some(desc)
+    }
+}
+
+struct CompressedHeader {
+    uncompressed: usize,
+    decompressor: u32,
+}
+
+struct ByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let bytes = self.data.get(self.pos..self.pos.checked_add(n)?)?;
+        self.pos += n;
+        Some(bytes)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    /// OpenJDK `CompressIndexes` 的变长整数：首字节最高位为 1 时，第 5–6 位是总字节数、
+    /// 低 5 位是数值的最高部分；否则固定 4 字节大端。
+    fn compressed_int(&mut self) -> Option<u32> {
+        let head = self.u8()?;
+        let (len, mut value) = if head & 0x80 != 0 {
+            ((head >> 5) & 0x3, u32::from(head & 0x1f))
+        } else {
+            (4, u32::from(head))
+        };
+        for _ in 1..len {
+            value = (value << 8) | u32::from(self.u8()?);
+        }
+        Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn java_home() -> Option<PathBuf> {
+        let home = PathBuf::from(std::env::var_os("JAVA_HOME")?);
+        home.join("lib/modules").is_file().then_some(home)
+    }
+
+    /// 用 `jlink --compress` 生成只含 `java.base` 的镜像：`zip`（2）和 `compact-cp`（1）
+    /// 压缩后读出的每个类都应和不压缩（0）时逐字节相同。没有 `JAVA_HOME` 或 jlink 时跳过。
+    #[test]
+    fn compressed_jlink_images() {
+        let Some(home) = java_home() else {
+            return;
+        };
+        let jlink = home.join(format!("bin/jlink{}", std::env::consts::EXE_SUFFIX));
+        if !jlink.is_file() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ja-jimage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let link = |compress: &str| {
+            let out = root.join(format!("compress{compress}"));
+            let status = std::process::Command::new(&jlink)
+                .args([
+                    "--add-modules",
+                    "java.base",
+                    "--compress",
+                    compress,
+                    "--output",
+                ])
+                .arg(&out)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "jlink --compress {compress} 失败");
+            JImage::open(&out.join("lib/modules")).unwrap()
+        };
+        let reference = link("0");
+        let names: Vec<&str> = reference.class_names().collect();
+        assert!(names.len() > 1000);
+        for compress in ["2", "1"] {
+            let image = link(compress);
+            assert_eq!(image.class_names().count(), names.len());
+            for name in &names {
+                let bytes = image.read_class(name);
+                assert!(bytes.is_some(), "--compress {compress}: 读不出 {name}");
+                assert_eq!(
+                    bytes,
+                    reference.read_class(name),
+                    "--compress {compress}: {name}"
+                );
+            }
+            assert_eq!(image.module_infos(), reference.module_infos());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

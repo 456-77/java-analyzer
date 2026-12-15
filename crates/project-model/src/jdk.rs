@@ -298,7 +298,7 @@ pub fn jdk_containers(jdk: &JdkInfo, target_release: Option<u32>) -> Vec<Arc<dyn
         if let Some(image) = JImageContainer::open(modules) {
             return vec![Arc::new(image)];
         }
-        // 镜像读不了（例如被 jlink 压缩过）：退而求其次，用 ct.sym 里最新的历史版本
+        // 镜像读不了（例如损坏或用了不认识的压缩方式）：退而求其次，用 ct.sym 里最新的历史版本
         if ct_sym.is_file() {
             for release in (8..jdk.version).rev() {
                 if CtSymContainer::supports_release(&ct_sym, release) {
