@@ -6284,6 +6284,139 @@ fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
 }
 
 #[test]
+fn saved_edits_are_kept_when_the_editor_closes() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Meta.java", META),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let (mut client, caller) = start_with_caller(&project);
+    let meta = project.url("src/app/Meta.java");
+    client.open(&meta, META);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": meta, "version": 2 },
+            "contentChanges": [{ "text": META_WITH_SETTER }],
+        }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 0);
+
+    // 保存后关闭：VFS 的磁盘侧跟着更新，关闭时不能回落到保存前的旧内容
+    std::fs::write(project.path("src/app/Meta.java"), META_WITH_SETTER).unwrap();
+    client.notify_raw(
+        "textDocument/didSave",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    // 关闭本身不产生文本变化（磁盘侧已经更新），不会有 refresh 请求；等主循环处理完关闭再检查，
+    // 免得读到关闭前的诊断。旧实现会在这里回落到保存前的内容，报出 unresolved-method。
+    std::thread::sleep(Duration::from_millis(500));
+    wait_pulled_unresolved(&mut client, &caller, 0);
+
+    // 带 text 的 didSave 也要更新磁盘侧（客户端不保证文件监听事件先到）
+    client.open(&meta, META_WITH_SETTER);
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": meta, "version": 2 },
+            "contentChanges": [{ "text": META }],
+        }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 1);
+    std::fs::write(project.path("src/app/Meta.java"), META).unwrap();
+    client.notify_raw(
+        "textDocument/didSave",
+        json!({ "textDocument": { "uri": meta }, "text": META }),
+    );
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": meta } }),
+    );
+    wait_pulled_unresolved(&mut client, &caller, 1);
+    client.shutdown();
+}
+
+/// 反复用 `workspace/symbol` 搜索，直到结果的有无符合预期；返回最后一次的个数。
+fn wait_workspace_symbol(client: &mut Client, query: &str, present: bool) -> usize {
+    let mut count = usize::MAX;
+    for () in polling() {
+        let symbols = client.request_raw("workspace/symbol", json!({ "query": query }));
+        count = symbols.as_array().map_or(0, Vec::len);
+        if (count > 0) == present {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    count
+}
+
+/// 重新导入时，已经不在工程里的文件要从 VFS / 数据库删掉；磁盘上的文件本身不动。
+/// 编辑器里打开着的文件保留为 loose file，关闭之后再删。
+#[test]
+fn reimport_drops_files_that_left_the_project() {
+    let config = "[[module]]\nname = \"app\"\nsources = [\"src\"]\n\n[[module]]\nname = \"extra\"\nroot = \"extra\"\nsources = [\"src\"]\n";
+    let open_text = "package extra;\n\npublic class RemovedOpen {}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("src/app/Main.java", "package app;\n\nclass Main {}\n"),
+        (
+            "extra/src/extra/RemovedClosed.java",
+            "package extra;\n\npublic class RemovedClosed {}\n",
+        ),
+        ("extra/src/extra/RemovedOpen.java", open_text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let closed = project.path("extra/src/extra/RemovedClosed.java");
+    let open = project.path("extra/src/extra/RemovedOpen.java");
+    let open_url = project.url("extra/src/extra/RemovedOpen.java");
+
+    // 等第一次导入完成：两个模块里的类都能搜到
+    assert!(
+        wait_workspace_symbol(&mut client, "RemovedClosed", true) > 0,
+        "导入后应能搜到第二个模块里的类"
+    );
+    assert!(wait_workspace_symbol(&mut client, "RemovedOpen", true) > 0);
+    assert!(closed.is_file());
+
+    // 打开其中一个：它不在下次导入的源文件列表里，但编辑器里开着，必须继续可用
+    client.open(&open_url, open_text);
+
+    // 去掉第二个模块后重新导入：文件还在磁盘上，但已经不属于工程
+    std::fs::write(project.path("java-analyzer.toml"), MANUAL_CONFIG).unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("java-analyzer.toml"), "type": 2 }] }),
+    );
+    assert_eq!(
+        wait_workspace_symbol(&mut client, "RemovedClosed", false),
+        0,
+        "移除模块后仍能搜到已经关闭的文件"
+    );
+    assert!(
+        wait_workspace_symbol(&mut client, "RemovedOpen", true) > 0,
+        "打开着的文件应作为 loose file 保留"
+    );
+
+    // 关闭之后按删除处理，不再留在索引里
+    client.notify_raw(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": open_url } }),
+    );
+    assert_eq!(
+        wait_workspace_symbol(&mut client, "RemovedOpen", false),
+        0,
+        "关闭后仍能搜到已经离开工程的文件"
+    );
+    assert!(closed.is_file(), "重新导入不应删除磁盘上的文件");
+    assert!(open.is_file());
+    client.shutdown();
+}
+
+#[test]
 fn spring_config_associations_include_conditions_and_environment_lookups() {
     let properties = "feature.enabled=true\napp.timeout=60\n";
     let conditional = "package app;\n\nimport org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n\n@ConditionalOnProperty(name = \"feature.enabled\")\nclass FeatureConfig {}\n";

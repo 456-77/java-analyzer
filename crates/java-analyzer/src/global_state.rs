@@ -18,7 +18,7 @@ use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{notification::Notification as _, request::Request as _, Url};
 use project_model::LoadedProject;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vfs::{ChangeKind, LoadedFile, Vfs};
 
 use crate::{
@@ -180,6 +180,19 @@ fn is_build_file(path: &Path) -> bool {
             | "libs.versions.toml"
             | "java-analyzer.toml"
     )
+}
+
+/// 重新导入之后 VFS 里不再属于新工程的文件：新加载的源文件、配置文件和依赖库物化出来的文件
+/// 除外。打开着的文件也会列出来：调用方只清掉它的磁盘内容，覆盖层保留，编辑器关闭时按删除处理。
+fn stale_paths(
+    vfs: &Vfs,
+    loaded: &FxHashSet<PathBuf>,
+    is_library_path: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    vfs.iter()
+        .filter(|(_, path)| !loaded.contains(*path) && !is_library_path(path))
+        .map(|(_, path)| path.to_path_buf())
+        .collect()
 }
 
 pub struct GlobalState {
@@ -1048,10 +1061,22 @@ impl GlobalState {
                 let Some(p) = params::<notif::DidSaveTextDocument>(notification) else {
                     return;
                 };
-                if let Ok(path) = proto::url_to_path(&p.text_document.uri) {
-                    if is_build_file(&path) {
-                        self.start_project_load();
-                    }
+                let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
+                    return;
+                };
+                // 保存之后磁盘上就是编辑器里的文本：记进 VFS 的磁盘侧。否则关闭文件时会回落到
+                // 打开前的旧内容；新建的文件磁盘侧还是 None，关闭会被当成删除。
+                let current = {
+                    let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+                    vfs.file_id(&path)
+                        .and_then(|id| vfs.file_contents(id).cloned())
+                };
+                let text = p.text.or_else(|| current.map(|text| text.to_string()));
+                if let Some(text) = text {
+                    self.vfs_mut().set_disk_contents(&path, Some(text));
+                }
+                if is_build_file(&path) {
+                    self.start_project_load();
                 }
             }
             notif::DidChangeWatchedFiles::METHOD => {
@@ -1715,9 +1740,20 @@ impl GlobalState {
         self.libraries.clear();
 
         let kinds: Vec<(FileId, FileKind)> = {
+            let loaded: FxHashSet<PathBuf> = files
+                .iter()
+                .chain(&configs)
+                .map(|file| file.path.clone())
+                .collect();
             let mut vfs = self.vfs_mut();
             for file in files.into_iter().chain(configs) {
                 vfs.set_disk_contents(&file.path, Some(file.text));
+            }
+            // 新工程里没有的旧文件：清掉磁盘内容，让删除进入数据库。已关闭的文件立即删除；
+            // 打开着的文件只剩覆盖层（请求还要用），编辑器关闭时再按删除处理。
+            // 依赖库物化出来的文件来自类路径、不在导入的源文件列表里，不能删。
+            for path in stale_paths(&vfs, &loaded, |path| self.libraries.is_library_path(path)) {
+                vfs.set_disk_contents(&path, None);
             }
             vfs.iter()
                 .filter(|(_, path)| !vfs::is_resource_file(path))
@@ -1983,5 +2019,58 @@ impl Dispatcher<'_> {
                 ),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rustc_hash::FxHashSet;
+    use vfs::{ChangeKind, Vfs};
+
+    use super::stale_paths;
+
+    /// 重新导入后：新工程之外、已关闭的文件要删掉；打开着的文件留到编辑器关闭时；
+    /// 依赖库物化出来的文件不参与。
+    #[test]
+    fn reimport_removes_files_that_left_the_project() {
+        let mut vfs = Vfs::default();
+        let kept = PathBuf::from("/w/src/app/Kept.java");
+        let removed = PathBuf::from("/w/extra/src/app/Removed.java");
+        let open_removed = PathBuf::from("/w/extra/src/app/OpenRemoved.java");
+        let library = PathBuf::from("/cache/java-analyzer/sources/src/abc/java/util/List.java");
+        for path in [&kept, &removed, &open_removed, &library] {
+            vfs.set_disk_contents(path, Some("class C {}".into()));
+        }
+        vfs.set_overlay(&open_removed, Some("class OpenRemoved { int x; }".into()));
+        vfs.take_changes();
+
+        let loaded = FxHashSet::from_iter([kept]);
+        let stale = stale_paths(&vfs, &loaded, |path| path.starts_with("/cache"));
+        assert_eq!(stale, vec![removed.clone(), open_removed.clone()]);
+
+        for path in &stale {
+            vfs.set_disk_contents(path, None);
+        }
+        let changes = vfs.take_changes();
+        let removed_id = vfs.file_id(&removed).unwrap();
+        assert!(changes.iter().any(
+            |change| change.file_id == removed_id && matches!(change.kind, ChangeKind::Delete)
+        ));
+
+        // 打开着的文件还在：覆盖层不受影响，编辑器关闭时才按删除处理
+        let open_id = vfs.file_id(&open_removed).unwrap();
+        assert!(vfs.exists(open_id));
+        assert_eq!(
+            &**vfs.file_contents(open_id).unwrap(),
+            "class OpenRemoved { int x; }"
+        );
+        assert!(!changes.iter().any(|change| change.file_id == open_id));
+        vfs.set_overlay(&open_removed, None);
+        assert!(vfs
+            .take_changes()
+            .iter()
+            .any(|change| change.file_id == open_id && matches!(change.kind, ChangeKind::Delete)));
     }
 }

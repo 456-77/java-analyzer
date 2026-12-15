@@ -23,9 +23,23 @@ pub struct LineIndex {
 impl LineIndex {
     pub fn new(text: &str) -> LineIndex {
         let mut line_starts = vec![TextSize::from(0)];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(TextSize::from(i as u32 + 1));
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    i += 1;
+                    line_starts.push(TextSize::from(i as u32));
+                }
+                // LSP 也把单独的 `\r` 当作换行；`\r\n` 只算一次
+                b'\r' => {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                    line_starts.push(TextSize::from(i as u32));
+                }
+                _ => i += 1,
             }
         }
         LineIndex {
@@ -57,7 +71,7 @@ impl LineIndex {
         self.line_starts.get(line as usize).copied()
     }
 
-    /// 某一行的范围（不含行尾的换行符之后的内容）。
+    /// 某一行的范围，包含行尾的换行符（到下一行起点为止）。
     pub fn line_range(&self, line: u32) -> Option<TextRange> {
         let start = self.line_start(line)?;
         let end = self
@@ -66,6 +80,20 @@ impl LineIndex {
             .copied()
             .unwrap_or(self.len);
         Some(TextRange::new(start, end))
+    }
+
+    /// 某一行内容的范围：去掉行尾的 CR/LF（`\r\n`、`\n` 或单独的 `\r`）。
+    fn line_content_range(&self, text: &str, line: u32) -> Option<TextRange> {
+        let range = self.line_range(line)?;
+        let bytes = text.as_bytes();
+        let mut end = usize::from(range.end());
+        while end > usize::from(range.start()) {
+            match bytes.get(end - 1) {
+                Some(&b'\n') | Some(&b'\r') => end -= 1,
+                _ => break,
+            }
+        }
+        Some(TextRange::new(range.start(), TextSize::from(end as u32)))
     }
 
     /// 把字节列换算成 UTF-16 码元列。
@@ -83,12 +111,12 @@ impl LineIndex {
 
     /// 由行号和 UTF-16 码元列求字节偏移。列超出行尾时钳到行尾。
     pub fn offset_utf16(&self, text: &str, line: u32, utf16_col: u32) -> Option<TextSize> {
-        let range = self.line_range(line)?;
+        let range = self.line_content_range(text, line)?;
         let line_text = text.get(usize::from(range.start())..usize::from(range.end()))?;
         let mut units = 0u32;
         let mut bytes = 0usize;
         for c in line_text.chars() {
-            if units >= utf16_col || c == '\n' || c == '\r' {
+            if units >= utf16_col {
                 break;
             }
             units += c.len_utf16() as u32;
@@ -97,9 +125,9 @@ impl LineIndex {
         Some(range.start() + TextSize::from(bytes as u32))
     }
 
-    /// 由行号和 UTF-8 字节列求偏移，列超出行尾时钳到行尾，并对齐到字符边界。
+    /// 由行号和 UTF-8 字节列求偏移，列超出行尾时钳到行内容末尾（换行符之前），并对齐到字符边界。
     pub fn offset_utf8_clamped(&self, text: &str, line: u32, col: u32) -> Option<TextSize> {
-        let range = self.line_range(line)?;
+        let range = self.line_content_range(text, line)?;
         let mut offset = (usize::from(range.start()) + col as usize).min(usize::from(range.end()));
         while offset > 0 && !text.is_char_boundary(offset) {
             offset -= 1;
@@ -143,5 +171,68 @@ mod tests {
         assert_eq!(index.offset_utf16(text, 0, 4), Some(b_offset));
         assert_eq!(index.offset_utf16(text, 0, 100), Some(TextSize::from(9)));
         assert_eq!(index.offset_utf16(text, 1, 1), Some(TextSize::from(11)));
+    }
+
+    #[test]
+    fn clamped_positions_stop_before_the_line_break() {
+        let text = "abc\ndef";
+        let index = LineIndex::new(text);
+        assert_eq!(
+            index.offset_utf8_clamped(text, 0, 999),
+            Some(TextSize::from(3))
+        );
+        assert_eq!(
+            index.offset_utf8_clamped(text, 1, 999),
+            Some(TextSize::from(7))
+        );
+        assert_eq!(
+            index.offset_utf8_clamped(text, 0, 2),
+            Some(TextSize::from(2))
+        );
+
+        // CRLF 和单独的 \r：都不能把位置钳到下一行
+        let text = "abc\r\ndef\rg";
+        let index = LineIndex::new(text);
+        assert_eq!(
+            index.offset_utf8_clamped(text, 0, 999),
+            Some(TextSize::from(3))
+        );
+        assert_eq!(
+            index.offset_utf8_clamped(text, 1, 999),
+            Some(TextSize::from(8))
+        );
+        assert_eq!(
+            index.offset_utf8_clamped(text, 2, 999),
+            Some(TextSize::from(10))
+        );
+        assert_eq!(index.offset_utf16(text, 0, 999), Some(TextSize::from(3)));
+        assert_eq!(index.offset_utf16(text, 1, 999), Some(TextSize::from(8)));
+    }
+
+    #[test]
+    fn bare_carriage_return_is_a_line_break() {
+        // 单独的 \r 和 \r\n 都是换行，CRLF 不能算两次
+        let text = "a\rb\r\nc\n";
+        let index = LineIndex::new(text);
+        assert_eq!(index.line_count(), 4);
+        assert_eq!(
+            index.line_col(TextSize::from(2)),
+            LineCol { line: 1, col: 0 }
+        );
+        assert_eq!(
+            index.line_col(TextSize::from(5)),
+            LineCol { line: 2, col: 0 }
+        );
+        assert_eq!(
+            index.line_col(TextSize::from(7)),
+            LineCol { line: 3, col: 0 }
+        );
+
+        let crlf = "a\r\nb";
+        assert_eq!(LineIndex::new(crlf).line_count(), 2);
+        assert_eq!(
+            LineIndex::new(crlf).line_col(TextSize::from(3)),
+            LineCol { line: 1, col: 0 }
+        );
     }
 }
