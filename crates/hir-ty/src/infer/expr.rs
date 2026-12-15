@@ -532,6 +532,9 @@ fn lower_bounds_only(ty: &Ty) -> Ty {
 /// 带 lambda 的实参最多嵌套重新推断几层。
 const MAX_LAMBDA_RETARGET_DEPTH: u32 = 3;
 
+/// [`InferCtx::poly_call_adapts`] 往里看的泛型调用的最多层数。
+const MAX_POLY_ADAPT_DEPTH: u32 = 8;
+
 /// 诊断里展示的方法：`Math.abs(int)`。
 fn describe_method(db: &dyn base_db::Db, method: MethodId) -> String {
     let class_name = hir_def::class_header(db, method.class)
@@ -3472,7 +3475,7 @@ impl InferCtx<'_> {
                 _ => None,
             })
             .collect();
-        self.retarget_args(&mut call, &arg_exprs, &mut arg_tys);
+        self.retarget_args(&mut call, &arg_exprs, &mut arg_tys, expected);
 
         // 菱形实参是多态表达式：它自己的类型实参要和本次调用的目标类型一起推断
         // （`List<Box<Number>> a = List.of(new Box<>(1))`），而不是先按构造器实参定死。
@@ -3597,7 +3600,7 @@ impl InferCtx<'_> {
         // lambda / 方法引用推出了新的类型参数之后，还没定下来的泛型调用实参再按形参类型推一遍
         // （`mapping(Person::getName, Collectors.toSet())` 里的 `toSet()` 要等 `U` 推出来）
         if functional_args {
-            self.retarget_args(&mut call, &arg_exprs, &mut arg_tys);
+            self.retarget_args(&mut call, &arg_exprs, &mut arg_tys, expected);
             // 构造器引用的类型实参可能要等上面的实参定下来（`groupingBy(f, TreeMap::new, toList())`）
             for (idx, arg) in arg_exprs.iter().enumerate() {
                 let ast::Expr::MethodRef(method_ref) = arg else {
@@ -3934,19 +3937,31 @@ impl InferCtx<'_> {
     }
 
     /// 类型里还有推断不出来的部分的泛型调用实参，按（目前推断出来的）形参类型重新推断一遍，
-    /// 用更精确的结果重新约束本次调用。
+    /// 用更精确的结果重新约束本次调用。类型已经完整、却传不进目标类型要求的形参的泛型调用
+    /// 实参也重推一遍（见 [`Self::retarget_known_arg`]）。
     fn retarget_args(
         &mut self,
         call: &mut Call,
         arg_exprs: &[ast::Expr],
         arg_tys: &mut [Option<Ty>],
+        expected: Option<&Ty>,
     ) {
         let db = self.db;
         for (idx, arg) in arg_exprs.iter().enumerate() {
             let Some(first) = &arg_tys[idx] else {
                 continue;
             };
-            if !first.contains_unknown() || !is_retargetable(arg) {
+            if !is_retargetable(arg) {
+                continue;
+            }
+            if !first.contains_unknown() {
+                if !matches!(arg, ast::Expr::MethodCall(_)) {
+                    continue;
+                }
+                let first = first.clone();
+                if let Some(refined) = self.retarget_known_arg(call, idx, arg, &first, expected) {
+                    arg_tys[idx] = Some(refined);
+                }
                 continue;
             }
             let with_lambda = contains_lambda(arg);
@@ -4019,6 +4034,142 @@ impl InferCtx<'_> {
             call.inference.from_raw.retain(|p| *p != param);
             call.inference.approximate.retain(|p| *p != param);
         }
+    }
+
+    /// 类型已经完整的泛型调用实参（`List.of(List.of("a"))` 里单独推出 `List<String>` 的
+    /// `List.of("a")`）传不进目标类型要求的形参（`List<Object>`）时：实参是多态表达式，javac 把
+    /// 它和本次调用一起推断（JLS 18.5.2）。它能按那个形参类型调整（见
+    /// [`Self::poly_call_adapts`]）时，实参的类型就是那个形参类型。形参提到本次调用的类型参数时，
+    /// 这些参数按本次调用的期望类型确定，也按它绑定。调整不了时保留第一遍的结果，留给后面的检查报错。
+    fn retarget_known_arg(
+        &mut self,
+        call: &mut Call,
+        idx: usize,
+        arg: &ast::Expr,
+        first: &Ty,
+        expected: Option<&Ty>,
+    ) -> Option<Ty> {
+        let db = self.db;
+        let owners = call.inference.owners.clone();
+        let formal = call.formal_param_ty(idx);
+        let mut probe = Inference::new(owners.clone());
+        if owners.iter().any(|owner| formal.mentions_params_of(*owner)) {
+            let ret = call.sig.ret.subst(&call.receiver_subst);
+            probe.unify_with_expected(db, &ret, expected?);
+        }
+        let target = formal.subst(&probe.bindings);
+        if target.contains_unknown()
+            || owners.iter().any(|owner| target.mentions_params_of(*owner))
+            || is_subtype(db, first, &target)
+            || !self.poly_call_adapts(arg, first, &target, 0)
+        {
+            return None;
+        }
+        self.record_arg_ty(arg, target.clone());
+        let owner = GenericOwner::Method(call.method);
+        for idx in 0..call.sig.n_type_params {
+            let param = TypeParamId { owner, idx };
+            if !formal.mentions_params_where(&|p| p == param) {
+                continue;
+            }
+            if let Some(ty) = probe.bindings.get(param) {
+                call.inference.bindings.set(param, ty.clone());
+            }
+        }
+        Some(target)
+    }
+
+    /// 泛型方法调用 `expr`（类型 `ty`）能否按目标类型 `target` 调整类型实参：`ty` 投影到
+    /// `target` 的类上之后，每一位不满足的类型实参在返回类型里都是这个方法自己的类型参数 `T`，
+    /// `T` 声明的上界接受目标那一位，以每个 `T`（或可变参数 `T...`）为形参的实参也都能传给
+    /// 目标那一位（装箱之后是子类型，或者本身又是能这样调整的泛型调用）。拿不准时返回 `false`。
+    fn poly_call_adapts(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> bool {
+        let db = self.db;
+        if is_subtype(db, &ty.boxed(db), target) {
+            return true;
+        }
+        if depth >= MAX_POLY_ADAPT_DEPTH {
+            return false;
+        }
+        let ast::Expr::MethodCall(call) = expr else {
+            return false;
+        };
+        let (Some(name), Some(args)) = (call.name_ref(), call.arg_list()) else {
+            return false;
+        };
+        let Some(Resolution::Method(method)) = self.result.resolution(name.syntax().text_range())
+        else {
+            return false;
+        };
+        let method = *method;
+        let sig = method_sig(db, method);
+        let owner = GenericOwner::Method(method);
+        let Ty::Class(target_class, target_args) = target else {
+            return false;
+        };
+        let (Some(Ty::Class(_, actual)), Some(Ty::Class(_, formal))) = (
+            crate::subtype::find_super(db, ty, *target_class),
+            crate::subtype::find_super(db, &sig.ret, *target_class),
+        ) else {
+            return false;
+        };
+        if actual.len() != target_args.len() || formal.len() != target_args.len() {
+            return false;
+        }
+        let args: Vec<ast::Expr> = args.args().collect();
+        let n_params = sig.params.len();
+        for ((actual, formal), wanted) in actual.iter().zip(formal.iter()).zip(target_args.iter()) {
+            let wanted = match wanted {
+                Ty::Wildcard(Wildcard::Extends(bound)) => {
+                    if is_subtype(db, actual, bound) {
+                        continue;
+                    }
+                    &**bound
+                }
+                // `?`、`? super X` 总能满足（见 [`Self::poly_result_unadaptable`]）
+                Ty::Wildcard(_) => continue,
+                exact if actual == exact => continue,
+                exact => exact,
+            };
+            let Ty::TypeParam(param) = formal else {
+                return false;
+            };
+            if param.owner != owner || wanted.contains_unknown() {
+                return false;
+            }
+            let param = *param;
+            let within_bounds = type_param_bounds(db, param).iter().all(|bound| {
+                !bound.mentions_params_where(&|_| true) && is_subtype(db, wanted, bound)
+            });
+            if !within_bounds {
+                return false;
+            }
+            for (idx, arg) in args.iter().enumerate() {
+                let Some(arg_ty) = self.result.type_of(arg.syntax().text_range()) else {
+                    return false;
+                };
+                let declared =
+                    if sig.varargs && idx + 1 >= n_params && !matches!(arg_ty, Ty::Array(_)) {
+                        match sig.params.last() {
+                            Some(Ty::Array(element)) => (**element).clone(),
+                            _ => return false,
+                        }
+                    } else {
+                        match sig.params.get(idx) {
+                            Some(declared) => declared.clone(),
+                            None => return false,
+                        }
+                    };
+                if declared == Ty::TypeParam(param) {
+                    if !self.poly_call_adapts(arg, arg_ty, wanted, depth + 1) {
+                        return false;
+                    }
+                } else if declared.mentions_params_where(&|p| p == param) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// 在推断 lambda / 方法引用之前，先确定它们的函数类型的形参里还没推出来的类型参数。
@@ -4543,7 +4694,9 @@ impl InferCtx<'_> {
                 && self.candidate_subst_certain(call_receiver, candidate.id)
                 && (certain || poly)
                 && self.certainly_incompatible_inferring(arg, param, &inferred)
-                && (!poly || self.poly_result_unadaptable(arg, param));
+                && (!poly
+                    || self.poly_result_unadaptable(arg, param)
+                        && !self.poly_call_adapts(&arg_exprs[idx], arg, param, 0));
             if generic {
                 return true;
             }

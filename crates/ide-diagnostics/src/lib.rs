@@ -13418,6 +13418,50 @@ class Main {
         );
     }
 
+    /// #696：泛型调用的实参本身是泛型调用（`List.of(List.of("a"))`）：内层调用是多态表达式，它的
+    /// 类型参数和外层的一起推断，也受外层目标类型约束（JLS 18.5.2）。javac 把内层的 `T` 定成
+    /// `Object`，四处都编译通过。
+    #[test]
+    fn nested_generic_call_argument_is_inferred_against_the_outer_target() {
+        let fx = fixture(
+            r#"
+import java.util.List;
+class Main {
+    static void take(List<List<Object>> l) {}
+    void m() {
+        List<List<Object>> a = List.of(List.of("a"));
+        List<List<Object>> b = List.of(List.of("a", 1));
+        take(List.of(List.of("a", 1)));
+        take(List.of(List.of("b")));
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["List.of(List.of(\"a\"))", "List.of(\"a\")"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["List<List<Object>>", "List<Object>"]);
+    }
+
+    /// #696：内层调用按外层目标类型也推不出来时照样报错：`List.of("a")` 的 `T` 不能是 `Integer`。
+    /// javac 两处都报 incompatible types。
+    #[test]
+    fn nested_generic_call_argument_that_cannot_meet_the_target_is_reported() {
+        let diags = type_diags(check(
+            r#"
+import java.util.List;
+class Main {
+    static void take(List<List<Integer>> l) {}
+    void m() {
+        List<List<Integer>> a = List.of(List.of("a"));
+        take(List.of(List.of("b")));
+    }
+}
+"#,
+        ));
+        assert_eq!(diags.len(), 2, "{diags:?}");
+    }
+
     /// #168：绑定的类型里带着类型变量时也要检查方法类型参数的上界。`Iterable<X>` 不可能是
     /// `Throwable`，`f(T extends Throwable)` 不适用；javac 三次都选 `f(Iterable<? extends E>)`。
     #[test]
