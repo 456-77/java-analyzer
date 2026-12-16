@@ -101,9 +101,24 @@ impl Vfs {
     /// 更新磁盘内容；`None` 表示文件已被删除。
     pub fn set_disk_contents(&mut self, path: &Path, contents: Option<String>) -> FileId {
         let id = self.alloc(path);
-        let before = self.files[id.0 as usize].current().cloned();
-        self.files[id.0 as usize].disk = contents.map(Arc::from);
-        self.record_change(id, before);
+        let file = &mut self.files[id.0 as usize];
+        let contents = contents.map(Arc::<str>::from);
+        // 有覆盖层时可见文本不变，只替换磁盘层。
+        if file.overlay.is_some() {
+            file.disk = contents;
+            return id;
+        }
+        // 文本没变就保留原来的分配：数据库持有的也是这一份。
+        if file.disk == contents {
+            return id;
+        }
+        let kind = match (&file.disk, &contents) {
+            (_, None) => ChangeKind::Delete,
+            (None, Some(text)) => ChangeKind::Create(text.clone()),
+            (Some(_), Some(text)) => ChangeKind::Modify(text.clone()),
+        };
+        file.disk = contents;
+        self.changes.push(ChangedFile { file_id: id, kind });
         id
     }
 
@@ -179,5 +194,24 @@ mod tests {
         vfs.take_changes();
         vfs.set_disk_contents(path, Some("x".into()));
         assert!(!vfs.has_changes());
+    }
+
+    /// 重新加载会把每个文件再读一遍；文本没变时必须保留交给数据库的那份分配，
+    /// 否则两份都会留在内存里。
+    #[test]
+    fn identical_disk_content_keeps_the_database_text() {
+        let mut vfs = Vfs::default();
+        let path = Path::new("/p/A.java");
+        let id = vfs.set_disk_contents(path, Some("x".into()));
+        let [ChangedFile {
+            kind: ChangeKind::Create(given),
+            ..
+        }] = &vfs.take_changes()[..]
+        else {
+            panic!("应当只有一个 Create");
+        };
+        let given = given.clone();
+        vfs.set_disk_contents(path, Some("x".into()));
+        assert!(Arc::ptr_eq(vfs.file_contents(id).unwrap(), &given));
     }
 }
