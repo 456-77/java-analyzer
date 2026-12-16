@@ -633,10 +633,20 @@ pub(crate) fn types_in_scope(
     let limit = ctx.config.unimported_limit;
     let source = source_type_index(db);
     let binary = binary_class_index(db);
+    // 库里的类在索引里只记主副本：换成这个文件看得到的那一份（各模块可以依赖同一个库的不同版本）
+    let binary_hits = binary
+        .search(db, &ctx.prefix, limit)
+        .into_iter()
+        .filter_map(|(fuzzy, name, mut entry)| {
+            if let Definition::Class(class) = &mut entry.def {
+                *class = hir::lookup_class_from(db, Some(ctx.file), &class.binary_name(db))?;
+            }
+            Some((fuzzy, name, entry))
+        });
     let hits = source
         .search(&ctx.prefix, limit * 2)
         .into_iter()
-        .chain(binary.search(db, &ctx.prefix, limit));
+        .chain(binary_hits);
     for (fuzzy, name, entry) in hits {
         let Definition::Class(class) = &entry.def else {
             continue;

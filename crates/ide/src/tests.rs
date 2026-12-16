@@ -5653,3 +5653,140 @@ class SamePackage {
     assert_eq!(inaccessible("/app/UseObject.java"), ["toString"]);
     assert!(inaccessible("/api/SamePackage.java").is_empty());
 }
+
+/// #719：两个模块依赖同一个库的不同版本时，未导入类型的补全给出当前模块看得到的那一份，
+/// 不因为索引里记的主副本属于另一个模块就漏掉。
+#[test]
+fn unimported_types_complete_from_the_module_library_version() {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    use base_db::{
+        Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ModuleId, ProjectGraph,
+        Scope, SourceRootKind,
+    };
+    use classfile::{access, ClassContainer, ClassPath};
+    use ide_completion::CompletionConfig;
+
+    use crate::{AnalysisHost, Change, FileChange, FileId, FileKind, FilePosition};
+
+    struct Jar {
+        path: PathBuf,
+        class_name: &'static str,
+    }
+
+    impl ClassContainer for Jar {
+        fn display_name(&self) -> String {
+            self.path.display().to_string()
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn class_names(&self) -> Vec<String> {
+            vec![self.class_name.to_owned()]
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            (binary_name == self.class_name).then(|| empty_class(binary_name))
+        }
+    }
+
+    fn empty_class(name: &str) -> Vec<u8> {
+        let utf8 = |out: &mut Vec<u8>, text: &str| {
+            out.push(1);
+            out.extend((text.len() as u16).to_be_bytes());
+            out.extend(text.as_bytes());
+        };
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 5];
+        utf8(&mut out, name); // 1
+        out.extend([7, 0, 1]); // 2
+        utf8(&mut out, "java/lang/Object"); // 3
+        out.extend([7, 0, 3]); // 4
+        out.extend(access::PUBLIC.to_be_bytes());
+        out.extend([0, 2, 0, 4]); // this_class, super_class
+        out.extend([0; 8]); // interfaces, fields, methods, attributes
+        out
+    }
+
+    let jars = [
+        ("/repo/web-2.jar", "web/RequestBody"),
+        ("/repo/web-1.jar", "web/RequestBody"),
+        ("/repo/other-only.jar", "hidden/RequestBodyHidden"),
+    ];
+    let module = |name: &str, libraries: &[u32]| ModuleData {
+        name: name.to_owned(),
+        root: PathBuf::from(format!("/{name}")),
+        source_roots: Vec::new(),
+        language_level: None,
+        api_release: None,
+        test_language_level: None,
+        preview: false,
+        dependencies: libraries
+            .iter()
+            .map(|&id| Dependency {
+                target: DependencyTarget::Library(LibraryId(id)),
+                scope: Scope::Compile,
+            })
+            .collect(),
+        output_dirs: Vec::new(),
+        encoding: None,
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![module("other", &[0, 2]), module("app", &[1])],
+        libraries: jars
+            .iter()
+            .map(|(path, _)| LibraryData {
+                name: (*path).to_owned(),
+                jar: PathBuf::from(path),
+                sources: None,
+            })
+            .collect(),
+        ..ProjectGraph::default()
+    };
+    let containers = jars
+        .iter()
+        .map(|&(path, class_name)| {
+            Arc::new(Jar {
+                path: PathBuf::from(path),
+                class_name,
+            }) as Arc<dyn ClassContainer>
+        })
+        .collect();
+
+    let text = "class Main { void f() { RequestB } }";
+    let file = FileId(0);
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files: vec![(
+            file,
+            Some(FileChange::at_path(
+                "/app/Main.java",
+                Arc::from(text),
+                FileKind::Workspace {
+                    module: Some(ModuleId(1)),
+                    root: SourceRootKind::Main,
+                },
+            )),
+        )],
+        project: Some(Arc::new(project)),
+        class_path: Some(Arc::new(ClassPath::build(containers))),
+        ..Change::default()
+    });
+    let position = FilePosition {
+        file_id: file,
+        offset: ((text.find("RequestB").unwrap() + "RequestB".len()) as u32).into(),
+    };
+    let items = host
+        .analysis()
+        .completions(position, &CompletionConfig::default())
+        .unwrap()
+        .items;
+    let classes: Vec<_> = items
+        .iter()
+        .filter(|item| item.label.starts_with("RequestBody"))
+        .map(|item| (item.label.as_str(), item.label_detail.as_deref()))
+        .collect();
+    assert_eq!(classes, [("RequestBody", Some(" (web)"))]);
+}
