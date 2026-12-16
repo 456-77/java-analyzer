@@ -819,6 +819,8 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
     let mut members: Vec<Vec<String>> = Vec::new();
+    // 生成的签名里写出来的类型：在这个文件里看不见的要加 import
+    let mut used_tys: Vec<Ty> = Vec::new();
     for candidate in all_methods(db, &this_ty(db, class)) {
         if candidate.id.class == class {
             continue;
@@ -838,6 +840,8 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         }
         let params = render::method_params(db, candidate.id, &candidate.subst);
         let ret = candidate.ret_ty(db);
+        used_tys.push(ret.clone());
+        used_tys.extend(candidate.param_tys(db));
         let visibility =
             if method.flags.visibility() == Visibility::Protected && !owner.is_interface() {
                 "protected"
@@ -888,6 +892,14 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(edit) = ctx.insert_members(&decl, &members) else {
         return;
     };
+    let mut edits = vec![edit];
+    // 有类型的简单名被别的类型占用时没法靠 import 解决：照旧只插入方法
+    let ty_refs: Vec<&Ty> = used_tys.iter().collect();
+    if let Some(imports) = fixes::imports_for_types(ctx, &ty_refs, decl.syntax()) {
+        edits.extend(imports);
+        // 插在同一处的几条 import 按名字排好
+        edits.sort_by(|a, b| (a.range.start(), &a.new_text).cmp(&(b.range.start(), &b.new_text)));
+    }
     // 抽象类不必实现它们：不作为修复（灯泡）提供，只在 Generate / Implement Methods 里出现，
     // 和 IDEA 一样
     let kind = if data.flags.is_abstract() {
@@ -902,7 +914,7 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             "Implement {count} abstract method(s)"
         ),
         kind,
-        vec![edit],
+        edits,
     ));
 }
 

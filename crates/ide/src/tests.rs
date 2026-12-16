@@ -2685,6 +2685,81 @@ fn assist_implement_methods_in_an_abstract_class_is_generate_not_a_fix() {
     );
 }
 
+/// 生成的方法用到的类型在当前文件里还看不见：一起加上 import（#685）。
+#[test]
+fn assist_implement_methods_imports_the_types_it_uses() {
+    let fx = fixture(
+        r#"
+//- /a/model/BakedModel.java
+package a.model;
+public class BakedModel {}
+//- /a/model/QuadContext.java
+package a.model;
+public class QuadContext {}
+//- /a/model/Quad.java
+package a.model;
+public class Quad {}
+//- /a/IBlockStateModel.java
+package a;
+import a.model.*;
+import java.util.List;
+public interface IBlockStateModel {
+    BakedModel getModel(QuadContext context, List<Quad> quads);
+}
+//- /b/CustomBlockStateModel.java
+package b;
+import a.IBlockStateModel;
+public class CustomBlockStateModel imp$0lements IBlockStateModel {
+}
+"#,
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    for import in [
+        "import a.model.BakedModel;",
+        "import a.model.Quad;",
+        "import a.model.QuadContext;",
+        "import java.util.List;",
+    ] {
+        assert_eq!(text.matches(import).count(), 1, "{import}: {text}");
+    }
+    assert!(
+        text.starts_with(
+            "package b;\nimport a.IBlockStateModel;\nimport a.model.BakedModel;\nimport a.model.Quad;\nimport a.model.QuadContext;\nimport java.util.List;\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "    public BakedModel getModel(QuadContext context, List<Quad> quads) {\n        return null;\n    }\n"
+        ),
+        "{text}"
+    );
+}
+
+/// 已经能看见的类型（同包、`java.lang`、已有的 import）不再重复加。
+#[test]
+fn assist_implement_methods_skips_visible_types() {
+    let fx = fixture(
+        r#"
+//- /a/Shape.java
+package a;
+import java.util.List;
+public interface Shape { String name(); List<Point> points(); }
+//- /a/Point.java
+package a;
+public class Point {}
+//- /a/Circle.java
+package a;
+import java.util.List;
+class Circle imp$0lements Shape {
+}
+"#,
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert_eq!(text.matches("import ").count(), 1, "{text}");
+    assert!(text.contains("public List<Point> points()"), "{text}");
+}
+
 #[test]
 fn assist_implement_methods_and_add_override() {
     let fx = fixture(
