@@ -1519,7 +1519,7 @@ impl Resolver {
         let Some(dep_pom) = self.effective(&pom_path, 0) else {
             return;
         };
-        for transitive in &dep_pom.deps {
+        for (position, transitive) in dep_pom.deps.iter().enumerate() {
             if transitive.optional.as_deref().map(str::trim) == Some("true") {
                 continue;
             }
@@ -1574,6 +1574,8 @@ impl Resolver {
                 own_managed,
                 &dep_pom.properties,
             );
+            let mut tree_path = pending.tree_path.clone();
+            tree_path.push(position);
             queue.push_back(Pending {
                 dep: transitive.clone(),
                 version,
@@ -1581,17 +1583,19 @@ impl Resolver {
                 exclusions: Arc::new(exclusions),
                 direct: false,
                 system_path,
+                tree_path,
             });
         }
     }
 
-    /// 解析一个模块的传递依赖闭包（广度优先，最近者优先）。
+    /// 解析一个模块的传递依赖闭包（广度优先，最近者优先）。结果按 Maven 类路径的顺序排列：
+    /// 依赖树的先序遍历，一个依赖带来的依赖紧跟在它后面。
     fn resolve_dependencies(&mut self, root: &Effective) -> Vec<ResolvedDep> {
         let mut result: Vec<ResolvedDep> = Vec::new();
         let mut seen: FxHashMap<_, Seen> = FxHashMap::default();
         let mut queue: VecDeque<Pending> = VecDeque::new();
 
-        for dep in &root.deps {
+        for (position, dep) in root.deps.iter().enumerate() {
             let key = dep.managed_key();
             let managed = root.managed.get(&key);
             let Some(version) = dep
@@ -1635,6 +1639,7 @@ impl Resolver {
                 exclusions: Arc::new(exclusions),
                 direct: true,
                 system_path,
+                tree_path: vec![position],
             });
         }
 
@@ -1679,6 +1684,7 @@ impl Resolver {
                 };
                 let winner = Pending {
                     exclusions: seen.exclusions.clone(),
+                    tree_path: seen.tree_path.clone(),
                     ..pending
                 };
                 self.enqueue_transitives(root, &coord, &version, &winner, &mut queue);
@@ -1704,6 +1710,7 @@ impl Resolver {
                         scope: pending.scope,
                         exclusions: pending.exclusions.clone(),
                         direct: pending.direct,
+                        tree_path: pending.tree_path,
                     },
                 );
                 continue;
@@ -1755,11 +1762,21 @@ impl Resolver {
                     scope: pending.scope,
                     exclusions: pending.exclusions.clone(),
                     direct: pending.direct,
+                    tree_path: pending.tree_path.clone(),
                 },
             );
             self.enqueue_transitives(root, &coord, &version, &pending, &mut queue);
         }
-        result
+
+        let mut tree_paths = vec![Vec::new(); result.len()];
+        for seen in seen.into_values() {
+            if let Some(index) = seen.index {
+                tree_paths[index] = seen.tree_path;
+            }
+        }
+        let mut ordered: Vec<_> = tree_paths.into_iter().zip(result).collect();
+        ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+        ordered.into_iter().map(|(_, dep)| dep).collect()
     }
 }
 
@@ -1788,6 +1805,8 @@ struct Pending {
     direct: bool,
     /// `system` scope 的依赖：`<systemPath>` 插值后的路径
     system_path: Option<PathBuf>,
+    /// 在依赖树里的位置：从直接依赖往下，每一层在所在依赖列表里的下标
+    tree_path: Vec<usize>,
 }
 
 /// `system` scope 依赖的 jar：取依赖声明或受管声明里的 `<systemPath>`。
@@ -1814,6 +1833,8 @@ struct Seen {
     exclusions: Arc<Vec<Coord>>,
     /// 模块直接声明的依赖
     direct: bool,
+    /// 胜出的那条路径在依赖树里的位置
+    tree_path: Vec<usize>,
 }
 
 enum ResolvedDep {
@@ -3056,6 +3077,31 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #720：类路径的顺序和 Maven 一样，是依赖树的先序遍历：`common` 带来的 `api` 排在它后面声明的
+    /// `util` 前面。`util` 虽然也经由 `common` 到达，留下的是更近的直接依赖，位置也按它算。
+    #[test]
+    fn transitive_dependencies_follow_the_dependency_that_brings_them() {
+        let dir = temp_dir("class-path-order");
+        let repo = dir.join("repo");
+        install(&repo, "util", "");
+        install(&repo, "api", "");
+        install(&repo, "common", &(dep("util", "") + &dep("api", "")));
+        let graph = import_graph(
+            &dir,
+            &repo,
+            &format!(
+                "<dependencies>{}{}</dependencies>",
+                dep("common", ""),
+                dep("util", "")
+            ),
+        );
+        assert_eq!(
+            class_path(&graph, false),
+            ["common", "api", "util"].map(|name| repo.join(format!("g/{name}/1/{name}-1.jar")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn class_path(graph: &base_db::ProjectGraph, test: bool) -> Vec<PathBuf> {
