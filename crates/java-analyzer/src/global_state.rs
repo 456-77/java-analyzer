@@ -1865,6 +1865,7 @@ impl GlobalState {
                 millis,
             } => {
                 self.priming = false;
+                crate::release_idle_worker_memory();
                 tracing::info!("索引完成: {files} 个文件, {symbols} 个符号, {millis} ms");
                 self.end_progress(
                     INDEX_TOKEN,
