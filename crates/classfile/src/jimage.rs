@@ -55,8 +55,8 @@ pub struct JImage {
     /// 资源区在文件里的起始偏移（也是字符串表的结束位置）
     data_start: usize,
     classes: FxHashMap<String, Resource>,
-    /// 各模块的 `module-info.class`
-    module_infos: Vec<Resource>,
+    /// 各模块的 `module-info.class`：（模块名, 资源）
+    module_infos: Vec<(String, Resource)>,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -157,7 +157,7 @@ impl JImage {
                 uncompressed: values[ATTR_UNCOMPRESSED as usize],
             };
             if parent.is_empty() && base == "module-info" {
-                module_infos.push(resource);
+                module_infos.push((module.to_owned(), resource));
                 continue;
             }
             let binary_name = if parent.is_empty() {
@@ -190,8 +190,16 @@ impl JImage {
     pub fn module_infos(&self) -> Vec<Vec<u8>> {
         self.module_infos
             .iter()
-            .filter_map(|resource| self.read_resource(resource))
+            .filter_map(|(_, resource)| self.read_resource(resource))
             .collect()
+    }
+
+    /// 按模块名读取 `module-info.class`。
+    pub fn module_info(&self, name: &str) -> Option<Vec<u8>> {
+        self.module_infos
+            .iter()
+            .find(|(module, _)| module == name || module.replace('/', ".") == name)
+            .and_then(|(_, resource)| self.read_resource(resource))
     }
 
     pub fn class_names(&self) -> impl Iterator<Item = &str> {

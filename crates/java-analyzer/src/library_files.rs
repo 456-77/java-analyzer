@@ -66,10 +66,21 @@ struct MaterializeKey {
     decompile: bool,
 }
 
+/// `module-info.class` 不是普通类，走独立的物化分支。同一个 (归档, 条目) 每次打开必须
+/// 返回同一个磁盘路径，否则 sources 挂载前后会在 `src` / `stubs` 之间换路径，编辑器会
+/// 把同一个模块描述符开成两个标签。
+#[derive(PartialEq, Eq, Hash)]
+struct ModuleInfoKey {
+    archive: PathBuf,
+    entry: String,
+}
+
 pub struct LibraryFiles {
     cache_dir: PathBuf,
     /// (最外层类的二进制名, 容器路径, 是否反编译方法体) → 物化后的路径（`None` 表示确认无法物化）
     materialized: Mutex<FxHashMap<MaterializeKey, Option<PathBuf>>>,
+    /// (归档, 条目) → module-info 物化路径；工程重新导入 / 挂源码时才由 `clear` 失效。
+    module_info_paths: Mutex<FxHashMap<ModuleInfoKey, Option<PathBuf>>>,
     /// 物化后的源文件路径 → 来源容器路径（jar），供 `file_kind` 在打开文件时关联回容器。
     /// 磁盘文件对应的来源 jar 不会因工程重新导入而改变，因此 `clear` 不清空它。
     path_containers: Mutex<FxHashMap<PathBuf, PathBuf>>,
@@ -150,6 +161,7 @@ impl LibraryFiles {
         LibraryFiles {
             cache_dir,
             materialized: Mutex::new(FxHashMap::default()),
+            module_info_paths: Mutex::new(FxHashMap::default()),
             path_containers: Mutex::new(FxHashMap::default()),
             wanted_sources: Mutex::default(),
         }
@@ -306,6 +318,10 @@ impl LibraryFiles {
     /// 工程重新导入后类路径可能变了，之前的结论作废。
     pub fn clear(&self) {
         self.materialized
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.module_info_paths
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -476,6 +492,138 @@ impl LibraryFiles {
         };
         Ok(write_file(&target, &text).then_some(target))
     }
+
+    /// 物化模块描述符 `module-info.class` 为 `module-info.java`。
+    ///
+    /// 模块描述符不是普通类，不进类路径的 class 索引，也没有二进制名可查（见
+    /// [`handlers::entry_binary_name`] 里的过滤），所以单独按归档条目打开。
+    /// `entry` 可以是 `module-info.class`，也可以是多版本 jar 的
+    /// `META-INF/versions/N/module-info.class`、jmod 的 `classes/module-info.class`。
+    /// 有源码包且其中有 `module-info.java` 时走和普通类一样的 `src` 目录（于是
+    /// `sourceOrigin` 报 `decompiled=false`，和 JDK 的 `src.zip` 行为一致）；否则退回
+    /// 反编译桩。写出的文件都记 path_containers，`sourceOrigin` 能定位回 jar 条目。
+    /// 同一个 (归档, 条目) 首次物化后记住路径，后续打开固定复用，避免路径在
+    /// `src` / `stubs` 之间漂移；工程重新导入或挂源码时由 [`Self::clear`] 失效。
+    pub fn materialize_module_info(
+        &self,
+        archive: &Path,
+        entry: &str,
+        decompile: bool,
+        sources: Option<&Path>,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let entry = entry.replace('\\', "/");
+        let entry = entry.trim_start_matches('/');
+        let key = ModuleInfoKey {
+            archive: archive.to_path_buf(),
+            entry: entry.to_owned(),
+        };
+        {
+            let cache = self
+                .module_info_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
+        let result = self.materialize_module_info_uncached(archive, entry, decompile, sources)?;
+        self.module_info_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, result.clone());
+        Ok(result)
+    }
+
+    fn materialize_module_info_uncached(
+        &self,
+        archive: &Path,
+        entry: &str,
+        decompile: bool,
+        sources: Option<&Path>,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        // 只接受普通路径段，别让 `..` 跑出目录 archive。
+        let relative = PathBuf::from(entry);
+        if !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        let java_entry = format!("{}.java", entry.strip_suffix(".class").unwrap_or(entry));
+
+        // 源码包里有真正的 module-info.java 时优先用它：和 JDK 的 src.zip 走同一条
+        // `src` 目录，`sourceOrigin` 自然报 decompiled=false，不再弹"没有可用源代码"。
+        if let Some(sources) = sources {
+            let dir = self.cache_dir.join("src").join(fingerprint(sources));
+            let mut target = dir.clone();
+            for part in java_entry.split('/') {
+                target.push(part);
+            }
+            if target.is_file()
+                || read_source_entry(sources, &java_entry)
+                    .is_some_and(|text| write_file(&target, &text))
+            {
+                write_origin(
+                    &dir,
+                    &DirOrigin::new(Some(archive), Some(sources.to_path_buf())),
+                );
+                self.path_containers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(target.clone(), archive.to_path_buf());
+                return Ok(Some(target));
+            }
+        }
+
+        // 没有源码包（或包里没有 module-info.java）：从 class 字节码反编译成桩。
+        let bytes = if archive.is_dir() {
+            let root = archive.canonicalize()?;
+            match archive.join(&relative).canonicalize().ok() {
+                Some(file) if file.starts_with(&root) => std::fs::read(file).ok(),
+                _ => return Ok(None),
+            }
+        } else {
+            let file = fs::File::open(archive)?;
+            let mut zip = zip::ZipArchive::new(file)?;
+            let mut class_file = match zip.by_name(entry) {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            let mut bytes = Vec::new();
+            class_file.read_to_end(&mut bytes)?;
+            Some(bytes)
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let Ok(text) = decompiler::decompile_module_text(&bytes) else {
+            return Ok(None);
+        };
+        let dir = self
+            .cache_dir
+            .join("stubs")
+            .join(stub_fingerprint(archive, decompile));
+        let mut target = dir.clone();
+        for part in java_entry.split('/') {
+            target.push(part);
+        }
+        if !target.is_file() && !write_file(&target, &text) {
+            return Ok(None);
+        }
+        // 别把 replace_stubs 在源码下载后写好的 sources 抹成 None —— 那正是
+        // "每次重启后又提示没有源代码"的根因：重复打开时无条件覆盖 origin。
+        if read_origin(&dir)
+            .and_then(|origin| origin.sources)
+            .is_none()
+        {
+            write_origin(&dir, &DirOrigin::new(Some(archive), None));
+        }
+        self.path_containers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target.clone(), archive.to_path_buf());
+        Ok(Some(target))
+    }
 }
 
 /// 只有一个类的容器：类路径之外的一个 class 文件。
@@ -561,6 +709,58 @@ fn write_file(path: &Path, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_info_path_is_stable_until_clear() {
+        let root = std::env::temp_dir().join(format!(
+            "java-analyzer-module-info-cache-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let jar = root.join("mod.jar");
+        crate::tests::write_jar(
+            &jar,
+            &[("module-info.class", crate::tests::module_info_class_bytes())],
+        );
+        let sources = root.join("mod-sources.jar");
+        crate::tests::write_jar(
+            &sources,
+            &[("module-info.java", b"module demo.mod {}\n".to_vec())],
+        );
+        let files = LibraryFiles {
+            cache_dir: root.join("cache"),
+            materialized: Mutex::new(FxHashMap::default()),
+            module_info_paths: Mutex::new(FxHashMap::default()),
+            path_containers: Mutex::new(FxHashMap::default()),
+            wanted_sources: Mutex::default(),
+        };
+
+        // 第一次没有 sources：写桩，并记住这条路径。
+        let first = files
+            .materialize_module_info(&jar, "module-info.class", true, None)
+            .unwrap()
+            .unwrap();
+        assert!(first.to_string_lossy().contains("stubs"), "{first:?}");
+
+        // sources 突然可用，但没有经过工程重导入 / 挂源码的 clear：仍复用第一次的路径，
+        // 不会在 src / stubs 之间漂移成第二个编辑器标签。
+        let second = files
+            .materialize_module_info(&jar, "module-info.class", true, Some(&sources))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, first);
+
+        // 显式 clear 后（挂源码或重导入）才按新的 sources 重新选 src。
+        files.clear();
+        let third = files
+            .materialize_module_info(&jar, "module-info.class", true, Some(&sources))
+            .unwrap()
+            .unwrap();
+        assert!(third.to_string_lossy().contains("src"), "{third:?}");
+        assert_ne!(third, first);
+        fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn stub_directory_depends_on_generator_version() {

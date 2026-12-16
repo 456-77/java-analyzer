@@ -1129,6 +1129,14 @@ impl Analysis {
         self.with_db(|db| workspace(db).class_path(db).container_index(path))
     }
 
+    /// 类路径容器（jar / JDK 镜像）配的源码包：库自己的 sources jar，JDK 则是 `src.zip`。
+    pub fn sources_of_container(
+        &self,
+        container: &std::path::Path,
+    ) -> Cancellable<Option<PathBuf>> {
+        self.with_db(|db| workspace(db).project(db).sources_of(container))
+    }
+
     /// 没有源码时，按 class 文件的签名生成一份只读的 Java 桩代码。
     /// `decompile` 为真时方法体从字节码反编译，否则只有签名。
     pub fn class_stub(

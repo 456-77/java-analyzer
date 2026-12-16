@@ -317,6 +317,10 @@ pub fn decompile_class_text(
     stats: &mut DecompileStats,
 ) -> Result<String, ClassFileError> {
     let d = ClassDecompiler::new(bytes)?;
+    if d.class.name == "module-info" || d.class.access & access::MODULE != 0 {
+        stats.classes += 1;
+        return crate::module_info::decompile_module_text(bytes);
+    }
     let package = classfile::package_of(&d.class.name).to_owned();
     let mut names = NameTable::new(&package);
     names.set_top(outermost(&d.class.name));

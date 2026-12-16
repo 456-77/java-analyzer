@@ -324,6 +324,8 @@ The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be fou
 - Nested, local and anonymous classes map to the outermost source file. The request
   accepts archive entry prefixes for multi-release jars (`META-INF/versions/N/`), jmods
   (`classes/`) and JDK images (the module name).
+- A `module-info.class` entry is a module descriptor, not a class: it is decompiled to a
+  `module-info.java` file instead of being resolved as a binary class name.
 - Requests wait for project import when required and can be canceled with `$/cancelRequest`.
 
 ### `java-analyzer/sourceOrigin`

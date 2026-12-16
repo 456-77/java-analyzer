@@ -807,3 +807,66 @@ fn robustness() {
         eprintln!("  {n:>7}  {reason}");
     }
 }
+
+/// `module-info.class` 反编译成模块声明，且结果能用自己的解析器解析。
+#[test]
+fn decompiles_module_info() {
+    fn utf8(out: &mut Vec<u8>, text: &str) {
+        out.push(1);
+        out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 53];
+    bytes.extend_from_slice(&16u16.to_be_bytes()); // 常量池 1..15
+    utf8(&mut bytes, "module-info"); // 1
+    bytes.extend_from_slice(&[7, 0, 1]); // 2
+    utf8(&mut bytes, "Module"); // 3
+    utf8(&mut bytes, "demo.mod"); // 4
+    bytes.extend_from_slice(&[19, 0, 4]); // 5
+    utf8(&mut bytes, "java.base"); // 6
+    bytes.extend_from_slice(&[19, 0, 6]); // 7
+    utf8(&mut bytes, "demo/api"); // 8
+    bytes.extend_from_slice(&[20, 0, 8]); // 9
+    utf8(&mut bytes, "other.mod"); // 10
+    bytes.extend_from_slice(&[19, 0, 10]); // 11
+    utf8(&mut bytes, "demo/Svc"); // 12
+    bytes.extend_from_slice(&[7, 0, 12]); // 13
+    utf8(&mut bytes, "demo/Impl"); // 14
+    bytes.extend_from_slice(&[7, 0, 14]); // 15
+    bytes.extend_from_slice(&[0x80, 0x00, 0, 2, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 1, 0, 3]);
+    let body: Vec<u8> = vec![
+        0, 5, 0, 0, 0, 0, // 名字、flags、版本
+        0, 2, // requires
+        0, 7, 0, 0x20, 0, 0, // requires transitive java.base
+        0, 11, 0, 0x08, 0, 0, // requires static other.mod
+        0, 1, 0, 9, 0, 0, 0, 1, 0, 11, // exports demo.api to other.mod
+        0, 1, 0, 9, 0, 0, 0, 0, // opens demo.api
+        0, 1, 0, 13, // uses demo.Svc
+        0, 1, 0, 13, 0, 1, 0, 15, // provides demo.Svc with demo.Impl
+    ];
+    bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&body);
+
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(
+        &bytes,
+        &MapEnv {
+            classes: HashMap::new(),
+        },
+        &mut stats,
+    )
+    .unwrap();
+    assert_eq!(
+        text,
+        "module demo.mod {\n    requires transitive java.base;\n    requires static other.mod;\n    exports demo.api to other.mod;\n    opens demo.api;\n    uses demo.Svc;\n    provides demo.Svc with demo.Impl;\n}\n"
+    );
+    assert_eq!(stats.classes, 1);
+    assert!(
+        syntax::ast::CompilationUnit::parse(&text)
+            .errors()
+            .is_empty(),
+        "{text}"
+    );
+}

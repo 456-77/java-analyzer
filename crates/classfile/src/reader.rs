@@ -341,16 +341,26 @@ const MAGIC: u32 = 0xCAFE_BABE;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleDescriptor {
     pub name: String,
+    /// 是否 `open module`
+    pub open: bool,
     /// `(模块名, 是否 transitive)`
     pub requires: Vec<(String, bool)>,
+    /// `requires static` 的模块名（与 `requires` 里的项按名字对应）
+    pub static_requires: Vec<String>,
     /// `(包, 限定导出的目标模块)`；目标为空表示对所有模块导出
     pub exports: Vec<(String, Vec<String>)>,
     pub opens: Vec<(String, Vec<String>)>,
+    /// `uses` 的服务接口（内部名，斜杠形式）
+    pub uses: Vec<String>,
+    /// `(服务接口, 实现类)`，内部名均为斜杠形式
+    pub provides: Vec<(String, Vec<String>)>,
     /// 自动模块（普通 jar）：导出它的所有包
     pub automatic: bool,
 }
 
 const ACC_TRANSITIVE: u16 = 0x0020;
+const ACC_STATIC: u16 = 0x0008;
+const ACC_OPEN: u16 = 0x0020;
 
 /// 解析 `module-info.class` 的 `Module` 属性。
 pub fn parse_module_info(data: &[u8]) -> Result<ModuleDescriptor> {
@@ -394,12 +404,20 @@ pub fn parse_module_info(data: &[u8]) -> Result<ModuleDescriptor> {
             name: named(body.u16()?)?,
             ..ModuleDescriptor::default()
         };
-        body.skip(4)?; // flags, version
+        let module_flags = body.u16()?;
+        module.open = module_flags & ACC_OPEN != 0;
+        body.skip(2)?; // module_version_index
         for _ in 0..body.u16()? {
             let name = named(body.u16()?)?;
             let flags = body.u16()?;
-            body.skip(2)?;
-            module.requires.push((name, flags & ACC_TRANSITIVE != 0));
+            body.skip(2)?; // requires_version_index
+            let is_static = flags & ACC_STATIC != 0;
+            module
+                .requires
+                .push((name.clone(), flags & ACC_TRANSITIVE != 0));
+            if is_static {
+                module.static_requires.push(name);
+            }
         }
         for list in [&mut module.exports, &mut module.opens] {
             for _ in 0..body.u16()? {
@@ -411,6 +429,17 @@ pub fn parse_module_info(data: &[u8]) -> Result<ModuleDescriptor> {
                 }
                 list.push((package, targets));
             }
+        }
+        for _ in 0..body.u16()? {
+            module.uses.push(cp.class_name(body.u16()?)?);
+        }
+        for _ in 0..body.u16()? {
+            let service = cp.class_name(body.u16()?)?;
+            let mut with = Vec::new();
+            for _ in 0..body.u16()? {
+                with.push(cp.class_name(body.u16()?)?);
+            }
+            module.provides.push((service, with));
         }
         return Ok(module);
     }
@@ -1021,6 +1050,67 @@ mod tests {
             vec![("p/q".to_owned(), vec!["m.b".to_owned()])]
         );
         assert!(module.opens.is_empty());
+    }
+
+    #[test]
+    fn parses_all_module_directives() {
+        fn utf8(out: &mut Vec<u8>, s: &str) {
+            out.push(1);
+            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 53]);
+        out.extend_from_slice(&16u16.to_be_bytes()); // 常量池 1..15
+        utf8(&mut out, "module-info"); // 1
+        out.extend_from_slice(&[7, 0, 1]); // 2
+        utf8(&mut out, "Module"); // 3
+        utf8(&mut out, "m.a"); // 4
+        out.extend_from_slice(&[19, 0, 4]); // 5
+        utf8(&mut out, "java.base"); // 6
+        out.extend_from_slice(&[19, 0, 6]); // 7
+        utf8(&mut out, "p/q"); // 8
+        out.extend_from_slice(&[20, 0, 8]); // 9
+        utf8(&mut out, "m.b"); // 10
+        out.extend_from_slice(&[19, 0, 10]); // 11
+        utf8(&mut out, "svc/Service"); // 12
+        out.extend_from_slice(&[7, 0, 12]); // 13
+        utf8(&mut out, "svc/Impl"); // 14
+        out.extend_from_slice(&[7, 0, 14]); // 15
+        out.extend_from_slice(&[0x80, 0x00, 0, 2, 0, 0, 0, 0]);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&[0, 1, 0, 3]);
+        let body: Vec<u8> = vec![
+            0, 5, 0, 0x20, // open module
+            0, 0, // version
+            0, 2, // requires
+            0, 7, 0, 0x20, 0, 0, // requires transitive java.base
+            0, 11, 0, 0x08, 0, 0, // requires static m.b
+            0, 1, 0, 9, 0, 0, 0, 1, 0, 11, // exports p.q to m.b
+            0, 1, 0, 9, 0, 0, 0, 0, // opens p.q
+            0, 1, 0, 13, // uses svc.Service
+            0, 1, 0, 13, 0, 1, 0, 15, // provides svc.Service with svc.Impl
+        ];
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        let module = parse_module_info(&out).unwrap();
+        assert!(module.open);
+        assert_eq!(
+            module.requires,
+            vec![("java.base".to_owned(), true), ("m.b".to_owned(), false)]
+        );
+        assert_eq!(module.static_requires, vec!["m.b".to_owned()]);
+        assert_eq!(
+            module.exports,
+            vec![("p/q".to_owned(), vec!["m.b".to_owned()])]
+        );
+        assert_eq!(module.opens, vec![("p/q".to_owned(), Vec::new())]);
+        assert_eq!(module.uses, vec!["svc/Service".to_owned()]);
+        assert_eq!(
+            module.provides,
+            vec![("svc/Service".to_owned(), vec!["svc/Impl".to_owned()])]
+        );
     }
 
     #[test]

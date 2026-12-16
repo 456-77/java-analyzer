@@ -28,6 +28,11 @@ pub trait ClassContainer: Send + Sync {
     /// 所有类的二进制名（`java/util/Map$Entry`）。
     fn class_names(&self) -> Vec<String>;
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>>;
+    /// 读取模块声明 `module-info.class`。`module` 为 `Some` 时按模块名匹配
+    /// （JDK 镜像里有多个模块声明）；普通的模块化 jar 传入 `None` 即可。
+    fn read_module_info(&self, _module: Option<&str>) -> Option<Vec<u8>> {
+        None
+    }
     /// 依次把每个类（[`Self::class_names`] 的顺序）的字节交给 `f`；建索引时一次读完整个容器。
     fn for_each_class(&self, f: &mut dyn FnMut(&str, &[u8])) {
         for name in self.class_names() {
@@ -156,6 +161,18 @@ impl ClassContainer for JarContainer {
 
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
         self.read_entry(&format!("{binary_name}.class"))
+    }
+
+    fn read_module_info(&self, module: Option<&str>) -> Option<Vec<u8>> {
+        let bytes = self
+            .read_entry("module-info.class")
+            .or_else(|| self.versioned_module_info())?;
+        match module {
+            None => Some(bytes),
+            Some(want) => parse_module(&bytes)
+                .filter(|m| m.name == want || m.name.replace('.', "/") == want)
+                .map(|_| bytes),
+        }
     }
 
     fn for_each_class(&self, f: &mut dyn FnMut(&str, &[u8])) {
@@ -567,6 +584,13 @@ impl ClassContainer for JImageContainer {
 
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
         self.image.read_class(binary_name)
+    }
+
+    fn read_module_info(&self, module: Option<&str>) -> Option<Vec<u8>> {
+        match module {
+            Some(name) => self.image.module_info(name),
+            None => self.image.module_infos().into_iter().next(),
+        }
     }
 
     fn modules(&self) -> Vec<ModuleDescriptor> {

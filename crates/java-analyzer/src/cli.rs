@@ -627,8 +627,9 @@ impl decompiler::ClassEnv for ContainerEnv {
 
 /// `java-analyzer decompile <jar 或 JDK 的 lib/modules> [类名或包前缀]`
 ///
-/// 给了完整类名时输出这个类的反编译结果；否则反编译（前缀下的）全部顶层类，
-/// 报告成功率、失败原因、语法错误数和耗时。
+/// 给了完整类名时输出这个类的反编译结果；`module-info` 输出模块声明（JDK 镜像用
+/// `模块名/module-info`）；否则反编译（前缀下的）全部顶层类，报告成功率、
+/// 失败原因、语法错误数和耗时。
 pub fn decompile(path: &Path, filter: Option<&str>) -> anyhow::Result<()> {
     let container: Box<dyn classfile::ClassContainer> =
         if path.file_name().is_some_and(|n| n == "modules") {
@@ -649,9 +650,26 @@ pub fn decompile(path: &Path, filter: Option<&str>) -> anyhow::Result<()> {
         names: all.iter().cloned().collect(),
         container,
     };
+    // `module-info` 不在 class_names() 里（容器单独索引模块声明），按名字直接读。
+    // JDK 镜像里有多个模块声明，用 `模块名/module-info` 指定，如 `java.base/module-info`。
+    let module = filter.and_then(|f| {
+        if f == "module-info" {
+            Some(None)
+        } else {
+            f.strip_suffix("/module-info")
+                .map(|name| Some(name.to_owned()))
+        }
+    });
     let filter = filter.map(|f| f.replace('.', "/"));
-    if let Some(class) = filter.as_deref().filter(|c| env.names.contains(*c)) {
-        let bytes = env.container.read_class(class).unwrap_or_default();
+    let bytes = module
+        .and_then(|name| env.container.read_module_info(name.as_deref()))
+        .or_else(|| {
+            filter
+                .as_deref()
+                .filter(|class| env.names.contains(*class))
+                .and_then(|class| env.container.read_class(class))
+        });
+    if let Some(bytes) = bytes {
         let mut stats = decompiler::DecompileStats::default();
         let start = Instant::now();
         let text = decompiler::decompile_class_text(&bytes, &env, &mut stats)?;
