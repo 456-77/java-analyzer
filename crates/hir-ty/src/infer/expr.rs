@@ -729,6 +729,39 @@ fn method_flags(cx: &InferCtx<'_>, method: MethodId) -> Modifiers {
     crate::lower::method_flags(cx.db, method).unwrap_or_default()
 }
 
+/// Lombok 按类里声明的字段生成的实例访问器（getter / setter / wither）：形参个数是确定的。
+/// 它和字段指向同一个声明。构建器的设置方法对应的字段也是合成的，不算；`@Delegate` 转发的
+/// 方法不记可变参数，带这种字段的类里都不算。
+fn is_lombok_field_accessor(db: &dyn base_db::Db, method: MethodId) -> bool {
+    let Some((data, class)) =
+        crate::lower::method_data(db, method).zip(class_data(db, method.class))
+    else {
+        return false;
+    };
+    data.decl.is_some()
+        && !data.flags.is_static()
+        && !class
+            .fields
+            .iter()
+            .any(|field| field.flags.contains(Modifiers::LOMBOK_DELEGATE))
+        && class
+            .fields
+            .iter()
+            .any(|field| field.decl == data.decl && !field.flags.contains(Modifiers::SYNTHETIC))
+}
+
+/// 没有一个候选能接受这么多实参。
+fn arity_never_matches(
+    db: &dyn base_db::Db,
+    candidates: &[MethodCandidate],
+    arg_count: usize,
+) -> bool {
+    candidates.iter().all(|candidate| {
+        let sig = method_sig(db, candidate.id);
+        !sig.varargs && sig.params.len() != arg_count
+    })
+}
+
 /// 注解名去掉 `@` 和参数后的路径：`@Getter(value=NONE)` → `Getter`，
 /// `@Builder.Default` → `Builder.Default`。
 fn annotation_path(annotation: &str) -> &str {
@@ -3392,13 +3425,17 @@ impl InferCtx<'_> {
             lambda_shapes_certain && args.iter().any(|arg| matches!(arg, Arg::Lambda { .. }));
         if let Some(name) = report_argument_mismatch {
             if let Some(call) = &resolved {
-                // Lombok 生成的方法（以及合成类里的方法）签名可能不完整：选中的是它们时不报。
+                // Lombok 生成的方法（以及合成类里的方法）签名可能不完整：选中的是它们时不报，
+                // 除非是字段访问器并且参数个数怎么都对不上。
                 // 隐式的无参构造器也是 SYNTHETIC，但不算 Lombok 的。
                 let lombok_generated = method_flags(self, call.method)
                     .contains(Modifiers::SYNTHETIC)
                     && class_may_have_lombok_members(self.db, call.method.class);
+                let may_be_incomplete = lombok_generated
+                    && !(is_lombok_field_accessor(db, call.method)
+                        && arity_never_matches(db, &candidates, args.len()));
                 if !call.applicable
-                    && !lombok_generated
+                    && !may_be_incomplete
                     && !lambda_reported
                     && self.inapplicable_is_certain(
                         &candidates,
@@ -4447,16 +4484,13 @@ impl InferCtx<'_> {
         explicit_type_args: &[Ty],
     ) -> bool {
         let db = self.db;
+        if arity_never_matches(db, candidates, args.len()) {
+            return true;
+        }
         let sigs: Vec<_> = candidates
             .iter()
             .map(|candidate| (candidate, method_sig(db, candidate.id)))
             .collect();
-        let arity_never_matches = sigs
-            .iter()
-            .all(|(_, sig)| !sig.varargs && sig.params.len() != args.len());
-        if arity_never_matches {
-            return true;
-        }
         // 每个候选要么参数个数对不上，要么按实参推出的类型参数确定违反了上界。菱形构造的
         // 类型实参要和形参一起推断（`new TreeSet<>(cmp)` 传给 `T extends Collection<String>`
         // 时是 `TreeSet<String>`），单独推出的类型不能拿来判断上界

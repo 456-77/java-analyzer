@@ -14012,6 +14012,79 @@ public interface Logger { void info(String message); }
         );
     }
 
+    /// 字段访问器的形参个数是确定的，个数不对要报；实参类型不对、构造器、构建器和带
+    /// `@Delegate` 的类仍然不报。
+    #[test]
+    fn lombok_accessor_with_wrong_argument_count() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+class Main {
+    void run(User user, Forwarding forwarding) {
+        user.setId();
+        user.getId("x");
+        user.withId();
+        user.setId("ok");
+        user.setId(1);
+        user.setTags();
+        user.setTags("a", "b");
+        new User(1, 2, 3, 4);
+        User.builder().id();
+        forwarding.setName();
+        forwarding.addAll("a", "b");
+    }
+}
+//- /app/User.java
+package app;
+import lombok.*;
+@Data
+@With
+@Builder
+@AllArgsConstructor
+class User {
+    private String id;
+    private String tags;
+    void setTags(String... tags) {}
+}
+//- /app/Forwarding.java
+package app;
+import lombok.*;
+class Forwarding {
+    @Setter private String name;
+    @Delegate private Names names;
+}
+//- /app/Names.java
+package app;
+public class Names { public void addAll(String... names) {} }
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/With.java
+package lombok;
+public @interface With {}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/AllArgsConstructor.java
+package lombok;
+public @interface AllArgsConstructor {}
+//- /lombok/Setter.java
+package lombok;
+public @interface Setter {}
+//- /lombok/Delegate.java
+package lombok;
+public @interface Delegate {}
+"#,
+        );
+        assert_eq!(
+            diags,
+            ["setId", "getId", "withId"]
+                .map(|name| (DiagnosticCode::ArgumentMismatch, name.to_owned())),
+            "{diags:?}"
+        );
+    }
+
     /// `@ExtensionMethod` 给任意接收者类型加方法：带它的类（以及嵌套在里面的类）里不报找不到成员。
     #[test]
     fn lombok_extension_method_keeps_member_suppression() {
