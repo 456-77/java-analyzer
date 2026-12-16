@@ -157,4 +157,4 @@ error-level diagnostic on code that compiles is a bug. For building and testing,
 
 ## License
 
-MIT
+[MIT](LICENSE)

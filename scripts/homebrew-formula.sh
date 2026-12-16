@@ -24,7 +24,7 @@ cat <<RUBY
 class JavaAnalyzer < Formula
   desc "Java language server written in Rust"
   homepage "https://github.com/l0ng-ai/java-analyzer"
-  license any_of: ["MIT", "Apache-2.0"]
+  license "MIT"
 
   livecheck do
     url :homepage
