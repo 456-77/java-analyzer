@@ -444,6 +444,9 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
             },
         });
     }
+    if let Some(found) = crate::module_names::hover(db, file, position.offset) {
+        return Some(found);
+    }
     if let Some((range, def)) = definition_at(db, file, position.offset) {
         let mut info = hover_for_definition(db, &def);
         // 调用处：签名换成代入了接收者和推断出的类型实参之后的样子，声明的签名放在下面

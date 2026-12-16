@@ -34,6 +34,7 @@
 //! //? def m -> lib java.util.List#add   跳到依赖库 / JDK 里的类（`#成员` 可省略）
 //! //? def m -> lib a.b.C#m ~ "m(String s)"   并且在依赖库（`lib:`，没有打开）的源文件里
 //!                                定位到的声明（到 `{` 为止）包含这段文本
+//! //? def m -> module java.logging  跳到 JDK 或依赖库里的模块声明
 //! //? def m -> none              没有定义可跳
 //! //? typedef m -> a | lib ...   跳转到类型定义
 //! //? impl m -> a b              跳转到实现，恰好是这些位置
@@ -178,6 +179,8 @@ pub enum Target {
         /// `~ "文本"`：在依赖库（`lib:`）的源文件里定位到的声明包含这段文本
         decl: Option<String>,
     },
+    /// JDK 或依赖库里的模块声明
+    Module(String),
     None,
 }
 
@@ -424,6 +427,7 @@ fn parse_target(tokens: &[String]) -> Result<Target, String> {
     match tokens.first().map(String::as_str) {
         None => Err("`->` 后面缺少目标".to_owned()),
         Some("none") => Ok(Target::None),
+        Some("module") => Ok(Target::Module(word(tokens.get(1))?)),
         Some("lib") => {
             let spec = word(tokens.get(1))?;
             let (class, member) = match spec.split_once('#') {

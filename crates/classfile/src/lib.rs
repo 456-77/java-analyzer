@@ -110,7 +110,7 @@ pub struct ClassPath {
     /// 父类型二进制名 → 直接子类型在 `summaries` 里的下标
     subtypes: FxHashMap<SmolStr, Vec<u32>>,
     /// 各容器里的模块声明（同名的取靠前的），第一次用到时才读
-    modules: OnceLock<Vec<ModuleDescriptor>>,
+    modules: OnceLock<(Vec<ModuleDescriptor>, Vec<u32>)>,
     /// 出现在多个容器里的类：除了生效的那个之外还在哪些容器里（按容器顺序）
     shadowed: FxHashMap<SmolStr, Vec<u32>>,
 }
@@ -439,15 +439,31 @@ impl ClassPath {
 
     /// 类路径上的模块：JDK 的各个模块、模块化 jar、普通 jar 对应的自动模块。
     pub fn modules(&self) -> &[ModuleDescriptor] {
+        &self.indexed_modules().0
+    }
+
+    /// 声明模块 `name` 的容器（jar、JDK 镜像）的路径。
+    pub fn module_path(&self, name: &str) -> Option<&std::path::Path> {
+        let (modules, containers) = self.indexed_modules();
+        let idx = modules.iter().position(|m| m.name == name)?;
+        Some(self.containers[containers[idx] as usize].path())
+    }
+
+    /// 模块声明和与之一一对应的容器下标。
+    fn indexed_modules(&self) -> &(Vec<ModuleDescriptor>, Vec<u32>) {
         self.modules.get_or_init(|| {
             let mut res: Vec<ModuleDescriptor> = Vec::new();
+            let mut containers = Vec::new();
             let per_container = map_containers(&self.containers, |c| c.modules());
-            for module in per_container.into_iter().flatten() {
-                if !res.iter().any(|m| m.name == module.name) {
-                    res.push(module);
+            for (idx, modules) in per_container.into_iter().enumerate() {
+                for module in modules {
+                    if !res.iter().any(|m| m.name == module.name) {
+                        res.push(module);
+                        containers.push(idx as u32);
+                    }
                 }
             }
-            res
+            (res, containers)
         })
     }
 

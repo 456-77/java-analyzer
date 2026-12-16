@@ -49,7 +49,7 @@ class Account {
 
 | Directive | Meaning |
 |---|---|
-| `def m -> a`, `def m -> lib java.util.List#add`, `def m -> none` | Go to the marked declaration or a library class or member, or expect no result. |
+| `def m -> a`, `def m -> lib java.util.List#add`, `def m -> module java.logging`, `def m -> none` | Go to the marked declaration or a library class or member, or expect no result. |
 | `typedef m -> ...` | Go to type definition. Uses the same target syntax as `def`. |
 | `impl m -> a b` | Go to implementation and expect exactly these targets. |
 | `refs m = a b` | Find references and expect exactly these positions, excluding the declaration. |

@@ -171,6 +171,11 @@ impl LibraryFiles {
         else {
             return Ok(());
         };
+        self.want(jar);
+        Ok(())
+    }
+
+    fn want(&self, jar: PathBuf) {
         let mut wanted = self
             .wanted_sources
             .lock()
@@ -178,7 +183,6 @@ impl LibraryFiles {
         if wanted.1.insert(jar.clone()) {
             wanted.0.push(jar);
         }
-        Ok(())
     }
 
     /// 取出等着下载源码包的 jar。
@@ -305,6 +309,48 @@ impl LibraryFiles {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// 依赖库 / JDK 模块的 `module-info.java`，从源码包里解出来；没有源码包时返回 `None`，
+    /// 并记下这个 jar 等着下载。
+    pub fn materialize_module(
+        &self,
+        analysis: &Analysis,
+        module: &str,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some((container, sources)) = analysis.library_module(module)? else {
+            return Ok(None);
+        };
+        let Some(sources) = sources else {
+            if container.is_file() {
+                self.want(container);
+            }
+            return Ok(None);
+        };
+        let dir = self.cache_dir.join("src").join(fingerprint(&sources));
+        // JDK 的 `src.zip` 按模块分目录，库的 sources jar 放在根上
+        for entry in [
+            format!("{module}/module-info.java"),
+            "module-info.java".to_owned(),
+        ] {
+            let target = dir.join(&entry);
+            if !target.is_file()
+                && !read_source_entry(&sources, &entry)
+                    .is_some_and(|text| write_file(&target, &text))
+            {
+                continue;
+            }
+            write_origin(
+                &dir,
+                &DirOrigin::new(Some(&container), Some(sources.clone())),
+            );
+            self.path_containers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(target.clone(), container);
+            return Ok(Some(target));
+        }
+        Ok(None)
     }
 
     /// 返回包含 `binary_name` 的源文件路径。没有源码时生成桩代码，`decompile` 决定方法体是否反编译。

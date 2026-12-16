@@ -10,7 +10,7 @@ in patterns, `instanceof` and `switch` as a preview feature.
 
 ## Navigation
 
-Go to definition / declaration / type definition / implementation, find references, document highlights, workspace symbols (also dependency and JDK types, matched by CamelCase abbreviations such as `CHM`), call hierarchy, type hierarchy; implementations and subtypes include local and anonymous classes (`new Runnable() {…}`, also with a diamond: `new Comparator<>() {…}`) and enum constant bodies, and rename updates their overrides; names in Javadoc (`{@link Foo#bar(int)}`, `{@linkplain}`, `{@value}`, `@see`, `@throws`, `@param`) resolve for go to definition, hover, highlights and references, and are updated by rename
+Go to definition / declaration / type definition / implementation, find references, document highlights, workspace symbols (also dependency and JDK types, matched by CamelCase abbreviations such as `CHM`), call hierarchy, type hierarchy; implementations and subtypes include local and anonymous classes (`new Runnable() {…}`, also with a diamond: `new Comparator<>() {…}`) and enum constant bodies, and rename updates their overrides; names in Javadoc (`{@link Foo#bar(int)}`, `{@linkplain}`, `{@value}`, `@see`, `@throws`, `@param`) resolve for go to definition, hover, highlights and references, and are updated by rename. Module names in `module-info.java` (`requires`, `exports` / `opens` … `to`) go to the module declaration — for JDK and library modules the `module-info.java` in `src.zip` or the sources jar — and hover shows the module's directives.
 
 ## Completion
 

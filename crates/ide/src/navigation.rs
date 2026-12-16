@@ -32,6 +32,8 @@ pub enum NavFile {
         container: Option<u32>,
         member: Option<LibraryMember>,
     },
+    /// JDK 或依赖库里的模块声明
+    LibraryModule { module: SmolStr },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +333,9 @@ pub(crate) fn goto_definition(
             info: targets,
         });
     }
+    if let Some(found) = crate::module_names::goto_definition(db, file, position.offset) {
+        return Some(found);
+    }
     let (range, def) = definition_at(db, file, position.offset)?;
     let targets: Vec<NavigationTarget> = to_nav(db, &def).into_iter().collect();
     Some(RangeInfo {
@@ -366,6 +371,9 @@ pub(crate) fn goto_declaration(
     position: FilePosition,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let file = position_file(db, position)?;
+    if let Some(found) = crate::module_names::goto_definition(db, file, position.offset) {
+        return Some(found);
+    }
     let (range, def) = definition_at(db, file, position.offset)?;
     if let Definition::Method(method) = &def {
         if let Some(sup) = super_methods(db, *method).into_iter().next() {

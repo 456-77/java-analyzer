@@ -467,6 +467,7 @@ fn describe_target(scenario: &Scenario, target: &NavigationTarget) -> String {
                 target.name
             )
         }
+        NavFile::LibraryModule { module } => format!("module {module}"),
         NavFile::Library { class, member, .. } => match member {
             Some(member) => format!("lib {}#{}", class.replace(['/', '$'], "."), member.name),
             None => format!("lib {}", class.replace(['/', '$'], ".")),
@@ -726,6 +727,14 @@ impl Checker<'_> {
                             return Err(format!("不该有结果，实际: {actual:?}"));
                         }
                     }
+                    Target::Module(name) => {
+                        let hit = found.iter().any(|t| {
+                            matches!(&t.file, NavFile::LibraryModule { module } if module == name)
+                        });
+                        if !hit {
+                            return Err(format!("没有跳到库里的模块 {name}，实际: {actual:?}"));
+                        }
+                    }
                     Target::Library {
                         class,
                         member,
@@ -752,7 +761,7 @@ impl Checker<'_> {
                                         hit
                                     })
                             }
-                            NavFile::Source(_) => false,
+                            NavFile::Source(_) | NavFile::LibraryModule { .. } => false,
                         });
                         if !hit {
                             return Err(format!(

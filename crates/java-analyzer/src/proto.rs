@@ -391,6 +391,24 @@ pub fn nav_location(
                 focus_range: doc.range(nav.focus_range),
             }))
         }
+        NavFile::LibraryModule { module } => {
+            let Some(path) = snap.libraries.materialize_module(&snap.analysis, module)? else {
+                return Ok(None);
+            };
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| base_db::tr!("读取 {}", "Reading {}", path.display()))?;
+            let located = ide::locate_module_declaration(&text);
+            let doc = Doc::new(Arc::from(text), snap.config.encoding);
+            let (full_range, focus_range) = match located {
+                Some((full, focus)) => (doc.range(full), doc.range(focus)),
+                None => (Range::default(), Range::default()),
+            };
+            Ok(Some(NavLocation {
+                url: path_to_url(&path)?,
+                full_range,
+                focus_range,
+            }))
+        }
         NavFile::Library {
             class,
             container,
@@ -430,7 +448,10 @@ pub fn nav_locations(
 ) -> anyhow::Result<Vec<(usize, NavLocation)>> {
     let mut res = Vec::with_capacity(navs.len());
     for (idx, nav) in navs.iter().enumerate() {
-        if matches!(nav.file, NavFile::Library { .. }) {
+        if matches!(
+            nav.file,
+            NavFile::Library { .. } | NavFile::LibraryModule { .. }
+        ) {
             if library_budget == 0 {
                 continue;
             }

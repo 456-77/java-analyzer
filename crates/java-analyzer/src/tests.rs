@@ -7352,3 +7352,99 @@ fn attach_sources_applies_to_snapshot_only_libraries() {
     );
     client.shutdown();
 }
+
+/// 只导出 `demo/api` 的 `module demo.mod` 的 `module-info.class`。
+fn module_info_bytes() -> Vec<u8> {
+    fn utf8(bytes: &mut Vec<u8>, text: &str) {
+        bytes.push(1);
+        bytes.extend((text.len() as u16).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 53];
+    bytes.extend(8u16.to_be_bytes()); // 常量池 1..7
+    utf8(&mut bytes, "Module"); // 1
+    utf8(&mut bytes, "demo.mod"); // 2
+    bytes.extend([19, 0, 2]); // 3
+    utf8(&mut bytes, "demo/api"); // 4
+    bytes.extend([20, 0, 4]); // 5
+    utf8(&mut bytes, "module-info"); // 6
+    bytes.extend([7, 0, 6]); // 7
+    bytes.extend([0x80, 0x00, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend([0, 1, 0, 1]);
+    let body: [u8; 22] = [
+        0, 3, 0, 0, 0, 0, // 名字、flags、版本
+        0, 0, // requires
+        0, 1, 0, 5, 0, 0, 0, 0, // exports demo.api
+        0, 0, 0, 0, 0, 0, // opens、uses、provides
+    ];
+    bytes.extend((body.len() as u32).to_be_bytes());
+    bytes.extend(body);
+    bytes
+}
+
+#[test]
+fn module_names_navigate_to_library_and_jdk_module_info() {
+    const MODULE_INFO: &str =
+        "module app {\n    requires demo.mod;\n    requires java.logging;\n}\n";
+    let config =
+        "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/mod-1.jar\"]\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("src/module-info.java", MODULE_INFO),
+    ]);
+    write_jar(
+        &project.path("lib/mod-1.jar"),
+        &[("module-info.class", module_info_bytes())],
+    );
+    let real = "/** Demo. */\nmodule demo.mod {\n    exports demo.api;\n}\n";
+    write_jar(
+        &project.path("lib/mod-1-sources.jar"),
+        &[("module-info.java", real.as_bytes().to_vec())],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("src/module-info.java");
+    client.open(&url, MODULE_INFO);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let definition = |client: &mut Client, needle: &str| -> Value {
+        client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(MODULE_INFO, needle, 0, 1),
+            }),
+        )
+    };
+    let target = |value: &Value| -> (PathBuf, u64) {
+        let location = &value[0];
+        let uri: Url = serde_json::from_value(location["uri"].clone()).expect("应该返回 uri");
+        let line = location["range"]["start"]["line"].as_u64().unwrap();
+        (uri.to_file_path().unwrap(), line)
+    };
+
+    // jar 旁边的 `-sources.jar` 会自动挂上
+    let declared = client.request_raw(
+        "textDocument/declaration",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(MODULE_INFO, "demo.mod", 0, 1),
+        }),
+    );
+    assert!(target(&declared).0.ends_with("module-info.java"));
+    let (path, line) = target(&definition(&mut client, "demo.mod"));
+    assert!(path.ends_with("module-info.java"), "{path:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), real);
+    assert_eq!(line, 1);
+
+    // JDK 的模块从 `src.zip` 里打开
+    let has_sources = std::env::var_os("JAVA_HOME")
+        .is_some_and(|home| Path::new(&home).join("lib/src.zip").is_file());
+    if has_sources {
+        let (path, _) = target(&definition(&mut client, "java.logging"));
+        assert!(path.ends_with("java.logging/module-info.java"), "{path:?}");
+    }
+    client.shutdown();
+}

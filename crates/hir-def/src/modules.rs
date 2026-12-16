@@ -20,6 +20,8 @@ pub struct ModuleInfo {
     pub opens: Vec<(SmolStr, Vec<SmolStr>)>,
     /// 声明在工作区的哪个 `module-info.java` 里
     pub source: Option<SourceFile>,
+    /// 类路径上的模块所在的 jar / JDK 镜像
+    pub container: Option<std::path::PathBuf>,
     /// 没有模块描述的普通 jar 对应的自动模块（名字由文件名或清单推出来）
     pub automatic: bool,
 }
@@ -116,10 +118,12 @@ fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<ModuleGraph
                 exports: module.exports.clone(),
                 opens: module.opens.clone(),
                 source: Some(file),
+                container: None,
                 automatic: false,
             });
     }
-    for module in workspace(db).class_path(db).modules() {
+    let class_path = workspace(db).class_path(db);
+    for module in class_path.modules() {
         let name = SmolStr::new(&module.name);
         graph
             .modules
@@ -152,6 +156,7 @@ fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<ModuleGraph
                     })
                     .collect(),
                 source: None,
+                container: class_path.module_path(&module.name).map(Into::into),
                 automatic: module.automatic,
             });
     }

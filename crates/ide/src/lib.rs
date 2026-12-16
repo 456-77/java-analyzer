@@ -29,6 +29,7 @@ mod hover;
 mod incremental_tests;
 mod inlay_hints;
 mod library;
+mod module_names;
 mod move_class;
 mod move_refactoring;
 #[cfg(test)]
@@ -93,6 +94,7 @@ pub use crate::{
     hover::HoverResult,
     inlay_hints::{InlayHint, InlayKind},
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
+    module_names::locate_module_declaration,
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
     navigation::{NavFile, NavigationTarget},
     references::{
@@ -1111,6 +1113,15 @@ impl Analysis {
         container: Option<u32>,
     ) -> Cancellable<Option<LibraryClassInfo>> {
         self.with_db(|db| library::library_class_info(db, binary_name, container))
+    }
+
+    /// 类路径上的模块 `name` 在哪个 jar / JDK 镜像里，以及它配的源码包。
+    pub fn library_module(&self, name: &str) -> Cancellable<Option<(PathBuf, Option<PathBuf>)>> {
+        self.with_db(|db| {
+            let container = hir::module_graph(db).get(name)?.container.clone()?;
+            let sources = workspace(db).project(db).sources_of(&container);
+            Some((container, sources))
+        })
     }
 
     /// 磁盘路径对应的类路径容器下标（`archive` 参数选中的 jar）。
