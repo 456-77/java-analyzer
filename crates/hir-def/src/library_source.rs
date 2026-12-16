@@ -69,13 +69,9 @@ fn binary_type_key(ty: &TypeRef) -> String {
     }
 }
 
-fn doc_text(token: Option<syntax::SyntaxToken>) -> Option<String> {
-    token.map(|t| t.text().to_owned())
-}
-
 fn collect_class(decl: &ast::TypeDecl, binary_name: &str, out: &mut SourceFile) {
     let mut class = LibraryClassSource {
-        doc: doc_text(decl.doc_comment()),
+        doc: ast::doc_comment_text(decl.syntax()),
         ..Default::default()
     };
     let params_of = |list: Option<ast::ParamList>| -> Vec<(String, SmolStr)> {
@@ -91,10 +87,9 @@ fn collect_class(decl: &ast::TypeDecl, binary_name: &str, out: &mut SourceFile) 
     };
     if let Some(body) = decl.body() {
         for constant in body.enum_constants() {
-            if let (Some(name), Some(doc)) = (
-                constant.name(),
-                doc_text(ast::doc_comment(constant.syntax())),
-            ) {
+            if let (Some(name), Some(doc)) =
+                (constant.name(), ast::doc_comment_text(constant.syntax()))
+            {
                 class.fields.insert(SmolStr::new(name.text()), doc);
             }
         }
@@ -105,7 +100,7 @@ fn collect_class(decl: &ast::TypeDecl, binary_name: &str, out: &mut SourceFile) 
                     name: SmolStr::new(name.text()),
                     is_constructor: false,
                     params: params_of(method.param_list()),
-                    doc: doc_text(ast::doc_comment(&node)),
+                    doc: ast::doc_comment_text(&node),
                 });
             } else if let Some(constructor) = ast::ConstructorDecl::cast(node.clone()) {
                 let Some(name) = constructor.name() else {
@@ -115,10 +110,10 @@ fn collect_class(decl: &ast::TypeDecl, binary_name: &str, out: &mut SourceFile) 
                     name: SmolStr::new(name.text()),
                     is_constructor: true,
                     params: params_of(constructor.param_list()),
-                    doc: doc_text(ast::doc_comment(&node)),
+                    doc: ast::doc_comment_text(&node),
                 });
             } else if let Some(field) = ast::FieldDecl::cast(node.clone()) {
-                if let Some(doc) = doc_text(ast::doc_comment(&node)) {
+                if let Some(doc) = ast::doc_comment_text(&node) {
                     for declarator in field.declarators() {
                         if let Some(name) = declarator.name() {
                             class.fields.insert(SmolStr::new(name.text()), doc.clone());

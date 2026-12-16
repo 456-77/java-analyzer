@@ -451,6 +451,29 @@ class Main {
 }
 
 #[test]
+fn hover_shows_markdown_doc_comment() {
+    let fx = fixture(
+        r#"
+//- /Main.java
+class Main {
+    /// Adds two numbers, see [Math#addExact(int, int)].
+    ///
+    /// @param a first
+    static int add(int a, int b) { return a + b; }
+    void f() { ad$0d(1, 2); }
+}
+"#,
+    );
+    let result = hover::hover(&fx.db, position(&fx)).unwrap();
+    let docs = result.info.docs.as_deref().unwrap();
+    assert!(
+        docs.starts_with("Adds two numbers, see `Math.addExact(int, int)`."),
+        "{docs}"
+    );
+    assert!(docs.contains("`a` — first"), "{docs}");
+}
+
+#[test]
 fn hover_shows_type_parameter_docs() {
     let cases = [
         (

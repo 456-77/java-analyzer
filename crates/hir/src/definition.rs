@@ -143,7 +143,7 @@ impl Definition {
         }
     }
 
-    /// 声明前的文档注释原文（含 `/** */`）。
+    /// 声明前的文档注释原文（含 `/** */` 或 `///`）。
     pub fn doc_comment(&self, db: &dyn Db) -> Option<String> {
         if matches!(
             self,
@@ -168,7 +168,7 @@ impl Definition {
         } else {
             node
         };
-        ast::doc_comment(&doc_owner).map(|token| token.text().to_owned())
+        ast::doc_comment_text(&doc_owner)
     }
 
     /// 依赖库 / JDK 里的定义：文档注释来自源码包（`src.zip`、sources jar）。

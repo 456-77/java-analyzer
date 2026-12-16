@@ -363,6 +363,34 @@ public final class Str {
     }
 
     #[test]
+    fn markdown_doc_comment_text() {
+        // Expected texts follow the javadoc tool of JDK 25
+        for (comments, expected) in [
+            ("/// one\n    /// two", Some("/// one\n/// two")),
+            ("/// one\n\n    /// two", Some("/// two")),
+            ("/// one\n    // plain\n    /// two", Some("/// two")),
+            ("/// one\n    // plain", Some("/// one")),
+            ("/** one */\n    /// two", Some("/// two")),
+            ("/// one\n    /** two */", Some("/** two */")),
+            ("// plain", None),
+        ] {
+            let node = check_ok(&format!(
+                "class A {{\n    {comments}\n    void f() {{}}\n}}\n"
+            ));
+            let method = node.descendants().find_map(ast::MethodDecl::cast).unwrap();
+            assert_eq!(
+                ast::doc_comment_text(method.syntax()).as_deref(),
+                expected,
+                "{comments}"
+            );
+        }
+        // A separator line is not a doc comment
+        let node = check_ok("class A {\n    //////////\n    void f() {}\n}\n");
+        let method = node.descendants().find_map(ast::MethodDecl::cast).unwrap();
+        assert_eq!(ast::doc_comment_text(method.syntax()), None);
+    }
+
+    #[test]
     fn statements_and_expressions() {
         check_ok(
             r#"

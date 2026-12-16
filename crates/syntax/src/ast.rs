@@ -108,3 +108,42 @@ pub fn doc_comment(node: &SyntaxNode) -> Option<SyntaxToken> {
     }
     res
 }
+
+/// 声明节点开头附着的文档注释原文：`/** ... */`，或者连续的 `///` 行（JEP 467）。两种都有时
+/// 取最后一个；空行和别的注释隔开前后两段 `///`。
+pub fn doc_comment_text(node: &SyntaxNode) -> Option<String> {
+    let mut res: Option<String> = None;
+    let mut in_markdown = false;
+    for element in node.children_with_tokens() {
+        let rowan::NodeOrToken::Token(token) = element else {
+            break;
+        };
+        let text = token.text();
+        match token.kind() {
+            SyntaxKind::WHITESPACE => in_markdown &= text.matches('\n').count() < 2,
+            SyntaxKind::DOC_COMMENT => {
+                res = Some(text.to_owned());
+                in_markdown = false;
+            }
+            SyntaxKind::LINE_COMMENT if is_markdown_doc_line(text) => {
+                match &mut res {
+                    Some(doc) if in_markdown => {
+                        doc.push('\n');
+                        doc.push_str(text);
+                    }
+                    _ => res = Some(text.to_owned()),
+                }
+                in_markdown = true;
+            }
+            kind if kind.is_trivia() => in_markdown = false,
+            _ => break,
+        }
+    }
+    res
+}
+
+/// `/// ...`。`//////` 这样的分隔线不算文档。
+fn is_markdown_doc_line(text: &str) -> bool {
+    text.strip_prefix("///")
+        .is_some_and(|rest| !rest.starts_with('/'))
+}
