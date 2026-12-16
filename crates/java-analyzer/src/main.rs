@@ -392,6 +392,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::ExtractInterface as lsp::request::Request>::METHOD,
                 <lsp_ext::ChangeSignatureInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::ChangeSignature as lsp::request::Request>::METHOD,
+                <lsp_ext::InvertBooleanInfo as lsp::request::Request>::METHOD,
+                <lsp_ext::InvertBoolean as lsp::request::Request>::METHOD,
                 <lsp_ext::PullUpInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::PullUp as lsp::request::Request>::METHOD,
                 <lsp_ext::PushDownInfo as lsp::request::Request>::METHOD,

@@ -29,6 +29,7 @@ mod fields;
 mod fixes;
 mod intentions;
 mod introduce;
+mod invert_boolean;
 mod occurrences;
 mod package_mismatch;
 mod quick_fixes;
@@ -42,6 +43,8 @@ pub(crate) use extract_interface::{extract_interface_edit, extract_interface_inf
 pub use extract_interface::{
     ExtractInterfaceInfo, ExtractInterfaceMember, RefactorProblem, RefactorSeverity,
 };
+pub(crate) use invert_boolean::{invert_boolean_edit, invert_boolean_info};
+pub use invert_boolean::{InvertBooleanInfo, InvertBooleanKind};
 pub(crate) use refactor::group_edits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

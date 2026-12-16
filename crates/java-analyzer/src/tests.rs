@@ -5482,6 +5482,61 @@ fn change_signature_info_and_edit() {
 }
 
 #[test]
+fn invert_boolean_info_and_edit() {
+    let project = TempProject::new(&[
+        (
+            "src/app/Door.java",
+            "package app;\npublic class Door {\n    public boolean open;\n    public boolean locked;\n    void toggle(boolean b) { open &= b; locked = b; }\n}\n",
+        ),
+        (
+            "src/app/Main.java",
+            "package app;\nclass Main {\n    boolean run(Door door) { return !door.locked; }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Door.java");
+    let text = std::fs::read_to_string(project.path("src/app/Door.java")).unwrap();
+    client.open(&url, &text);
+    let at = |line: u32, character: u32| json!({ "textDocument": { "uri": url }, "position": { "line": line, "character": character } });
+
+    let info = client.request_raw("java-analyzer/invertBooleanInfo", at(3, 20));
+    assert_eq!(info["kind"], "field");
+    assert_eq!(info["name"], "locked");
+    assert_eq!(info["suggestedName"], "notLocked");
+    assert_eq!(info["problems"], json!([]));
+
+    let mut params = at(3, 20);
+    params["newName"] = json!("unlocked");
+    let result = client.request_raw("java-analyzer/invertBoolean", params);
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("unlocked = true"), "{json}");
+    assert!(json.contains("!b"), "{json}");
+    assert!(json.contains("\"newText\":\"door.unlocked\""), "{json}");
+
+    // `open &= b` 不能改写：Info 列出问题，Edit 只返回问题
+    let info = client.request_raw("java-analyzer/invertBooleanInfo", at(2, 20));
+    assert_eq!(info["problems"][0]["severity"], "error");
+    assert!(
+        info["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("&="),
+        "{info}"
+    );
+    let mut params = at(2, 20);
+    params["newName"] = json!("closed");
+    let refused = client.request_raw("java-analyzer/invertBoolean", params);
+    assert_eq!(refused["edit"], Value::Null);
+    assert_eq!(refused["problems"][0]["severity"], "error");
+
+    // 不是布尔符号
+    let none = client.request_raw("java-analyzer/invertBooleanInfo", at(1, 15));
+    assert_eq!(none, Value::Null);
+    client.shutdown();
+}
+
+#[test]
 fn pull_up_info_and_edit_move_dependencies() {
     let project = TempProject::new(&[
         (

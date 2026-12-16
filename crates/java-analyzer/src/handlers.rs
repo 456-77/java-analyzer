@@ -2230,6 +2230,62 @@ pub fn change_signature(
     Ok(result)
 }
 
+/// `java-analyzer/invertBooleanInfo`：光标处的布尔符号、建议的新名字和不能改写的用法。
+pub fn invert_boolean_info(
+    snap: Snapshot,
+    params: lsp_ext::InvertBooleanInfoParams,
+) -> anyhow::Result<Option<lsp_ext::InvertBooleanInfoResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let Some(info) = snap.analysis.invert_boolean_info(position)? else {
+        return Ok(None);
+    };
+    Ok(Some(lsp_ext::InvertBooleanInfoResult {
+        kind: match info.kind {
+            ide::InvertBooleanKind::Local => lsp_ext::InvertBooleanKind::Local,
+            ide::InvertBooleanKind::Parameter => lsp_ext::InvertBooleanKind::Parameter,
+            ide::InvertBooleanKind::Field => lsp_ext::InvertBooleanKind::Field,
+            ide::InvertBooleanKind::Method => lsp_ext::InvertBooleanKind::Method,
+        },
+        name: info.name,
+        suggested_name: info.suggested_name,
+        problems: info.problems.into_iter().map(extract_problem).collect(),
+    }))
+}
+
+/// `java-analyzer/invertBoolean`：按对话框里的新名字重新计算编辑，不保存 Info 的状态。
+pub fn invert_boolean(
+    snap: Snapshot,
+    params: lsp_ext::InvertBooleanParams,
+) -> anyhow::Result<lsp_ext::InvertBooleanResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let result = match snap
+        .analysis
+        .invert_boolean_edit(position, &params.new_name)?
+    {
+        Ok(change) => lsp_ext::InvertBooleanResult {
+            edit: Some(proto::workspace_edit(&snap, &change)?),
+            problems: Vec::new(),
+        },
+        Err(problems) => lsp_ext::InvertBooleanResult {
+            edit: None,
+            problems: problems.into_iter().map(extract_problem).collect(),
+        },
+    };
+    Ok(result)
+}
+
 fn change_signature_error(message: &str) -> lsp_ext::ChangeSignatureResult {
     lsp_ext::ChangeSignatureResult {
         edit: None,

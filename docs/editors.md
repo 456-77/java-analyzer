@@ -892,6 +892,43 @@ incompatible with a still-generic method, or require arguments for an implicit
 `super()` in a subclass that declares no constructor. After adding a checked exception,
 update callers with `try` or `throws` as needed.
 
+### `java-analyzer/invertBooleanInfo` and `java-analyzer/invertBoolean`
+
+Invert Boolean renames a boolean local variable, parameter, field or method and inverts its
+meaning. The information request returns null when the position is not on one of them.
+
+```jsonc
+// Parameters: position on the declaration or on a use
+{ "textDocument": { "uri": "file:///w/src/app/Door.java" }, "position": { "line": 2, "character": 20 } }
+// Result
+{
+  "kind": "field",                   // local | parameter | field | method
+  "name": "locked",
+  "suggestedName": "notLocked",      // isReady -> isNotReady, notReady -> ready
+  "problems": []                     // Uses that cannot be rewritten, computed with suggestedName
+}
+```
+
+Send the same position to `invertBoolean` along with `newName`.
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Door.java" },
+  "position": { "line": 2, "character": 20 },
+  "newName": "unlocked"
+}
+```
+
+The response contains an LSP `WorkspaceEdit` and problems in the Extract Interface format.
+The edit renames the symbol like `textDocument/rename` and negates every value it receives:
+the initializer, assigned values, the returned values of the method and of its overrides, and
+the arguments of every call for a parameter. A field without an initializer gets `= true`.
+`true` and `false` are swapped, comparisons are flipped, and a read `x` becomes `!y` while
+`!x` becomes `y`, so no double negation is produced. Compound assignments (`&=`, `|=`, `^=`),
+assignments whose value is used, method references, record components, fields with Lombok
+accessors and parameters of overriding, overridden or varargs methods are reported as errors
+with a null edit. An invalid identifier, a name clash or the unchanged name is also an error.
+
 ### `java-analyzer/pullUpInfo`, `java-analyzer/pullUp`, `java-analyzer/pushDownInfo` and `java-analyzer/pushDown`
 
 The pull-up and push-down refactorings use the same stateless information and edit

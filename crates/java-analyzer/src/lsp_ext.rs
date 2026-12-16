@@ -518,6 +518,64 @@ pub struct ChangeSignatureResult {
     pub problems: Vec<RefactorProblem>,
 }
 
+/// 对话框驱动的 Invert Boolean：`Info` 返回光标处的布尔符号、建议的新名字和问题，
+/// `invertBoolean` 按新名字返回编辑和问题。服务器不保存状态。
+pub enum InvertBooleanInfo {}
+pub enum InvertBoolean {}
+
+impl lsp_types::request::Request for InvertBooleanInfo {
+    type Params = InvertBooleanInfoParams;
+    type Result = Option<InvertBooleanInfoResult>;
+    const METHOD: &'static str = "java-analyzer/invertBooleanInfo";
+}
+
+impl lsp_types::request::Request for InvertBoolean {
+    type Params = InvertBooleanParams;
+    type Result = InvertBooleanResult;
+    const METHOD: &'static str = "java-analyzer/invertBoolean";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvertBooleanInfoParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InvertBooleanKind {
+    Local,
+    Parameter,
+    Field,
+    Method,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvertBooleanInfoResult {
+    pub kind: InvertBooleanKind,
+    pub name: String,
+    pub suggested_name: String,
+    /// 按建议的名字计算时遇到的问题（比如不能改写的用法）
+    pub problems: Vec<RefactorProblem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvertBooleanParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvertBooleanResult {
+    pub edit: Option<WorkspaceEdit>,
+    pub problems: Vec<RefactorProblem>,
+}
+
 /// 对话框驱动的 Pull Members Up / Push Members Down。`Info` 返回类、目标成员和可去的位置；
 /// `pullUp` / `pushDown` 按当前文本重新计算，服务器不保存状态。
 pub enum PullUpInfo {}

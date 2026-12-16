@@ -360,7 +360,7 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
 /// 判断（[`overridden_methods`]）。判断不了的方法（形参类型解析不出来、泛型方法的类型参数
 /// 上界不完全相同）按粗略的覆写链（[`refers_to`] 的判断，[`loose_method_family`]）决定
 /// 要不要算进来。
-fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
+pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
     let is_static = |m: MethodId| hir::method_flags(db, m).is_some_and(|f| f.is_static());
     let Some(name) = Definition::Method(method).name(db) else {
         return vec![method];

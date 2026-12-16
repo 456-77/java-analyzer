@@ -28,6 +28,8 @@ mod hover;
 #[cfg(test)]
 mod incremental_tests;
 mod inlay_hints;
+#[cfg(test)]
+mod invert_boolean_tests;
 mod library;
 mod module_names;
 mod move_class;
@@ -74,8 +76,8 @@ pub use salsa::Cancelled;
 pub use crate::{
     aop_markers::{AopAdviceKind, AopMarker, AopMarkerDirection, AopMarkerTarget},
     assists::{
-        Assist, AssistKind, ExtractInterfaceInfo, ExtractInterfaceMember, RefactorProblem,
-        RefactorSeverity,
+        Assist, AssistKind, ExtractInterfaceInfo, ExtractInterfaceMember, InvertBooleanInfo,
+        InvertBooleanKind, RefactorProblem, RefactorSeverity,
     },
     beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
     change_signature::{
@@ -862,6 +864,23 @@ impl Analysis {
         members: &[String],
     ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
         self.with_db(|db| assists::extract_interface_edit(db, position, name, package, members))
+    }
+
+    /// Invert Boolean 对话框的数据：光标处的布尔符号、建议的新名字和不能改写的用法。
+    pub fn invert_boolean_info(
+        &self,
+        position: FilePosition,
+    ) -> Cancellable<Option<InvertBooleanInfo>> {
+        self.with_db(|db| assists::invert_boolean_info(db, position))
+    }
+
+    /// 按对话框里的新名字计算 Invert Boolean 的编辑；服务器不保存 Info 的状态。
+    pub fn invert_boolean_edit(
+        &self,
+        position: FilePosition,
+        new_name: &str,
+    ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
+        self.with_db(|db| assists::invert_boolean_edit(db, position, new_name))
     }
 
     /// 光标处的声明的签名被改过（`tracker` 是这个文件的签名记录）：按新签名更新用法的操作。
