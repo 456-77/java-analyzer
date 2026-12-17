@@ -10,6 +10,7 @@ use hir::{
     Semantics, Ty, TypeNs, TypeScope,
 };
 use ide_db::annotations::{annotation_site, AnnotationSite};
+use ide_db::SymbolKind;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use syntax::{
@@ -165,6 +166,13 @@ pub(crate) enum ContextKind {
     /// `{@link #|}`、`{@link Foo#|}`：成员。`ty` 为空时是被注释的声明所在的类
     JavadocMember {
         ty: Vec<SmolStr>,
+    },
+    /// 字段、局部变量、形参、foreach 变量和模式变量的名字：`OrderService |`
+    DeclName {
+        ty: Ty,
+        kind: SymbolKind,
+        /// 同一作用域里已经声明的名字，不再给出
+        taken: Vec<SmolStr>,
     },
     /// 类型声明头里名字、类型参数或已有子句之后（`class Foo impl|`）：还能写的子句关键字
     DeclHeader {
@@ -548,6 +556,75 @@ impl<'a> CompletionContext<'a> {
         self.original_node(fake.syntax()).and_then(ast::Expr::cast)
     }
 
+    /// `Type |` 里正在写的变量名。方法名、类名、`catch` 形参和没有类型的位置不补全。
+    fn decl_name_context(&self, name: &SyntaxNode) -> Option<ContextKind> {
+        let parent = name.parent()?;
+        let (owner, kind) = match parent.kind() {
+            SyntaxKind::VARIABLE_DECLARATOR => {
+                let owner = parent.parent()?;
+                let kind = match owner.kind() {
+                    SyntaxKind::FIELD_DECL => SymbolKind::Field,
+                    SyntaxKind::LOCAL_VAR_DECL | SyntaxKind::RESOURCE => SymbolKind::Local,
+                    _ => return None,
+                };
+                (owner, kind)
+            }
+            SyntaxKind::PARAM => {
+                let owner = parent.parent()?;
+                if owner.kind() == SyntaxKind::CATCH_CLAUSE {
+                    return None;
+                }
+                (parent.clone(), SymbolKind::Param)
+            }
+            SyntaxKind::TYPE_PATTERN => (parent.clone(), SymbolKind::Local),
+            _ => return None,
+        };
+        let ty = owner.children().find_map(ast::Type::cast)?;
+        let ty = self.resolve_fake_type(&ty);
+        let declared = |container: &SyntaxNode| -> Vec<SmolStr> {
+            container
+                .children()
+                .filter(|n| {
+                    matches!(
+                        n.kind(),
+                        SyntaxKind::VARIABLE_DECLARATOR | SyntaxKind::PARAM
+                    )
+                })
+                .filter_map(|n| n.children().find_map(ast::Name::cast))
+                .map(|n| n.text())
+                .collect()
+        };
+        let mut taken: Vec<SmolStr> = match parent.kind() {
+            // 类体里所有字段，形参列表里所有形参，同一条声明里的其他名字
+            _ if kind == SymbolKind::Field => owner
+                .parent()
+                .map(|body| {
+                    body.children()
+                        .flat_map(|member| declared(&member))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            SyntaxKind::PARAM => owner
+                .parent()
+                .map(|list| declared(&list))
+                .unwrap_or_default(),
+            _ => declared(&owner),
+        };
+        let in_method_signature = owner
+            .parent()
+            .is_some_and(|list| list.kind() == SyntaxKind::PARAM_LIST);
+        if !in_method_signature {
+            taken.extend(
+                crate::completions::visible_locals(self)
+                    .into_iter()
+                    .filter(|local| !local.decl_range.contains_inclusive(self.offset))
+                    .map(|local| SmolStr::new(local.name.as_str())),
+            );
+        }
+        taken.retain(|name| !name.contains(MARKER));
+        Some(ContextKind::DeclName { ty, kind, taken })
+    }
+
     fn resolve_fake_type(&self, ty: &ast::Type) -> Ty {
         let node = self.original_node(ty.syntax()).and_then(ast::Type::cast);
         self.sema
@@ -556,8 +633,10 @@ impl<'a> CompletionContext<'a> {
 
     fn classify(&mut self, fake_token: &SyntaxToken) -> Option<ContextKind> {
         let name_ref = fake_token.parent()?;
+        if name_ref.kind() == SyntaxKind::NAME {
+            return self.decl_name_context(&name_ref);
+        }
         if name_ref.kind() != SyntaxKind::NAME_REF {
-            // 声明处的名字（`int fo|`）等位置不补全
             return None;
         }
         let parent = name_ref.parent()?;

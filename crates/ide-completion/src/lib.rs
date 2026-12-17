@@ -183,6 +183,10 @@ pub fn completions(
                 extras::expr_keywords(&mut acc, &ctx, false);
             }
         }
+        ContextKind::DeclName { ty, kind, taken } => {
+            prefix_dependent = true;
+            smart::declaration_names(&mut acc, &ctx, ty, *kind, taken);
+        }
         ContextKind::DeclHeader { keywords } => {
             for kw in keywords {
                 acc.add_keyword(&ctx, kw);

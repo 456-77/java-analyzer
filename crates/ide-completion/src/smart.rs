@@ -1,12 +1,15 @@
 //! 按期望类型给出的候选：`new` 之后期望类型的实现类、函数式接口位置的 lambda、
-//! 期望某个类时它自己的常量（枚举常量、`BigDecimal.ZERO`）和静态工厂方法（`Duration.ofSeconds(…)`）。
+//! 期望某个类时它自己的常量（枚举常量、`BigDecimal.ZERO`）和静态工厂方法（`Duration.ofSeconds(…)`），
+//! 以及声明的变量名。
 
 use hir::{
-    all_fields, class_data, is_assignable, method_sig, ClassId, ClassKind, MethodId, Subst, Ty,
+    all_fields, class_data, is_assignable, lookup_class, method_sig, ClassId, ClassKind, MethodId,
+    Subst, Ty,
 };
 use ide_db::{
     imports::importable_name, imports::insert_import, render::method_params, SymbolKind, TextEdit,
 };
+use smol_str::SmolStr;
 use syntax::SyntaxKind;
 
 use crate::{
@@ -445,5 +448,160 @@ fn static_factories(
             item.score += score::EXACT_PREFIX;
         }
         acc.add(item);
+    }
+}
+
+/// 按驼峰拆词，连续的大写字母算一个词：`HTTPClient` → `HTTP`、`Client`。
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '_' || *c == '$' {
+            words.push(String::new());
+            continue;
+        }
+        let boundary = words.is_empty()
+            || words.last().is_some_and(String::is_empty)
+            || (c.is_uppercase()
+                && (chars[i - 1].is_lowercase()
+                    || chars[i - 1].is_ascii_digit()
+                    || (chars[i - 1].is_uppercase()
+                        && chars.get(i + 1).is_some_and(|next| next.is_lowercase()))));
+        if boundary && !words.last().is_some_and(String::is_empty) {
+            words.push(String::new());
+        }
+        if let Some(last) = words.last_mut() {
+            last.push(*c);
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// 类型名起的变量名，从长到短：`OrderService` → `orderService`、`service`。
+fn name_variants(type_name: &str) -> Vec<String> {
+    let words = name_words(type_name);
+    (0..words.len())
+        .filter_map(|start| {
+            let mut head = words[start].chars();
+            let first = head.next()?;
+            // 开头的缩写整个小写：`URLConnection` → `urlConnection`
+            let lead: String = if words[start].chars().all(|c| !c.is_lowercase()) {
+                words[start].to_lowercase()
+            } else {
+                first.to_lowercase().chain(head).collect()
+            };
+            Some(
+                std::iter::once(lead)
+                    .chain(words[start + 1..].iter().cloned())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// 英文复数：`repository` → `repositories`，`address` → `addresses`。
+fn plural(name: &str) -> String {
+    let consonant_y = name.strip_suffix('y').filter(|stem| {
+        stem.chars()
+            .last()
+            .is_some_and(|c| !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'))
+    });
+    if let Some(stem) = consonant_y {
+        format!("{stem}ies")
+    } else if ["s", "x", "z", "ch", "sh"]
+        .iter()
+        .any(|end| name.ends_with(end))
+    {
+        format!("{name}es")
+    } else {
+        format!("{name}s")
+    }
+}
+
+fn is_collection(db: &dyn base_db::Db, class: ClassId) -> bool {
+    ["java/util/Collection", "java/lang/Iterable"]
+        .iter()
+        .filter_map(|name| lookup_class(db, name))
+        .any(|sup| sup == class || hir::is_subclass_of(db, class, sup))
+}
+
+fn class_names(db: &dyn base_db::Db, class: ClassId) -> Vec<String> {
+    class_data(db, class)
+        .map(|data| name_variants(&data.name))
+        .unwrap_or_default()
+}
+
+/// 由声明的类型推出的变量名，最可能的排在前面。数组和只有一个类型实参的集合给出复数形式。
+fn names_for_type(db: &dyn base_db::Db, ty: &Ty) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    match ty {
+        Ty::Array(_) => {
+            let mut element = ty;
+            while let Ty::Array(inner) = element {
+                element = inner;
+            }
+            let singular = match element {
+                Ty::Primitive(p) => vec![p.name().to_owned()],
+                Ty::Class(class, _) => class_names(db, *class),
+                _ => Vec::new(),
+            };
+            names.extend(singular.iter().map(|n| plural(n)));
+        }
+        Ty::Class(class, args) => {
+            let element = match &args[..] {
+                [arg] if is_collection(db, *class) => arg.wildcard_bound(db).as_class(),
+                _ => None,
+            };
+            if let Some(element) = element {
+                let singular = class_names(db, element);
+                let data = class_data(db, *class);
+                let kind = data
+                    .as_ref()
+                    .and_then(|d| ["List", "Set"].into_iter().find(|k| d.name.ends_with(k)));
+                let full = singular.first().cloned();
+                names.extend(full.iter().map(|n| plural(n)));
+                if let Some((full, kind)) = full.zip(kind) {
+                    names.push(format!("{full}{kind}"));
+                }
+                names.extend(singular.iter().skip(1).map(|n| plural(n)));
+            } else {
+                names = class_names(db, *class);
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+/// 变量名不能是关键字：`Class` → `aClass`。
+fn legal_name(name: String) -> String {
+    if SyntaxKind::from_keyword(&name).is_some()
+        || SyntaxKind::from_contextual_keyword(&name).is_some()
+    {
+        let mut chars = name.chars();
+        let head = chars.next().map(|c| c.to_uppercase().to_string());
+        format!("a{}{}", head.unwrap_or_default(), chars.as_str())
+    } else {
+        name
+    }
+}
+
+/// `OrderService |`：按声明的类型给出变量名。
+pub(crate) fn declaration_names(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    ty: &Ty,
+    kind: SymbolKind,
+    taken: &[SmolStr],
+) {
+    let mut seen: Vec<String> = Vec::new();
+    for name in names_for_type(ctx.db, ty).into_iter().map(legal_name) {
+        if taken.iter().any(|t| *t == name) || seen.contains(&name) {
+            continue;
+        }
+        // 先给出的排在前面，名次之间的差距大于使用次数的加成
+        acc.add_name(ctx, &name, kind, &ty.display(ctx.db), seen.len());
+        seen.push(name);
     }
 }

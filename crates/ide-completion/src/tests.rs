@@ -1334,6 +1334,92 @@ class Main {}
     assert!(!labels.contains(&"bbb"), "{labels:?}");
 }
 
+fn name_labels(body: &str) -> Vec<String> {
+    let items = complete(&format!(
+        "import java.util.*;\nclass OrderService {{}}\nclass UserRepository {{}}\nclass HTTPClient {{}}\nclass Main {{\n{body}\n}}\n"
+    ));
+    items.into_iter().map(|item| item.label).collect()
+}
+
+/// 声明里类型后面的名字按类型起：全名在前，然后是去掉前面的词的短名。
+#[test]
+fn declaration_name_from_type_in_every_declaration() {
+    for body in [
+        "    private OrderService $0;",
+        "    void f(OrderService $0) {}",
+        "    void f() { OrderService $0 = null; }",
+        "    void f() { for (OrderService $0 : repos()) {} }",
+        "    void f(Object o) { if (o instanceof OrderService $0) {} }",
+        "    void f() { try (OrderService $0 = null) {} }",
+    ] {
+        assert_eq!(name_labels(body), ["orderService", "service"], "{body}");
+    }
+}
+
+#[test]
+fn declaration_name_uses_plural_for_collections_and_arrays() {
+    assert_eq!(
+        name_labels("    List<UserRepository> $0;"),
+        ["userRepositories", "userRepositoryList", "repositories"]
+    );
+    assert_eq!(
+        name_labels("    Set<? extends OrderService> $0;"),
+        ["orderServices", "orderServiceSet", "services"]
+    );
+    assert_eq!(
+        name_labels("    UserRepository[] $0;"),
+        ["userRepositories", "repositories"]
+    );
+    assert_eq!(name_labels("    int[][] $0;"), ["ints"]);
+    // 有两个类型实参的泛型类按类自己的名字
+    assert_eq!(name_labels("    Map<String, Integer> $0;"), ["map"]);
+}
+
+#[test]
+fn declaration_name_splits_acronyms() {
+    assert_eq!(name_labels("    HTTPClient $0;"), ["httpClient", "client"]);
+}
+
+#[test]
+fn declaration_name_skips_declared_names_and_filters_by_prefix() {
+    assert_eq!(
+        name_labels("    OrderService service;\n    OrderService $0;"),
+        ["orderService"]
+    );
+    assert_eq!(
+        name_labels("    void f(OrderService service, OrderService $0) {}"),
+        ["orderService"]
+    );
+    assert_eq!(
+        name_labels("    void f() { OrderService orderService = null; OrderService $0 }"),
+        ["service"]
+    );
+    assert_eq!(
+        name_labels("    void f() { OrderService orderS$0 }"),
+        ["orderService"]
+    );
+}
+
+#[test]
+fn declaration_name_avoids_keywords() {
+    let items = complete("class Main {\n    Class<?> $0;\n}\n");
+    assert_eq!(labels(&items), ["aClass"]);
+}
+
+/// 没有可推的名字的位置不给：基本类型、`void`、方法名、`catch` 形参、`var`。
+#[test]
+fn no_declaration_name_without_a_type_to_derive_from() {
+    for body in [
+        "    int $0;",
+        "    void $0() {}",
+        "    OrderService $0() { return null; }",
+        "    void f() { try {} catch (RuntimeException $0) {} }",
+        "    void f() { var $0 = 1; }",
+    ] {
+        assert!(name_labels(body).is_empty(), "{body}");
+    }
+}
+
 #[test]
 fn unimported_qualifier_with_empty_prefix_attaches_import_to_every_item() {
     let items = complete(

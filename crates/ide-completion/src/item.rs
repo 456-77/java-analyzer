@@ -734,6 +734,29 @@ impl Completions {
         self.add(item);
     }
 
+    /// 声明的变量名；`rank` 越小越靠前。
+    pub(crate) fn add_name(
+        &mut self,
+        ctx: &CompletionContext<'_>,
+        name: &str,
+        kind: SymbolKind,
+        detail: &str,
+        rank: usize,
+    ) {
+        if !Self::matches(ctx, name) {
+            return;
+        }
+        let rank = rank.min(8) as i32;
+        let mut item = Self::base(
+            ctx,
+            name,
+            CompletionItemKind::Symbol(kind),
+            score::LOCAL - rank * 10,
+        );
+        item.detail = Some(detail.to_owned());
+        self.add(item);
+    }
+
     /// 片段。`body` 里的换行会自动接上当前行的缩进。
     pub(crate) fn add_snippet(
         &mut self,
