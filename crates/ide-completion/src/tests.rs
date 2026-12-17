@@ -1401,3 +1401,121 @@ fn static_factories_respect_the_prefix() {
     assert!(names.contains(&"Span.ofSeconds(…)"), "{names:?}");
     assert!(!names.contains(&"Span.ofMillis(…)"), "{names:?}");
 }
+
+fn lambda_details(items: &[CompletionItem]) -> Vec<(&str, &str)> {
+    items
+        .iter()
+        .filter(|i| i.label.contains("->"))
+        .map(|i| (i.label.as_str(), i.detail.as_deref().unwrap_or("")))
+        .collect()
+}
+
+/// 重载构造器的实参位置：每个函数式接口形参各给一个 lambda，不是函数式接口的不给。
+#[test]
+fn lambda_for_overloaded_constructor() {
+    let items = complete(
+        r#"
+import java.util.function.Supplier;
+class Task {
+    Task(Runnable r) {}
+    Task(String name) {}
+    Task(Supplier<String> s) {}
+}
+class Main {
+    void f() {
+        Task t = new Task($0);
+    }
+}
+"#,
+    );
+    let lambdas = lambda_details(&items);
+    assert!(lambdas.contains(&("() -> {}", "Runnable")), "{lambdas:?}");
+    assert!(
+        lambdas
+            .iter()
+            .any(|(l, d)| *l == "() -> " && d.starts_with("Supplier")),
+        "{lambdas:?}"
+    );
+    assert_eq!(lambdas.len(), 2, "{lambdas:?}");
+}
+
+#[test]
+fn lambda_for_overloaded_method() {
+    let items = complete(
+        r#"
+import java.util.function.Consumer;
+class Main {
+    void run(Runnable r) {}
+    void run(Consumer<String> c) {}
+    void run(int n) {}
+    void f() {
+        run($0);
+    }
+}
+"#,
+    );
+    let lambdas = lambda_details(&items);
+    assert!(lambdas.contains(&("() -> {}", "Runnable")), "{lambdas:?}");
+    assert!(
+        lambdas
+            .iter()
+            .any(|(l, d)| *l == "s -> " && d.starts_with("Consumer")),
+        "{lambdas:?}"
+    );
+}
+
+/// 光标前已经写了的实参和实参个数会筛掉不适用的重载。
+#[test]
+fn lambda_for_overloaded_call_is_narrowed_by_written_arguments() {
+    let items = complete(
+        r#"
+import java.util.function.Consumer;
+class Main {
+    void run(int id, Consumer<String> c) {}
+    void run(String name, Runnable r) {}
+    void run(String name, int n, Runnable r) {}
+    void f() {
+        run("a", $0);
+    }
+}
+"#,
+    );
+    let lambdas = lambda_details(&items);
+    assert_eq!(lambdas, vec![("() -> {}", "Runnable")], "{lambdas:?}");
+}
+
+/// 没有函数式接口形参的重载不产生 lambda。
+#[test]
+fn no_lambda_when_no_overload_takes_a_functional_interface() {
+    let items = complete(
+        r#"
+class Main {
+    void run(String s) {}
+    void run(int n) {}
+    void f() {
+        run($0);
+    }
+}
+"#,
+    );
+    assert!(lambda_details(&items).is_empty());
+}
+
+/// 不同重载的同一个函数式接口只给一项。
+#[test]
+fn lambda_for_overloaded_call_is_deduplicated() {
+    let items = complete(
+        r#"
+class Main {
+    void run(int n) {}
+    void run(Runnable r) {}
+    void run(Runnable r, int n) {}
+    void run(Runnable r, String s) {}
+    void f() {
+        run($0);
+    }
+}
+"#,
+    );
+    assert_eq!(lambda_details(&items), vec![("() -> {}", "Runnable")]);
+}

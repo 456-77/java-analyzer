@@ -6,8 +6,8 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    class_data, method_sig, resolve_type_path, BodyId, ClassId, Modifiers, Semantics, Ty, TypeNs,
-    TypeScope,
+    class_data, is_assignable, method_sig, resolve_type_path, BodyId, ClassId, Modifiers,
+    Semantics, Ty, TypeNs, TypeScope,
 };
 use ide_db::annotations::{annotation_site, AnnotationSite};
 use rustc_hash::FxHashMap;
@@ -222,6 +222,9 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) local_classes: Vec<ClassId>,
     pub(crate) body: Option<BodyId>,
     pub(crate) expected_ty: Option<Ty>,
+    /// 实参位置上重载方法 / 构造器各自在这个位置的形参类型（按已写的实参和个数筛过、去重）；
+    /// 只有调用有多个候选时才有值，此时 `expected_ty` 只是其中之一的猜测
+    pub(crate) overload_expected_tys: Vec<Ty>,
     pub(crate) in_static_context: bool,
     /// `new` 前面已经写了创建外层实例的表达式（`outer.new Inner()`）
     pub(crate) new_qualifier: bool,
@@ -415,6 +418,7 @@ impl<'a> CompletionContext<'a> {
             local_classes,
             body,
             expected_ty: None,
+            overload_expected_tys: Vec::new(),
             in_static_context,
             new_qualifier: false,
             followed_by_paren,
@@ -597,6 +601,7 @@ impl<'a> CompletionContext<'a> {
                     return Some(kind);
                 }
                 self.expected_ty = self.expected_type_of(&parent);
+                self.overload_expected_tys = self.overloaded_arg_tys(&parent);
                 Some(self.expr_context(&parent))
             }
             SyntaxKind::CLASS_TYPE => {
@@ -986,6 +991,86 @@ impl<'a> CompletionContext<'a> {
             _ => return None,
         };
         (!ty.is_unknown() && ty != Ty::Void).then_some(ty)
+    }
+
+    /// 实参位置上，重载的各个候选在这个位置的形参类型。
+    ///
+    /// 候选按个数和光标前已写的实参筛选；调用只有一个候选时返回空，走 `expected_type_of`。
+    fn overloaded_arg_tys(&self, fake_expr: &SyntaxNode) -> Vec<Ty> {
+        self.try_overloaded_arg_tys(fake_expr).unwrap_or_default()
+    }
+
+    fn try_overloaded_arg_tys(&self, fake_expr: &SyntaxNode) -> Option<Vec<Ty>> {
+        let parent = fake_expr
+            .parent()
+            .filter(|p| p.kind() == SyntaxKind::ARG_LIST)?;
+        let args: Vec<SyntaxNode> = parent
+            .children()
+            .filter(|n| ast::Expr::can_cast(n.kind()))
+            .collect();
+        let idx = args.iter().position(|n| n == fake_expr)?;
+        let original = self.original_node(&parent)?;
+        let result = hir::infer(self.db, self.body?);
+        let info = result.call_info(original.text_range())?;
+        if info.candidates.len() < 2 {
+            return None;
+        }
+        // 光标前已写的实参的类型（未知的不参与筛选）
+        let written: Vec<Option<Ty>> = original
+            .children()
+            .filter_map(ast::Expr::cast)
+            .take(idx)
+            .map(|expr| {
+                self.sema
+                    .type_of_expr(self.file, &expr)
+                    .filter(|ty| !ty.is_unknown())
+            })
+            .collect();
+        let mut tys: Vec<Ty> = Vec::new();
+        for candidate in &info.candidates {
+            let sig = method_sig(self.db, candidate.id);
+            let params = candidate.param_tys(self.db);
+            let last = params.len().checked_sub(1);
+            let fits_count = if sig.varargs {
+                last.is_some_and(|last| args.len() > last)
+            } else {
+                params.len() == args.len()
+            };
+            if !fits_count {
+                continue;
+            }
+            let param_at = |i: usize| match (params.get(i), last) {
+                (Some(Ty::Array(element)), Some(last)) if sig.varargs && i >= last => {
+                    Some((**element).clone())
+                }
+                (Some(ty), _) => Some(ty.clone()),
+                (None, Some(last)) if sig.varargs => match params.get(last) {
+                    Some(Ty::Array(element)) => Some((**element).clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            // 类型变量按擦除比较，避免把泛型形参误筛掉
+            let accepts_written =
+                written
+                    .iter()
+                    .enumerate()
+                    .all(|(i, arg)| match (arg, param_at(i)) {
+                        (Some(arg), Some(param)) => {
+                            is_assignable(self.db, arg, &param.erasure(self.db))
+                        }
+                        _ => true,
+                    });
+            if !accepts_written {
+                continue;
+            }
+            if let Some(ty) = param_at(idx).filter(|ty| !ty.is_unknown()) {
+                if !tys.contains(&ty) {
+                    tys.push(ty);
+                }
+            }
+        }
+        Some(tys)
     }
 
     /// 光标前紧挨着的完整表达式的类型。

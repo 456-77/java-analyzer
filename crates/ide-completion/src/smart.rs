@@ -192,17 +192,37 @@ fn lambda_param_name(db: &dyn base_db::Db, ty: &Ty, taken: &[String]) -> String 
 }
 
 /// 期望类型是函数式接口：给出 lambda 片段 `(a, b) -> `。
+///
+/// 重载调用的实参位置没有唯一的期望类型：每个候选在这个位置的函数式接口形参各给一项。
 pub(crate) fn lambda_for_expected(acc: &mut Completions, ctx: &CompletionContext<'_>) {
-    let db = ctx.db;
     // lambda 要 Java 8
     if !ctx.prefix.is_empty() || !ctx.config.snippets || ctx.level_below(8) {
         return;
     }
-    let Some(expected) = &ctx.expected_ty else {
+    if ctx.overload_expected_tys.is_empty() {
+        if let Some(expected) = &ctx.expected_ty {
+            add_lambda(acc, ctx, expected, 0);
+        }
         return;
-    };
+    }
+    let mut rank = 0;
+    for expected in &ctx.overload_expected_tys {
+        if add_lambda(acc, ctx, expected, rank) {
+            rank += 1;
+        }
+    }
+}
+
+/// 给 `expected` 加一个 lambda 片段，不是函数式接口时返回 `false`。`rank` 越大排得越后。
+fn add_lambda(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    expected: &Ty,
+    rank: i32,
+) -> bool {
+    let db = ctx.db;
     let Some(method) = hir::functional_method(db, expected) else {
-        return;
+        return false;
     };
     let params = method.param_tys(db);
     // 已经在作用域里的名字不拿来当形参名
@@ -235,8 +255,9 @@ pub(crate) fn lambda_for_expected(acc: &mut Completions, ctx: &CompletionContext
         &label,
         &detail,
         &body,
-        score::LOCAL + score::EXPECTED_TYPE + 5,
+        score::LOCAL + score::EXPECTED_TYPE + 5 - rank,
     );
+    true
 }
 
 /// 期望类型是某个类时，它自己的静态常量（`TimeUnit.SECONDS`、`BigDecimal.ZERO`）
