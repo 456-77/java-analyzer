@@ -568,6 +568,126 @@ class Main {
     );
 }
 
+/// 匿名类体里的候选来自 `new` 的类型，不是外层的具名类。
+#[test]
+fn override_method_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+class Main {
+    void f() {
+        Runnable r = new Runnable() {
+            ru$0
+        };
+    }
+}
+"#,
+    );
+    let run = items
+        .iter()
+        .find(|i| i.label == "run()")
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(
+        run.insert_text.contains("public void run()"),
+        "{}",
+        run.insert_text
+    );
+}
+
+/// 泛型接口的形参按 `new` 的类型实参代换。
+#[test]
+fn override_generic_method_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+interface Handler<T> {
+    void handle(T value, int count);
+}
+class Main {
+    void f() {
+        Handler<String> h = new Handler<String>() {
+            han$0
+        };
+    }
+}
+"#,
+    );
+    let item = find(&items, "handle(String value, int count)");
+    assert!(
+        item.insert_text
+            .contains("public void handle(String value, int count)"),
+        "{}",
+        item.insert_text
+    );
+}
+
+/// 抽象类做父类型时，抽象方法进候选。
+#[test]
+fn override_abstract_method_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+abstract class Base {
+    abstract int size();
+}
+class Main {
+    void f() {
+        Base b = new Base() {
+            si$0
+        };
+    }
+}
+"#,
+    );
+    let item = find(&items, "size()");
+    assert!(
+        item.insert_text.contains("int size()"),
+        "{}",
+        item.insert_text
+    );
+}
+
+/// 匿名类体里已经覆写的方法不再出现。
+#[test]
+fn override_skips_methods_already_in_anonymous_class_body() {
+    let items = complete(
+        r#"
+interface Handler {
+    void handle();
+    void close();
+}
+class Main {
+    void f() {
+        Handler h = new Handler() {
+            public void handle() {}
+            $0
+        };
+    }
+}
+"#,
+    );
+    find(&items, "close()");
+    assert!(
+        items.iter().all(|i| i.label != "handle()"),
+        "{:?}",
+        labels(&items)
+    );
+}
+
+/// 具名类里的行为不变，局部类体同样取它自己的父类型。
+#[test]
+fn override_method_in_local_class_body() {
+    let items = complete(
+        r#"
+class Main {
+    void f() {
+        class Task implements Runnable {
+            ru$0
+        }
+    }
+}
+"#,
+    );
+    find(&items, "run()");
+}
+
 /// 覆写接口默认方法：`Interface.super` 里的接口必须是直接父接口，父类继承来的写 `super`。
 #[test]
 fn override_default_method_uses_a_direct_superinterface() {

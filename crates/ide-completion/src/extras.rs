@@ -567,7 +567,8 @@ fn direct_superinterface(db: &dyn hir::Db, class: ClassId, owner: ClassId) -> Op
 /// 在类体里输入方法名时，生成覆写 / 实现父类型方法的整段代码。
 pub(crate) fn override_methods(acc: &mut Completions, ctx: &CompletionContext<'_>) {
     let db = ctx.db;
-    let Some(class) = ctx.enclosing_class else {
+    // 匿名类 / 局部类体里取它自己（父类型是 `new` 的类型），不是外层的具名类
+    let Some(class) = ctx.enclosing_classes().first().copied() else {
         return;
     };
     // 已经写了修饰符或返回类型时不再生成整段声明
