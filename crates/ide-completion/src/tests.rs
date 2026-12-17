@@ -383,6 +383,57 @@ class Main {
 }
 
 #[test]
+fn exact_type_ranks_before_widening() {
+    let items = complete(
+        r#"
+class Main {
+    void f(int n, long timestamp) {
+        long y = $0;
+    }
+}
+"#,
+    );
+    let timestamp = items.iter().position(|i| i.label == "timestamp").unwrap();
+    let n = items.iter().position(|i| i.label == "n").unwrap();
+    assert!(timestamp < n, "{:?}", labels(&items));
+}
+
+#[test]
+fn exact_type_ranks_before_boxing() {
+    let items = complete(
+        r#"
+class Main {
+    void f(long p, Long boxed) {
+        Long y = $0;
+    }
+}
+"#,
+    );
+    let boxed = items.iter().position(|i| i.label == "boxed").unwrap();
+    let p = items.iter().position(|i| i.label == "p").unwrap();
+    assert!(boxed < p, "{:?}", labels(&items));
+}
+
+#[test]
+fn exact_type_ranks_before_subtype() {
+    let items = complete(
+        r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main {
+    void f(ArrayList<String> a, List<String> list) {
+        List<String> y = $0;
+    }
+}
+"#,
+    );
+    let list = items.iter().position(|i| i.label == "list").unwrap();
+    let a = items.iter().position(|i| i.label == "a").unwrap();
+    assert!(list < a, "{:?}", labels(&items));
+}
+
+#[test]
 fn import_path_segments() {
     let items = complete("import java.util.$0;\nclass Main {}\n");
     let labels = labels(&items);

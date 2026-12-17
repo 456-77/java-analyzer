@@ -312,6 +312,8 @@ pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionConte
             deprecated: f.flags.is_deprecated(),
             score: score::MEMBER
                 + score::EXPECTED_TYPE
+                // 和普通候选一致：类型完全等于期望类型的常量，不输给同样精确的字段或局部变量
+                + if field.ty == *expected_ty { score::EXACT_TYPE } else { 0 }
                 + if is_enum { 5 } else { 0 }
                 + if f.flags.is_deprecated() {
                     score::DEPRECATED
