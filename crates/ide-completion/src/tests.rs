@@ -1333,3 +1333,71 @@ class Main {}
     assert!(labels.contains(&"example"), "{labels:?}");
     assert!(!labels.contains(&"bbb"), "{labels:?}");
 }
+
+const SPAN: &str = "class Span {
+    static final Span ZERO = null;
+    static Span ofSeconds(long s) { return null; }
+    static Span ofSeconds(long s, long n) { return null; }
+    static Span ofMillis(long m) { return null; }
+    static String valueOf(int i) { return null; }
+    static void reset() {}
+    private static Span hidden() { return null; }
+    Span plus(Span o) { return null; }
+}
+class Box<T> {
+    static <T> Box<T> of(T v) { return null; }
+    static <T> Box<T> empty() { return null; }
+}
+";
+
+/// 期望类型自己的静态工厂方法：每个名字一项，返回类型要能赋给期望类型，排在常量后面。
+#[test]
+fn static_factories_of_the_expected_type() {
+    let items = complete(&format!(
+        "{SPAN}class Main {{\n    void f() {{\n        Span x = $0;\n    }}\n}}\n"
+    ));
+    let seconds = find(&items, "Span.ofSeconds(…)");
+    assert_eq!(seconds.insert_text, "Span.ofSeconds($0)");
+    assert!(seconds.is_snippet);
+    assert_eq!(seconds.label_detail.as_deref(), Some("(long s)"));
+    let names = labels(&items);
+    for absent in [
+        "Span.valueOf(…)",
+        "Span.reset(…)",
+        "Span.hidden(…)",
+        "Span.plus(…)",
+    ] {
+        assert!(!names.contains(&absent), "{absent}: {names:?}");
+    }
+    assert_eq!(
+        names.iter().filter(|l| **l == "Span.ofSeconds(…)").count(),
+        1
+    );
+    let zero = names.iter().position(|l| *l == "Span.ZERO").unwrap();
+    let of_seconds = names
+        .iter()
+        .position(|l| *l == "Span.ofSeconds(…)")
+        .unwrap();
+    assert!(zero < of_seconds, "{names:?}");
+}
+
+#[test]
+fn static_factories_of_a_generic_expected_type() {
+    let items = complete(&format!(
+        "{SPAN}class Main {{\n    void f() {{\n        Box<String> b = $0;\n    }}\n}}\n"
+    ));
+    let empty = find(&items, "Box.empty(…)");
+    assert_eq!(empty.insert_text, "Box.empty()");
+    assert!(!empty.is_snippet);
+    find(&items, "Box.of(…)");
+}
+
+#[test]
+fn static_factories_respect_the_prefix() {
+    let items = complete(&format!(
+        "{SPAN}class Main {{\n    void f() {{\n        Span x = ofS$0;\n    }}\n}}\n"
+    ));
+    let names = labels(&items);
+    assert!(names.contains(&"Span.ofSeconds(…)"), "{names:?}");
+    assert!(!names.contains(&"Span.ofMillis(…)"), "{names:?}");
+}

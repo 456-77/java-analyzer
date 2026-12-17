@@ -1,5 +1,7 @@
 import java.util.List;
+import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -13,6 +15,9 @@ class Main {
         names.stream().map(/*@arg*/);
         sleep(/*@en2*/);
         Shape s = new /*@impl*/;
+        Duration d = /*@dur*/;
+        Optional<String> o = /*@opt*/;
+        Duration d2 = ofS/*@dur_prefix*/;
     }
 
     void sleep(TimeUnit u) {}
@@ -33,3 +38,9 @@ class Circle implements Shape {}
 //? complete arg first "s -> "
 //? complete en2 has TimeUnit.DAYS
 //? complete impl first Circle
+//? complete dur has Duration.ZERO Duration.ofSeconds(…) Duration.ofMillis(…)
+//? complete dur order Duration.ZERO Duration.ofSeconds(…)
+//? insert dur Duration.ofSeconds(…) ~ "Duration.ofSeconds($0)" snippet
+//? complete opt has Optional.empty(…) Optional.of(…)
+//? complete dur_prefix first Duration.ofSeconds(…)
+//? complete dur_prefix lacks Duration.ofMillis(…)
