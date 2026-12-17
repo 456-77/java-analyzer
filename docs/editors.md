@@ -1404,5 +1404,8 @@ and [debug task configuration](https://zed.dev/docs/debugger#configuration).
   JVM command at info level.
 - Use `java-analyzer analysis-stats <project-directory>` to import a project without an
   editor and see its detected build system, JDK, dependency count and import issues.
+- Use `java-analyzer classpath <project-directory> [module]` to list each module's source
+  roots and dependencies in class path order, with the jar each one resolved to. When a
+  class exists in several places, the first one in this order is used.
 - If standard-library types do not resolve, ensure a JDK is discoverable or set
   `JAVA_HOME` or `jdkHome`.

@@ -134,6 +134,82 @@ pub fn parse(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `classpath`：导入工程，按类路径的顺序列出每个模块的源码根和依赖。同名类按这个顺序挑第一个，
+/// 排查“类解析到了别的 jar / 别的版本”时用。`filter` 只列名字或目录包含它的模块。
+pub fn classpath(root: &Path, filter: Option<&str>) -> anyhow::Result<()> {
+    let root = project_model::canonicalize(root)?;
+    let project = project_model::load_projects(
+        std::slice::from_ref(&root),
+        &project_model::LoadOptions::default(),
+    );
+    let graph = &project.graph;
+    println!(
+        "{}",
+        base_db::tr!(
+            "工程: {:?}, {} 个模块, {} 个依赖",
+            "Project: {:?}, {} modules, {} libraries",
+            project.kind,
+            graph.modules.len(),
+            graph.libraries.len(),
+        )
+    );
+    for message in &project.messages {
+        println!("  {}{message}", base_db::trs!("注意: ", "Note: "));
+    }
+    let scope = |scope: base_db::Scope| match scope {
+        base_db::Scope::Compile => "compile",
+        base_db::Scope::Provided => "provided",
+        base_db::Scope::Runtime => "runtime",
+        base_db::Scope::Test => "test",
+    };
+    let mut shown = 0;
+    for module in &graph.modules {
+        if let Some(filter) = filter {
+            if !module.name.contains(filter) && !module.root.to_string_lossy().contains(filter) {
+                continue;
+            }
+        }
+        shown += 1;
+        println!("\n{} ({})", module.name, module.root.display());
+        for source_root in &module.source_roots {
+            println!(
+                "  {} {:?} {}",
+                base_db::trs!("源码", "source"),
+                source_root.kind,
+                source_root.path.display()
+            );
+        }
+        for dep in &module.dependencies {
+            let target = match dep.target {
+                base_db::DependencyTarget::Module(id)
+                | base_db::DependencyTarget::ModuleTests(id) => {
+                    let tests = matches!(dep.target, base_db::DependencyTarget::ModuleTests(_));
+                    let name = graph
+                        .modules
+                        .get(id.0 as usize)
+                        .map_or("?", |m| m.name.as_str());
+                    format!(
+                        "{} {name}{}",
+                        base_db::trs!("模块", "module"),
+                        if tests { " (tests)" } else { "" }
+                    )
+                }
+                base_db::DependencyTarget::Library(id) => {
+                    match graph.libraries.get(id.0 as usize) {
+                        Some(lib) => format!("{} {}", lib.name, lib.jar.display()),
+                        None => "?".to_owned(),
+                    }
+                }
+            };
+            println!("  {:<8} {target}", scope(dep.scope));
+        }
+    }
+    if filter.is_some() && shown == 0 {
+        println!("{}", base_db::trs!("没有匹配的模块", "No module matches"));
+    }
+    Ok(())
+}
+
 /// `java-analyzer analysis-stats <工程路径>...`：多个路径按多根工作区合并导入。
 pub fn analysis_stats(roots: &[PathBuf]) -> anyhow::Result<()> {
     let roots = roots

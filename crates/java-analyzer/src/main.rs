@@ -41,6 +41,9 @@ java-analyzer - Java 语言服务器
   java-analyzer dap                   在标准输入输出上运行调试适配器（Debug Adapter Protocol）
   java-analyzer parse <路径>          解析文件或目录，报告语法错误
   java-analyzer analysis-stats <路径>... 导入并分析整个工程（多个路径按多根工作区合并），输出统计
+  java-analyzer classpath <路径> [模块]
+                                      导入工程，按类路径顺序列出每个模块（或名字、目录包含 [模块] 的模块）
+                                      的源码根和依赖；同名类按这个顺序取第一个
   java-analyzer decompile <jar> [类名或包前缀]
                                       反编译 jar（或 JDK 的 lib/modules）：给完整类名时输出源码，
                                       否则统计（前缀下）全部类的反编译成功率
@@ -60,6 +63,10 @@ Usage:
   java-analyzer dap                   run the debug adapter (Debug Adapter Protocol) over stdio
   java-analyzer parse <path>          parse a file or directory and report syntax errors
   java-analyzer analysis-stats <path>... import and analyze a whole project (several paths form a multi-root workspace), print statistics
+  java-analyzer classpath <path> [module]
+                                      import a project and list the source roots and dependencies of each
+                                      module (or of those whose name or directory contains [module]) in class
+                                      path order; of several classes with one name, the first one is used
   java-analyzer decompile <jar> [class or package prefix]
                                       decompile a jar (or the JDK's lib/modules): print the source of one
                                       class, or report the success rate over all classes (under the prefix)
@@ -192,6 +199,13 @@ fn main() {
                 "analysis-stats needs a path argument"
             ))),
             paths => cli::analysis_stats(&paths.iter().map(PathBuf::from).collect::<Vec<_>>()),
+        },
+        Some("classpath") => match args.get(1) {
+            Some(path) => cli::classpath(&PathBuf::from(path), args.get(2).map(String::as_str)),
+            None => Err(anyhow::anyhow!(base_db::trs!(
+                "classpath 需要一个路径参数",
+                "classpath needs a path argument"
+            ))),
         },
         Some("decompile") => match args.get(1) {
             Some(path) => cli::decompile(&PathBuf::from(path), args.get(2).map(String::as_str)),
