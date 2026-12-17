@@ -1753,6 +1753,18 @@ impl Resolver {
                         scope: pending.scope,
                     });
                 }
+            } else if !self
+                .repo_pom(&coord.group, &coord.artifact, &version)
+                .is_file()
+            {
+                // `<type>pom</type>` 的依赖只用来带进它的依赖：POM 不在时那些依赖全都缺，要报出来
+                self.note_missing(MissingArtifact {
+                    group: coord.group.clone(),
+                    artifact: coord.artifact.clone(),
+                    version: version.clone(),
+                    kind: kind.to_owned(),
+                    classifier: None,
+                });
             }
 
             seen.insert(
@@ -4658,6 +4670,24 @@ The following files have been resolved:\n\
                 // 和写 `<classifier>tests</classifier>` 的是同一个文件，提示也一样（多个根合并时按文字去重）
                 "本地仓库里没有 g:c:1:tests (jar)",
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `<type>pom</type>` 的依赖不在本地仓库里：它带进来的依赖全都缺，要提示出来。
+    #[test]
+    fn missing_pom_dependency_is_noted() {
+        let dir = temp_dir("missing-pom-dep");
+        let (libs, resolver) = resolve_root(
+            &dir,
+            dir.join("repo"),
+            "<dependencies><dependency><groupId>g</groupId><artifactId>bundle</artifactId>\
+             <version>1.0-SNAPSHOT</version><type>pom</type></dependency></dependencies>",
+        );
+        assert!(libs.is_empty());
+        assert_eq!(
+            resolver.messages,
+            ["本地仓库里没有 g:bundle:1.0-SNAPSHOT (pom)"]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
