@@ -1555,7 +1555,8 @@ impl Resolver {
                     let v = interpolate(&v, &dep_pom.properties);
                     let suffix = artifact_suffix(transitive);
                     self.resolve_version(&transitive.group, &transitive.artifact, &v, &suffix)
-                });
+                })
+                .or_else(|| self.reactor.contains_key(&t_coord).then(String::new));
             let Some(version) = version else { continue };
 
             let mut exclusions = (*pending.exclusions).clone();
@@ -1607,6 +1608,8 @@ impl Resolver {
                     let suffix = artifact_suffix(dep);
                     self.resolve_version(&dep.group, &dep.artifact, &v, &suffix)
                 })
+                // reactor 里的模块用不上版本号：管理它版本的 BOM 没算全时也照样依赖这个模块
+                .or_else(|| self.reactor.contains_key(&dep.coord()).then(String::new))
             else {
                 self.messages.push(base_db::tr!(
                     "{}:{} 没有版本号（{}）",
@@ -4204,6 +4207,64 @@ mod tests {
         let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, vec!["g:lib:1", "g:transitive:1"]);
         assert!(import.unresolved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 依赖 reactor 里的模块时版本号取不到（管理它的 BOM 没算全）：照样是模块依赖，
+    /// 直接依赖和传递依赖都是，不报"没有版本号"
+    #[test]
+    fn reactor_dependency_without_version_is_a_module_dependency() {
+        let dir = temp_dir("reactor-no-version");
+        let repo = dir.join("repo");
+        let versionless = |artifact: &str| {
+            format!(
+                "<dependency><groupId>g</groupId><artifactId>{artifact}</artifactId></dependency>"
+            )
+        };
+        write(
+            &dir.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>\
+             <packaging>pom</packaging><modules><module>util</module><module>core</module>\
+             <module>app</module></modules></project>",
+        );
+        write(&dir.join("util/pom.xml"), &pom("g", "util", ""));
+        write(
+            &dir.join("core/pom.xml"),
+            &pom("g", "core", &versionless("util")),
+        );
+        write(
+            &dir.join("app/pom.xml"),
+            &pom("g", "app", &versionless("core")),
+        );
+        let mut poms = Vec::new();
+        collect_reactor(&dir.join("pom.xml"), &mut poms);
+        let (import, missing) = import_once(&poms, &repo, None);
+        assert!(missing.is_empty());
+        let name = |id: ModuleId| import.modules[id.0 as usize].name.as_str();
+        let deps = |module: &str| -> Vec<&str> {
+            import
+                .modules
+                .iter()
+                .find(|m| m.name == module)
+                .unwrap()
+                .dependencies
+                .iter()
+                .map(|d| match d.target {
+                    DependencyTarget::Module(id) => name(id),
+                    _ => "other",
+                })
+                .collect()
+        };
+        assert_eq!(deps("app"), ["core", "util"]);
+        assert_eq!(deps("core"), ["util"]);
+        assert!(
+            !import
+                .messages
+                .iter()
+                .any(|m| m.contains("version") || m.contains("版本号")),
+            "{:?}",
+            import.messages
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
