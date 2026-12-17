@@ -67,8 +67,8 @@ pub use ide_db::{editorconfig::EditorConfig, QueryExecutions, SymbolKind, TextEd
 
 /// 不依赖工程的纯文本格式化：解析 `text` 并返回格式化的修改。
 pub fn format_text(text: &str, options: &FormatOptions) -> Vec<TextEdit> {
-    let root = syntax::ast::CompilationUnit::parse(text).syntax_node();
-    formatting::format(&root, text, None, options)
+    let parse = syntax::ast::CompilationUnit::parse(text);
+    formatting::format(&parse, text, None, options)
 }
 pub use ide_diagnostics::{
     timing as diagnostics_timing, Diagnostic, DiagnosticCode, DiagnosticsConfig, Severity,
@@ -965,8 +965,8 @@ impl Analysis {
             };
             let options =
                 options.with_editorconfig(ide_db::editorconfig::java_editorconfig(db, file));
-            let root = base_db::parse(db, file).syntax_node();
-            formatting::format(&root, file.text(db), range, &options)
+            let parse = base_db::parse(db, file);
+            formatting::format(&parse, file.text(db), range, &options)
         })
     }
 

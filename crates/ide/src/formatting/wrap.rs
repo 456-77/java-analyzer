@@ -18,14 +18,15 @@ use syntax::{ast, SyntaxKind, SyntaxToken, TextRange};
 use super::{format_impl, FormatOptions};
 
 /// 最多折几轮（每轮往里一层）；正常代码远用不到。
-const MAX_ROUNDS: usize = 16;
+pub(super) const MAX_ROUNDS: usize = 16;
 
 /// 赋值 `=` 之后：只有一行里没有任何别的可断位置时才用。
 const ASSIGNMENT: u8 = u8::MAX;
 
-/// 格式化器动的空白字符；其余字符（包括注释、字面量里的）在格式化前后逐个对应。
+/// 格式化器动的空白字符（Java 的空白，含换页符）；其余字符（包括注释、字面量里的）在格式化前后
+/// 逐个对应。
 fn is_layout_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')
 }
 
 /// 第 `k` 个（从 0 起）非空白字符的 `(起点, 终点)`。
@@ -63,8 +64,16 @@ impl StableRange {
         }
     }
 
+    /// 不扩展到整行：`range` 里的第一个到最后一个非空白字符。
+    pub(super) fn exact(text: &str, range: TextRange) -> StableRange {
+        StableRange {
+            start: significant_before(text, usize::from(range.start()).min(text.len())),
+            end: significant_before(text, usize::from(range.end()).min(text.len())),
+        }
+    }
+
     /// 在 `text` 里的范围：从第一个字符到最后一个字符的末尾。
-    fn resolve(self, text: &str) -> TextRange {
+    pub(super) fn resolve(self, text: &str) -> TextRange {
         let start = nth_significant(text, self.start).map_or(text.len(), |(s, _)| s);
         let end = match self.end.checked_sub(1) {
             Some(last) => nth_significant(text, last).map_or(text.len(), |(_, e)| e),
@@ -74,7 +83,56 @@ impl StableRange {
     }
 }
 
-fn apply(text: &str, mut edits: Vec<TextEdit>) -> String {
+/// 完全落在选区里的空白段，用空白段的序号表示（第 `k` 段是第 `k` 个非空白字符前面的空白），
+/// 每一轮插入换行之后仍能找回同样的空白段。
+#[derive(Clone, Copy)]
+pub(super) struct SelectedGaps {
+    first: usize,
+    last: usize,
+}
+
+impl SelectedGaps {
+    pub(super) fn new(text: &str, range: TextRange) -> SelectedGaps {
+        let start = usize::from(range.start()).min(text.len());
+        let end = usize::from(range.end()).min(text.len());
+        let at_gap_start = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_layout_space(c));
+        let at_gap_end = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_layout_space(c));
+        let first = significant_before(text, start) + usize::from(!at_gap_start);
+        let last = significant_before(text, end);
+        SelectedGaps {
+            first,
+            last: if at_gap_end {
+                last
+            } else {
+                last.wrapping_sub(1)
+            },
+        }
+    }
+
+    /// 从第一段到最后一段选中的空白的范围；没有整段选中的空白时为 `None`。
+    pub(super) fn resolve(self, text: &str) -> Option<TextRange> {
+        if self.last == usize::MAX || self.last < self.first {
+            return None;
+        }
+        let start = match self.first.checked_sub(1) {
+            Some(prev) => nth_significant(text, prev).map_or(text.len(), |(_, e)| e),
+            None => 0,
+        };
+        let end = nth_significant(text, self.last).map_or(text.len(), |(s, _)| s);
+        Some(TextRange::new(
+            (start as u32).into(),
+            (end.max(start) as u32).into(),
+        ))
+    }
+}
+
+pub(super) fn apply(text: &str, mut edits: Vec<TextEdit>) -> String {
     edits.sort_by_key(|edit| std::cmp::Reverse((edit.range.start(), edit.range.end())));
     let mut out = text.to_owned();
     for edit in edits {
@@ -118,6 +176,7 @@ pub(super) fn wrap_long_lines(
             range.map(|r| r.resolve(&broken)),
             options,
             true,
+            None,
         );
         current = apply(&broken, edits);
     }

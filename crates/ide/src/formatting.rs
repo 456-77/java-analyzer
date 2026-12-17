@@ -1,8 +1,9 @@
 //! 格式化：重排缩进、规整同一行里 token 之间的空格、按设置保留 / 补足空行、去掉行尾空白；
 //! 设置了花括号风格时，把 `{` 挪到上一行末尾或单独放一行。
 //!
-//! 超过右边界（[`FormatOptions::max_line_length`]）的代码行会被断开，见 [`wrap`]；已有的换行
-//! 不会被合并。空格的规则见 [`spacing`]；缩进的规则：
+//! 超过右边界（[`FormatOptions::max_line_length`]）的代码行会被断开，见 [`wrap`]；写在同一行上的
+//! 声明和语句按 IDEA 的默认风格拆开，见 [`split`]。已有的换行不会被合并。空格的规则见
+//! [`spacing`]；缩进的规则：
 //! - `{` 里的内容比它所属的声明 / 语句的起始行多缩进一级，`}` 与起始行对齐
 //!   （形参表或条件折了行，`{` 落在续行上也一样）；
 //! - `(` / `[` 里换行的内容、以及没写完的语句的续行：原来就比起始行缩进得多的，
@@ -13,13 +14,14 @@
 //!
 //! 可调的部分见 [`FormatOptions`]，可以由 `.editorconfig` 设置（[`FormatOptions::with_editorconfig`]）。
 
+mod split;
 mod wrap;
 
 use ide_db::{editorconfig::EditorConfig, TextEdit};
 use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
+    Parse, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
 };
 
 /// 一组从 `.editorconfig` 读的设置：字段名就是键名去掉 `ij_java_` 前缀。
@@ -499,29 +501,115 @@ fn flush_blank_run(run: &mut Vec<BlankLine>, target: usize, edits: &mut Vec<Text
 }
 
 pub(crate) fn format(
-    root: &SyntaxNode,
+    parse: &Parse<ast::CompilationUnit>,
     text: &str,
     range: Option<TextRange>,
     options: &FormatOptions,
 ) -> Vec<TextEdit> {
-    let edits = format_impl(root, text, range, options, true);
-    let Some(max) = options.max_line_length else {
-        return edits;
+    // 有没有能拆的地方在重排时顺便看：多数文件没有，和原来一样只重排、折行
+    let mut may_split = false;
+    let edits = format_impl(
+        &parse.syntax_node(),
+        text,
+        range,
+        options,
+        true,
+        Some(&mut may_split),
+    );
+    let lines = range
+        .filter(|_| options.max_line_length.is_some())
+        .map(|r| wrap::StableRange::new(text, r));
+    // 不拆行时的流程：重排，再折行
+    let unsplit = |edits: Vec<TextEdit>| {
+        let Some(max) = options.max_line_length else {
+            return edits;
+        };
+        let formatted = wrap::apply(text, edits.clone());
+        match wrap::wrap_long_lines(&formatted, lines, options, max) {
+            Some(wrapped) => wrap::whitespace_diff(text, &wrapped).unwrap_or(edits),
+            None => edits,
+        }
     };
-    let mut formatted = text.to_owned();
-    let mut sorted = edits.clone();
-    sorted.sort_by_key(|edit| std::cmp::Reverse((edit.range.start(), edit.range.end())));
-    for edit in sorted {
-        formatted.replace_range(
-            usize::from(edit.range.start())..usize::from(edit.range.end()),
-            &edit.new_text,
-        );
+    let breaks = match may_split {
+        true => split::joined_line_breaks(parse, text, range),
+        false => Vec::new(),
+    };
+    debug_assert!(may_split || split::joined_line_breaks(parse, text, None).is_empty());
+    if breaks.is_empty() {
+        // 和原来一样：折行断开的地方都在语句中间，断出来的是续行，不会多出能拆的行
+        return unsplit(edits);
     }
-    let stable = range.map(|r| wrap::StableRange::new(text, r));
-    match wrap::wrap_long_lines(&formatted, stable, options, max) {
-        Some(wrapped) => wrap::whitespace_diff(text, &wrapped).unwrap_or(edits),
-        None => edits,
+    // 拆行、重排、折行反复做，直到某一轮什么都没改：再格式化一次也从这个结果开始，所以输出是不动点。
+    // 轮数用完还没到不动点就不拆。重排的范围是选区碰到的空白，拆行要求整段空白都在选区里。
+    let exact = range.map(|r| wrap::StableRange::exact(text, r));
+    // 第 0 轮重排碰到的第一行（选区从行首开始时连上一行也算，和原来一样），用行首第一个字符追踪：
+    // 之后各轮这一行的缩进去掉、或第一个字符挪到上一行后，也不能改到它前面
+    let first_line = range.map(|r| {
+        let start = usize::from(r.start()).min(text.len());
+        let line = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line = match line == start && start > 0 {
+            true => text[..start - 1].rfind('\n').map_or(0, |i| i + 1),
+            false => line,
+        };
+        wrap::StableRange::exact(text, TextRange::empty((line as u32).into()))
+    });
+    let gaps = range.map(|r| wrap::SelectedGaps::new(text, r));
+    let mut current = text.to_owned();
+    let mut split_any = false;
+    // 没有选区时第 0 轮的拆点就是上面算过的
+    let mut first = range.is_none().then_some(breaks);
+    for round in 0..wrap::MAX_ROUNDS {
+        let selected = gaps.map(|g| g.resolve(&current));
+        let breaks = match (first.take(), selected) {
+            (Some(breaks), _) => breaks,
+            (None, Some(None)) => Vec::new(),
+            (None, selected) => split::joined_line_breaks(
+                &ast::CompilationUnit::parse(&current),
+                &current,
+                selected.flatten(),
+            ),
+        };
+        if breaks.is_empty() && !split_any && round > 0 {
+            // 第 0 轮就是不拆行时的流程，之后也没有能拆的
+            return wrap::whitespace_diff(text, &current).unwrap_or(edits);
+        }
+        split_any |= !breaks.is_empty();
+        // 第 0 轮按原来的选区重排，之后各轮重排选区还碰得到的部分
+        let reindent_range = match round {
+            0 => range.map(|r| split::range_after_breaks(r, &breaks)),
+            _ => exact
+                .map(|r| r.resolve(&current))
+                .map(|r| selected.flatten().map_or(r, |gaps| r.cover(gaps)))
+                .map(|r| split::range_after_breaks(r, &breaks)),
+        };
+        let next = wrap::apply(&current, breaks);
+        let root = ast::CompilationUnit::parse(&next).syntax_node();
+        let mut reindent = format_impl(&root, &next, reindent_range, options, true, None);
+        if let Some(first_line) = first_line.filter(|_| round > 0) {
+            // 那个字符还在行首时从它的行首算起，被挪到上一行末尾时从它本身算起
+            let at = usize::from(first_line.resolve(&next).start());
+            let line = next[..at].rfind('\n').map_or(0, |i| i + 1);
+            let bound = match next[line..at].trim().is_empty() {
+                true => line,
+                false => at,
+            };
+            let bound = TextSize::from(bound as u32);
+            reindent.retain(|edit| edit.range.start() >= bound || edit.range.end() > bound);
+        }
+        let next = wrap::apply(&next, reindent);
+        let next = options
+            .max_line_length
+            .and_then(|max| wrap::wrap_long_lines(&next, lines, options, max))
+            .unwrap_or(next);
+        if next == current {
+            return match split_any {
+                true => wrap::whitespace_diff(text, &current).unwrap_or_else(|| unsplit(edits)),
+                false => unsplit(edits),
+            };
+        }
+        current = next;
     }
+    unsplit(edits)
 }
 
 /// 输入时的格式化：只重排缩进和空格，不补空行、不挪花括号。
@@ -531,7 +619,7 @@ pub(crate) fn format_while_typing(
     range: Option<TextRange>,
     options: &FormatOptions,
 ) -> Vec<TextEdit> {
-    format_impl(root, text, range, options, false)
+    format_impl(root, text, range, options, false, None)
 }
 
 fn format_impl(
@@ -540,6 +628,7 @@ fn format_impl(
     range: Option<TextRange>,
     options: &FormatOptions,
     layout: bool,
+    may_split: Option<&mut bool>,
 ) -> Vec<TextEdit> {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let blank = &options.blank_lines;
@@ -822,7 +911,13 @@ fn format_impl(
         edits.push(TextEdit::insert(end, newline.to_owned()));
     }
 
-    edits.extend(spacing_edits(root, text, range, &options.spacing));
+    edits.extend(spacing_edits(
+        root,
+        text,
+        range,
+        &options.spacing,
+        may_split,
+    ));
     // 挪动花括号的修改覆盖了它前面的空白：这段空白里别的修改都作废
     if !brace_edits.is_empty() {
         edits.retain(|edit| {
@@ -892,6 +987,15 @@ fn member_kind(kind: SyntaxKind) -> Option<Member> {
         kind if is_type_decl(kind) => Some(Member::Class),
         _ => None,
     }
+}
+
+/// 跳过空白（不跳过注释）的上一个 token。
+fn prev_non_whitespace(token: &SyntaxToken) -> Option<SyntaxToken> {
+    let mut prev = token.prev_token()?;
+    while prev.kind() == SyntaxKind::WHITESPACE {
+        prev = prev.prev_token()?;
+    }
+    Some(prev)
 }
 
 /// `offset` 所在行的行首。
@@ -1020,10 +1124,7 @@ fn brace_edit(
     if range.is_some_and(|r| !r.contains_inclusive(open_at)) {
         return None;
     }
-    let mut prev = open.prev_token()?;
-    while prev.kind() == WHITESPACE {
-        prev = prev.prev_token()?;
-    }
+    let prev = prev_non_whitespace(open)?;
     // 中间隔着注释的不动
     if prev.kind().is_comment() || matches!(prev.kind(), SEMICOLON | L_CURLY | R_CURLY) {
         return None;
@@ -1374,9 +1475,15 @@ fn spacing_edits(
     text: &str,
     range: Option<TextRange>,
     options: &SpacingOptions,
+    // 顺便判断有没有能拆的地方（见 `split::may_split_before`）
+    mut may_split: Option<&mut bool>,
 ) -> Vec<TextEdit> {
     let mut edits = Vec::new();
+    let mut searching = may_split.is_some();
+    let mut annotation = None;
     let mut prev: Option<SyntaxToken> = None;
+    // prev 是 `;`、`{`、`}` 或 `:`
+    let mut prev_ends = false;
     // prev 和当前 token 之间是否只有不含换行的空白
     let mut plain_gap = true;
     for token in root
@@ -1390,9 +1497,24 @@ fn spacing_edits(
             }
             continue;
         }
+        // 别的 token 不会是拆点（见 `split::may_split_before`）：绝大多数 token 只比较一下种类
+        if searching
+            && (annotation.is_some()
+                || matches!(kind, SyntaxKind::AT | SyntaxKind::R_CURLY)
+                || (prev_ends && plain_gap))
+        {
+            let before = prev.as_ref().filter(|_| plain_gap);
+            if split::may_split_before(before, &token, &mut annotation) {
+                searching = false;
+                if let Some(found) = may_split.as_deref_mut() {
+                    *found = true;
+                }
+            }
+        }
         if kind.is_comment() {
             // 注释前后的空格保持原样
             prev = None;
+            prev_ends = false;
             continue;
         }
         if let (Some(before), true) = (&prev, plain_gap) {
@@ -1409,6 +1531,10 @@ fn spacing_edits(
             }
         }
         prev = Some(token);
+        prev_ends = matches!(
+            kind,
+            SyntaxKind::SEMICOLON | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::COLON
+        );
         plain_gap = true;
     }
     edits
@@ -1453,12 +1579,12 @@ mod tests {
     }
 
     fn check_with(options: &FormatOptions, input: &str, expected: &str) {
-        let root = CompilationUnit::parse(input).syntax_node();
-        let edits = format(&root, input, None, options);
+        let parse = CompilationUnit::parse(input);
+        let edits = format(&parse, input, None, options);
         assert_eq!(apply(input, edits), expected);
         // 已经格式化好的代码再格式化一遍不应有任何改动
-        let root = CompilationUnit::parse(expected).syntax_node();
-        let again = format(&root, expected, None, options);
+        let parse = CompilationUnit::parse(expected);
+        let again = format(&parse, expected, None, options);
         assert!(again.is_empty(), "不是幂等的: {again:?}");
     }
 
@@ -1505,10 +1631,44 @@ mod tests {
     #[test]
     fn range_formatting_touches_only_selected_lines() {
         let input = "class A {\nint x;\nint y;\n}\n";
-        let root = CompilationUnit::parse(input).syntax_node();
+        let parse = CompilationUnit::parse(input);
         let second_line = TextRange::new(10.into(), 16.into());
-        let edits = format(&root, input, Some(second_line), &FormatOptions::default());
+        let edits = format(&parse, input, Some(second_line), &FormatOptions::default());
         assert_eq!(apply(input, edits), "class A {\n    int x;\nint y;\n}\n");
+    }
+
+    #[test]
+    fn range_splitting_leaves_the_line_above_alone() {
+        let input = "  class A {}\n  class B {} class C {}\n";
+        let parse = CompilationUnit::parse(input);
+        let selection = TextRange::new(15.into(), 36.into());
+        let edits = format(&parse, input, Some(selection), &FormatOptions::default());
+        assert_eq!(
+            apply(input, edits),
+            "  class A {}\nclass B {}\nclass C {}\n"
+        );
+        // 选区从缩进中间开始
+        let selection = TextRange::new(14.into(), 36.into());
+        let edits = format(&parse, input, Some(selection), &FormatOptions::default());
+        assert_eq!(
+            apply(input, edits),
+            "  class A {}\nclass B {}\nclass C {}\n"
+        );
+        // 第 0 轮把 `{` 挪到上一行之后，上一行的缩进也不动
+        let input = "  class A\n  { int x; int y; }\n";
+        let parse = CompilationUnit::parse(input);
+        let options = FormatOptions {
+            class_brace_style: Some(BraceStyle::EndOfLine),
+            ..FormatOptions::default()
+        };
+        let edits = format(
+            &parse,
+            input,
+            Some(TextRange::new(11.into(), 29.into())),
+            &options,
+        );
+        let out = apply(input, edits);
+        assert!(out.starts_with("  class A {\n"), "{out:?}");
     }
 
     #[test]
@@ -1522,8 +1682,8 @@ mod tests {
     #[test]
     fn spacing_leaves_generics_lambdas_and_annotations_readable() {
         let good = "import java.util.*;\n\n@SuppressWarnings(\"x\")\nclass A<T extends Comparable<T>> {\n    Map<String, List<T>> m = new HashMap<>();\n\n    <R> R f(List<? extends T> xs, String... rest) {\n        xs.forEach(x -> System.out.println(x));\n        Runnable r = () -> {};\n        Object o = (Runnable & java.io.Serializable) r;\n        int[] a = {1, 2};\n        int b = - -a[0];\n        outer:\n        for (;;) {\n            break outer;\n        }\n        switch (a.length) {\n            case 1 -> a[0]++;\n            default -> {}\n        }\n        return xs.isEmpty() ? null : this.<R>g(a[0] < 3, -1, !true);\n    }\n}\n";
-        let root = CompilationUnit::parse(good).syntax_node();
-        let edits = format(&root, good, None, &FormatOptions::default());
+        let parse = CompilationUnit::parse(good);
+        let edits = format(&parse, good, None, &FormatOptions::default());
         assert_eq!(apply(good, edits), good);
     }
 
@@ -1549,10 +1709,10 @@ mod tests {
 
     #[test]
     fn adds_blank_lines_between_members() {
-        // Javadoc 和注解跟着成员走；同一行上的成员不拆开
+        // Javadoc 和注解跟着成员走
         check(
             "class A {\n    int x;\n    int y; int z;\n    /** Doc. */\n    @Deprecated\n    void f() {}\n    void g() {}\n    // h\n    void h() {}\n    class B {}\n}\ninterface I {\n    void a();\n    int B = 1;\n}\n",
-            "class A {\n    int x;\n    int y; int z;\n\n    /** Doc. */\n    @Deprecated\n    void f() {}\n\n    void g() {}\n\n    // h\n    void h() {}\n\n    class B {}\n}\ninterface I {\n    void a();\n\n    int B = 1;\n}\n",
+            "class A {\n    int x;\n    int y;\n    int z;\n\n    /** Doc. */\n    @Deprecated\n    void f() {}\n\n    void g() {}\n\n    // h\n    void h() {}\n\n    class B {}\n}\ninterface I {\n    void a();\n\n    int B = 1;\n}\n",
         );
         let options = editorconfig(
             "[*]\nij_java_blank_lines_after_class_header = 1\nij_java_blank_lines_around_field = 1\nij_java_blank_lines_around_method = 0\n",
@@ -1740,8 +1900,8 @@ mod tests {
             TextSize::from(second as u32),
             TextSize::from((second + 10) as u32),
         );
-        let root = CompilationUnit::parse(&text).syntax_node();
-        let edits = format(&root, &text, Some(range), &margin(50));
+        let parse = CompilationUnit::parse(&text);
+        let edits = format(&parse, &text, Some(range), &margin(50));
         assert_eq!(
             apply(&text, edits),
             method(&format!(
@@ -1759,5 +1919,250 @@ mod tests {
         assert_eq!(edit.new_text, "            ");
         let edit = indent_for_new_line(text, at("foo(a,\n"), &options).unwrap();
         assert_eq!(edit.new_text, "                ");
+    }
+
+    #[test]
+    fn splits_joined_imports_annotations_and_method_bodies() {
+        check(
+            "package com.example.repro;\n\nimport java.util.Collections;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\nimport org.springframework.http.ResponseEntity;\nimport org.springframework.web.bind.annotation.PostMapping;\nimport org.springframework.web.bind.annotation.RequestMapping; import org.springframework.web.bind.annotation.RestController;\n\n@RestController @RequestMapping(\"/demo\")\npublic class DriverConnectionController {\n\n    @PostMapping(\"/driver/connect\")\n    public ResponseEntity<String> connect() {\n        return ResponseEntity.ok(\"\");\n    }\n\n    @PostMapping(\"/driver/connect2\") public Map<String, Object> connect2() {return new HashMap<>(); }\n\n    @PostMapping(\"/driver/connect2\")\n    public List<String> list() {\n        return Collections.emptyList(); }\n}\n",
+            "package com.example.repro;\n\nimport java.util.Collections;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\nimport org.springframework.http.ResponseEntity;\nimport org.springframework.web.bind.annotation.PostMapping;\nimport org.springframework.web.bind.annotation.RequestMapping;\nimport org.springframework.web.bind.annotation.RestController;\n\n@RestController\n@RequestMapping(\"/demo\")\npublic class DriverConnectionController {\n\n    @PostMapping(\"/driver/connect\")\n    public ResponseEntity<String> connect() {\n        return ResponseEntity.ok(\"\");\n    }\n\n    @PostMapping(\"/driver/connect2\")\n    public Map<String, Object> connect2() {\n        return new HashMap<>();\n    }\n\n    @PostMapping(\"/driver/connect2\")\n    public List<String> list() {\n        return Collections.emptyList();\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn splits_members_statements_and_switch_cases() {
+        check(
+            "class A {\n    int a; int b;\n\n    @Deprecated @SuppressWarnings(\"x\") public void f(int x) { a = 1; if (a > 0) { b = 2; } else { b = 3; } switch (x) { case 1: a = 1; break; case 2: { b = 1; } default: b = 2; } Runnable r = () -> { a++; }; Object o = new Object() { int h() { return 1; } }; }\n\n    enum F { A, B; void g() {} }\n}\n",
+            "class A {\n    int a;\n    int b;\n\n    @Deprecated\n    @SuppressWarnings(\"x\")\n    public void f(int x) {\n        a = 1;\n        if (a > 0) {\n            b = 2;\n        } else {\n            b = 3;\n        }\n        switch (x) {\n            case 1:\n                a = 1;\n                break;\n            case 2: {\n                b = 1;\n            }\n            default:\n                b = 2;\n        }\n        Runnable r = () -> {\n            a++;\n        };\n        Object o = new Object() {\n            int h() {\n                return 1;\n            }\n        };\n    }\n\n    enum F {\n        A, B;\n        void g() {}\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn splits_enum_constant_bodies_with_methods_but_not_cases_with_bare_blocks() {
+        check(
+            "class S {\n    enum A { X { int x; }, Y }\n    enum C { X(() -> { f(); }), Y }\n    enum D { X { int x; }; void f() {} }\n    void g(int x) {\n        switch (x) {\n            default: f(); { f(); }\n        }\n    }\n}\n",
+            "class S {\n    enum A { X { int x; }, Y }\n\n    enum C {\n        X(() -> {\n            f();\n        }), Y\n    }\n\n    enum D {\n        X { int x; };\n        void f() {}\n    }\n\n    void g(int x) {\n        switch (x) {\n            default: f(); { f(); }\n        }\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn keeps_one_line_forms_that_idea_keeps() {
+        let text = "class A {\n    @Nullable String a;\n    public @Deprecated int b;\n\n    void empty() {}\n\n    void comment() { /* nothing */ }\n\n    void trailing() { // note\n        a = 1;\n    }\n\n    void f(@Deprecated int p) {\n        @Deprecated int q = 1;\n        int[] xs = {1, 2};\n        if (a > 1) return;\n        for (int i = 0; i < 2; i++) a++;\n        Runnable r = () -> {};\n        int y = switch (p) {\n            case 1 -> 2;\n            default -> 3;\n        };\n    }\n\n    enum E { A, B }\n\n    enum G { A, B; }\n\n    Object o = new Object() { {\n        a = 1;\n    }};\n\n    @Nullable @NonNull String g() {\n        return null;\n    }\n\n    @Deprecated @SuppressWarnings(\"x\") String h;\n}\n";
+        check(text, text);
+    }
+
+    #[test]
+    fn splitting_keeps_crlf_and_the_range() {
+        check(
+            "class A {\r\n    void f() { g(); }\r\n}\r\n",
+            "class A {\r\n    void f() {\r\n        g();\r\n    }\r\n}\r\n",
+        );
+        let range_format = |text: &str, range: TextRange, options: &FormatOptions| {
+            let parse = CompilationUnit::parse(text);
+            apply(text, format(&parse, text, Some(range), options))
+        };
+        let options = FormatOptions::default();
+        // 只拆选区里的空白：选了整行的那个方法被拆开，别的不动
+        let text = "class A {\n    void f() { g(); }\n\n    void h() { g(); }\n}\n";
+        let second = text.find("void h").unwrap();
+        let line = TextRange::new(
+            TextSize::from(second as u32),
+            TextSize::from((second + "void h() { g(); }".len()) as u32),
+        );
+        assert_eq!(
+            range_format(text, line, &options),
+            "class A {\n    void f() { g(); }\n\n    void h() {\n        g();\n    }\n}\n"
+        );
+        // 选区从 `{` 和 `a` 之间（没有空白）开始：选区所在的那一行照样重排
+        let text = "class A {\nvoid f(){a();}\n}\n";
+        assert_eq!(
+            range_format(text, TextRange::new(19.into(), 21.into()), &options),
+            "class A {\n    void f(){\n        a();}\n}\n"
+        );
+        // 选区端点落在空白里、只选到一行的一部分：选区外的花括号、空格、行都不动
+        let text = "class A {\n    int x;                    int y;\n int   z;\n}\n";
+        assert_eq!(
+            range_format(text, TextRange::new(34.into(), 35.into()), &options),
+            "class A {\n    int x; int y;\n int   z;\n}\n"
+        );
+        let braces = FormatOptions {
+            method_brace_style: Some(BraceStyle::EndOfLine),
+            ..FormatOptions::default()
+        };
+        let text = "class A {\n    void f()\n    { int x; }\n}\n";
+        assert_eq!(
+            range_format(text, TextRange::new(29.into(), 33.into()), &braces),
+            text
+        );
+        // 选区盖到文件末尾时照样补最后的换行，没盖到时不补
+        let final_newline = FormatOptions {
+            insert_final_newline: true,
+            ..FormatOptions::default()
+        };
+        let text = "class A { int x; }  ";
+        assert_eq!(
+            range_format(text, TextRange::up_to(20.into()), &final_newline),
+            "class A {\n    int x;\n}\n"
+        );
+        assert_eq!(
+            range_format(text, TextRange::new(10.into(), 14.into()), &final_newline),
+            "class A { int x; }"
+        );
+    }
+
+    #[test]
+    fn keeps_lines_that_continue_and_commented_cases() {
+        // 续行相对原来那一行缩进，拆开就对不上了：延续到下一行的行整行不拆
+        let text = "class A {\n    void f(int i) {\n        int x; int y =\n                1 + 2;\n        int w = 0; list.add(\n                a.b()\n                        .c());\n        switch (i) {\n            /* used */ case 0: int z = 1; break;\n        }\n    }\n\n    @Override public void g(int a,\n                           int b) { }\n\n    enum E { A { Runnable r = () -> { /* before */ System.gc(); /* after */ }; }, B }\n}\n";
+        check(text, text);
+        // 行尾的块注释延续到下一行
+        let text = "class A { int x; /* note\n                  * body\n                  */\n}\n";
+        check(text, text);
+    }
+
+    #[test]
+    fn splitting_follows_wrapping_and_leaves_typing_as_before() {
+        // 折行挪到新一行的 lambda 在续行里：不拆，和原来一样
+        check_with(
+            &margin(24),
+            "class A {\n    void f() {\n        f(123456789, () -> { a();\n        });\n    }\n}\n",
+            "class A {\n    void f() {\n        f(123456789,\n                () -> { a();\n                });\n    }\n}\n",
+        );
+        // `case` 里接在续行后面、没有独占一行的 `{`：输入时的缩进和原来一样
+        let text = "class A {\n    void f(int x) {\n        switch (x) {\n            default:\n                a(\n                        x); {\n                    b();\n                }\n        }\n    }\n}\n";
+        let root = CompilationUnit::parse(text).syntax_node();
+        let at = text.find("b();").unwrap();
+        let line = TextRange::new(
+            ((line_start_of(text, at)) as u32).into(),
+            ((at + 4) as u32).into(),
+        );
+        let edits = format_while_typing(&root, text, Some(line), &FormatOptions::default());
+        assert_eq!(
+            apply(text, edits),
+            text.replace("                    b();", "                b();")
+        );
+    }
+
+    #[test]
+    fn splitting_cases_and_enum_constant_bodies_like_idea() {
+        // 下一行独占的 `{` 跟着 `default:` 所在的行缩进：不把 `default:` 拆出来
+        let text = "class X {\n    void f(int x) {\n        switch (x) {\n            case 0:\n                x++; default:\n                {\n                    x--;\n                }\n        }\n    }\n}\n";
+        check(text, text);
+        // 上一行的注释不挡同一行 `case` 后面的语句
+        check(
+            "class X {\n    void f(int x) {\n        switch (x) {\n            // other\n            default: x--; break;\n        }\n    }\n}\n",
+            "class X {\n    void f(int x) {\n        switch (x) {\n            // other\n            default:\n                x--;\n                break;\n        }\n    }\n}\n",
+        );
+        // 枚举常量的类体里只在方法前后换行
+        check(
+            "enum E { A { int x; int y; void f() { x++; } } }\n",
+            "enum E {\n    A { int x; int y;\n\n        void f() {\n            x++;\n        }\n    }\n}\n",
+        );
+        // 折行之后在续行里的 lambda：不拆
+        check_with(
+            &margin(40),
+            "class X {\n    void f() { g(1, 2, () -> { call(7, 8, 9);\n        }, 4, 5);\n    }\n}\n",
+            "class X {\n    void f() { g(1, 2,\n            () -> { call(7, 8, 9);\n            }, 4, 5);\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn keeps_constructor_annotations_and_cases_with_bare_blocks_and_splits_at_form_feeds() {
+        // 没有关键字修饰符的构造器注解可能是 type-use 注解
+        let text = "class A {\n    @org.jetbrains.annotations.NotNull A() {}\n}\n";
+        check(text, text);
+        // 后面的 `case` 带着裸块：整行不拆
+        let text = "class A {\n    void f(int n) {\n        switch (n) {\n            case 0: n++; default:\n                {\n                n--;\n            }\n        }\n    }\n}\n";
+        check(text, text);
+        check(
+            "class A {\n    int x;\u{c}int y;\n}\n",
+            "class A {\n    int x;\n    int y;\n}\n",
+        );
+    }
+
+    #[test]
+    fn leaves_lines_with_syntax_errors_joined() {
+        let text = "class A {\n    void f() {\n        a( ; b();\n    }\n}\n";
+        let parse = CompilationUnit::parse(text);
+        let edits = format(&parse, text, None, &FormatOptions::default());
+        assert!(apply(text, edits).contains("a( ; b();"));
+    }
+
+    #[test]
+    fn splitting_reaches_a_fixed_point_with_margins_braces_and_ranges() {
+        let options = FormatOptions {
+            max_line_length: Some(25),
+            method_brace_style: Some(BraceStyle::NextLine),
+            ..FormatOptions::default()
+        };
+        check_with(
+            &options,
+            "class A { void f() { g(() -> {\n    f(); }, () -> { f(); }); } void g(Runnable... r) {} }\n",
+            "class A { void f()\n    { g(() -> {\n        f();\n    }, () -> {\n        f();\n    });\n}\n\n    void g(Runnable... r)\n    {}\n}\n",
+        );
+        let range_format = |text: &str, range: TextRange, options: &FormatOptions| {
+            let parse = CompilationUnit::parse(text);
+            apply(text, format(&parse, text, Some(range), options))
+        };
+        // 只选了 `{ a();` 中间的空格：折行后在续行里，不拆；再选同一段空白不再变
+        let text =
+            "class A {\n    void f() {\n        f(123456789, () -> { a();\n        });\n    }\n}\n";
+        let once = range_format(text, TextRange::new(53.into(), 54.into()), &margin(24));
+        assert_eq!(
+            once,
+            "class A {\n    void f() {\n        f(123456789,\n                () -> { a();\n        });\n    }\n}\n"
+        );
+        let gap = once.find("{ a();").unwrap() as u32 + 1;
+        assert_eq!(
+            range_format(
+                &once,
+                TextRange::new(gap.into(), (gap + 1).into()),
+                &margin(24)
+            ),
+            once
+        );
+        // 只选了 `case 0:` 后面的空格：标签不在行首，语句也不拆
+        let text = "class A {\n    void f(int n) {\n        switch (n) { case 0: n++;\n            n--;\n        }\n    }\n}\n";
+        assert_eq!(
+            range_format(
+                text,
+                TextRange::new(58.into(), 59.into()),
+                &FormatOptions::default()
+            ),
+            text
+        );
+    }
+
+    #[test]
+    fn pre_check_covers_errors_nested_annotations_and_lone_cr() {
+        // 格式化前后行数不变：有语法错误的行、单独的 `\r` 换行都不拆（debug 下 format 会检查预检没有漏判）
+        for text in [
+            "class A {\n    ) int a;\n}\n",
+            "class A {\n    : {}\n}\n",
+            "class A {}\rclass B {}\r",
+            "class A {\n    ) int x; int y;\n}\n",
+            "class A {\n    void f() {\n        ) a(); b();\n    }\n}\n",
+        ] {
+            let parse = CompilationUnit::parse(text);
+            let out = apply(text, format(&parse, text, None, &FormatOptions::default()));
+            assert_eq!(out.lines().count(), text.lines().count(), "{out:?}");
+        }
+        // 同一个文件里别的地方照样拆，挨着错误的空白不拆
+        let text = "class A {\n    ) int a;\n    int b; int c;\n}\n";
+        let parse = CompilationUnit::parse(text);
+        let out = apply(text, format(&parse, text, None, &FormatOptions::default()));
+        assert!(
+            out.contains(") int a;\n") && out.contains("int b;\n"),
+            "{out:?}"
+        );
+        // 注解参数里匿名类成员、lambda 形参的注解：外层注解后面、里面的成员照样拆
+        check(
+            "@A(f((@B int x) -> x)) class C {}\n",
+            "@A(f((@B int x) -> x))\nclass C {}\n",
+        );
+        let text = "@A(new Object() {\n    @B public void foo() {}\n})\nclass C {}\n";
+        let parse = CompilationUnit::parse(text);
+        let out = apply(text, format(&parse, text, None, &FormatOptions::default()));
+        assert!(out.contains("@B\n"), "{out:?}");
     }
 }
