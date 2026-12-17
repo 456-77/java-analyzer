@@ -129,6 +129,33 @@ fn members_after_dot_before_next_statement() {
     }
 }
 
+/// `Type.` 写到一半，下一行是泛型类型的局部变量声明：补全的是 `Type` 的静态成员（#738）。
+#[test]
+fn static_members_after_type_dot_before_declaration() {
+    for newline in ["\n", "\r\n"] {
+        let text = [
+            "class Handler {",
+            "    public static String s;",
+            "    public static String getss() { return s; }",
+            "}",
+            "class Page<T> {}",
+            "class Main {",
+            "    Page<String> page(Page<String> page) {",
+            "        Handler.$0",
+            "        Page<String> page1 = page;",
+            "        return page1;",
+            "    }",
+            "}",
+            "",
+        ]
+        .join(newline);
+        let items = complete(&text);
+        let labels = labels(&items);
+        assert!(labels.contains(&"s"), "{newline:?}: {labels:?}");
+        assert!(labels.contains(&"getss"), "{newline:?}: {labels:?}");
+    }
+}
+
 /// `p‿q` 里的 `‿` 是标识符字符（Pc），补全替换整个名字，而不是只替换 `q`。
 #[test]
 fn prefix_spans_connector_punctuation() {
