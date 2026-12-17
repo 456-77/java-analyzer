@@ -3,6 +3,7 @@
 //! 入口是 [`completions`]：先由 [`context::CompletionContext`] 判断光标所处的语法位置，
 //! 再按位置调用对应的候选来源，最后按相关度排序并截断。
 
+mod chain;
 mod completions;
 mod config_file;
 mod context;
@@ -39,6 +40,8 @@ pub struct CompletionConfig {
     /// 是否搜索未导入的类的静态成员（`toLi` → `Collectors.toList()`），并附带 `import static`
     pub unimported_static_members: bool,
     pub postfix: bool,
+    /// 期望类型已知时，`a().b()` 这样的链式候选最多给多少条（0 关闭）
+    pub chain_limit: usize,
     /// 一次最多返回多少条
     pub limit: usize,
 }
@@ -52,6 +55,7 @@ impl Default for CompletionConfig {
             unimported_limit: 60,
             unimported_static_members: true,
             postfix: true,
+            chain_limit: 10,
             limit: 400,
         }
     }
@@ -105,6 +109,7 @@ pub fn completions(
                 receiver_path.as_deref(),
                 *method_ref,
             );
+            prefix_dependent |= acc.chains_capped;
             if !method_ref {
                 extras::postfix_templates(
                     &mut acc,

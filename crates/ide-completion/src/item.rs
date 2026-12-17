@@ -253,6 +253,8 @@ pub(crate) fn following_bonus(ctx: &CompletionContext<'_>, shape: Shape<'_>) -> 
 pub(crate) struct Completions {
     pub(crate) items: Vec<CompletionItem>,
     seen_classes: FxHashSet<ClassId>,
+    /// 链式候选被截断：前缀变长后会有别的链冒出来，客户端要重新请求
+    pub(crate) chains_capped: bool,
 }
 
 impl Completions {

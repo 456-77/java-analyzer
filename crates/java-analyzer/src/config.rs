@@ -102,6 +102,7 @@ pub struct CompletionUserConfig {
     pub unimported_types: bool,
     pub unimported_static_members: bool,
     pub postfix: bool,
+    pub chain_limit: usize,
     pub limit: usize,
 }
 
@@ -113,6 +114,7 @@ impl Default for CompletionUserConfig {
             unimported_types: defaults.unimported_types,
             unimported_static_members: defaults.unimported_static_members,
             postfix: defaults.postfix,
+            chain_limit: defaults.chain_limit,
             limit: defaults.limit,
         }
     }
@@ -399,6 +401,7 @@ impl Config {
             unimported_types: self.user.completion.unimported_types,
             unimported_static_members: self.user.completion.unimported_static_members,
             postfix: self.user.completion.postfix,
+            chain_limit: self.user.completion.chain_limit,
             limit: self.user.completion.limit.max(1),
             ..defaults
         }
@@ -497,5 +500,15 @@ mod tests {
         let c = config(json!({ "textDocument": { "signatureHelp": help } }));
         assert!(c.signature_label_offsets);
         assert!(!c.markdown_signature_docs);
+    }
+
+    #[test]
+    fn chain_limit_is_parsed() {
+        let mut c = config(json!({}));
+        assert_eq!(c.completion().chain_limit, 10);
+        c.update(json!({ "completion": { "chainLimit": 3 } }));
+        assert_eq!(c.completion().chain_limit, 3);
+        c.update(json!({ "java-analyzer": { "completion": { "chainLimit": 0 } } }));
+        assert_eq!(c.completion().chain_limit, 0);
     }
 }

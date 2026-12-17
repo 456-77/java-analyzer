@@ -253,7 +253,12 @@ fn instance_members(acc: &mut Completions, ctx: &CompletionContext<'_>, ty: &Ty,
                 method_ref,
             );
         }
-        _ => members_of(acc, ctx, ty, MemberFilter::Instance, method_ref, method_ref),
+        _ => {
+            members_of(acc, ctx, ty, MemberFilter::Instance, method_ref, method_ref);
+            if !method_ref {
+                crate::chain::chain_members(acc, ctx, ty);
+            }
+        }
     }
 }
 

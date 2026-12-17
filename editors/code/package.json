@@ -165,6 +165,12 @@
           "default": true,
           "markdownDescription": "Offer postfix templates such as `.var`, `.if`, `.for`, `.nn`."
         },
+        "java-analyzer.completion.chainLimit": {
+          "type": "integer",
+          "default": 10,
+          "minimum": 0,
+          "markdownDescription": "Maximum number of chained completions such as `customer().name()` offered when the expected type is known. `0` turns them off."
+        },
         "java-analyzer.completion.limit": {
           "type": "integer",
           "default": 400,
