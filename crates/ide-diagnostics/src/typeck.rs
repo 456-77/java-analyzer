@@ -3589,7 +3589,7 @@ fn keys_clash(a: &[Option<String>], b: &[Option<String>]) -> bool {
 }
 
 fn erased_param_key(db: &dyn Db, param: &Ty, subst: &Subst) -> Option<String> {
-    let ty = param.subst(subst);
+    let ty = bound_substituted(db, &param.subst(subst), subst, 0);
     let mentions_class_param =
         ty.mentions_params_where(&|p| matches!(p.owner, GenericOwner::Class(_)));
     let erased = ty.erasure(db);
@@ -3597,6 +3597,21 @@ fn erased_param_key(db: &dyn Db, param: &Ty, subst: &Subst) -> Option<String> {
         return None;
     }
     Some(erased.display_qualified(db))
+}
+
+/// 方法自己的类型参数擦除成第一个上界，上界先做父类型的代换：`<O extends T>` 在
+/// `I<Filter>` 里看到的 `O` 擦除成 `Filter`，不是 `T` 的擦除 `Object`。
+fn bound_substituted(db: &dyn Db, ty: &Ty, subst: &Subst, depth: u32) -> Ty {
+    match ty {
+        Ty::TypeParam(id) if matches!(id.owner, GenericOwner::Method(_)) && depth < 8 => {
+            match type_param_bounds(db, *id).first() {
+                Some(bound) => bound_substituted(db, &bound.subst(subst), subst, depth + 1),
+                None => ty.clone(),
+            }
+        }
+        Ty::Array(element) => Ty::array(bound_substituted(db, element, subst, depth + 1)),
+        _ => ty.clone(),
+    }
 }
 
 fn param_keys_match(a: &[Option<String>], b: &[Option<String>]) -> bool {

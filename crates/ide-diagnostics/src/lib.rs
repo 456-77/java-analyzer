@@ -12301,6 +12301,44 @@ class Main {
         );
     }
 
+    /// 泛型方法的类型参数以接口的类型参数为上界（`<O extends T>`）：实现处把上界写成代换后的
+    /// 类型实参，签名相同，算实现了（#740）。
+    #[test]
+    fn generic_method_bounded_by_class_type_argument_implements() {
+        let diags = check(
+            r#"
+interface PostProcessor<T> {
+    <O extends T> O postProcess(O object);
+}
+
+class Filter {}
+
+class Impl implements PostProcessor<Filter> {
+    public <O extends Filter> O postProcess(O filter) { return filter; }
+}
+
+class Main {
+    void m() {
+        PostProcessor<Filter> p = new PostProcessor<Filter>() {
+            @Override
+            public <O extends Filter> O postProcess(O filter) { return filter; }
+        };
+    }
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidOverride | DiagnosticCode::MissingImplementation
+                )
+            })
+            .collect();
+        assert_eq!(found, [], "{found:?}");
+    }
+
     /// 构造器体里嵌套的显式调用、枚举构造器的 `super()`、调用之前的 `return`、给 `this` 赋值
     /// 报；局部类构造器顶层的调用和 lambda 里的 `return` 不报。
     #[test]
