@@ -125,6 +125,8 @@ impl Client {
             "java-analyzer/replaceLibraries",
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
+            "java-analyzer/introduceParameterObjectInfo",
+            "java-analyzer/introduceParameterObject",
             "java-analyzer/findUsages",
             "java-analyzer/findUsagesInLibraries",
         ] {
@@ -5532,6 +5534,87 @@ fn invert_boolean_info_and_edit() {
 
     // 不是布尔符号
     let none = client.request_raw("java-analyzer/invertBooleanInfo", at(1, 15));
+    assert_eq!(none, Value::Null);
+    client.shutdown();
+}
+
+#[test]
+fn introduce_parameter_object_info_and_edit() {
+    let project = TempProject::new(&[
+        (
+            "src/app/Shop.java",
+            "package app;\npublic class Shop {\n    public String charge(String customer, int amount, String currency) {\n        return customer + amount + currency;\n    }\n    public void rest(int... values) {}\n}\n",
+        ),
+        (
+            "src/app/Main.java",
+            "package app;\nclass Main {\n    String run(Shop shop) { return shop.charge(\"a\", 1, \"EUR\"); }\n}\n",
+        ),
+    ]);
+    let caps = json!({
+        "workspace": {
+            "workspaceEdit": {
+                "documentChanges": true,
+                "resourceOperations": ["create", "rename", "delete"],
+            },
+        },
+    });
+    let mut client = Client::start(&project.root, caps);
+    let url = project.url("src/app/Shop.java");
+    let text = std::fs::read_to_string(project.path("src/app/Shop.java")).unwrap();
+    client.open(&url, &text);
+    let at = |line: u32, character: u32| json!({ "textDocument": { "uri": url }, "position": { "line": line, "character": character } });
+
+    let info = client.request_raw("java-analyzer/introduceParameterObjectInfo", at(2, 20));
+    assert_eq!(info["isConstructor"], false);
+    assert_eq!(info["methodName"], "charge");
+    assert_eq!(info["suggestedClassName"], "ChargeParameter");
+    assert_eq!(info["suggestedParameterName"], "chargeParameter");
+    assert_eq!(info["package"], "app");
+    assert_eq!(
+        info["parameters"][1],
+        json!({ "name": "amount", "type": "int" })
+    );
+    assert_eq!(info["problems"], json!([]));
+
+    let mut params = at(2, 20);
+    params["parameters"] = json!(["amount", "currency"]);
+    params["className"] = json!("ChargeParameter");
+    params["package"] = json!("app");
+    params["kind"] = json!("record");
+    let result = client.request_raw("java-analyzer/introduceParameterObject", params);
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(
+        json.contains("charge(String customer, ChargeParameter chargeParameter)"),
+        "{json}"
+    );
+    assert!(json.contains("chargeParameter.amount()"), "{json}");
+    assert!(
+        json.contains("new ChargeParameter(1, \\\"EUR\\\")"),
+        "{json}"
+    );
+    assert!(
+        json.contains("public record ChargeParameter(int amount, String currency)"),
+        "{json}"
+    );
+    let changes = result["edit"]["documentChanges"].as_array().unwrap();
+    assert!(changes.iter().any(|c| c["kind"] == "create"
+        && c["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/ChargeParameter.java")));
+
+    // 可变参数不能收进对象：只返回问题，编辑为 null
+    let mut params = at(5, 20);
+    params["parameters"] = json!(["values"]);
+    params["className"] = json!("Values");
+    params["kind"] = json!("class");
+    let refused = client.request_raw("java-analyzer/introduceParameterObject", params);
+    assert_eq!(refused["edit"], Value::Null);
+    assert_eq!(refused["problems"][0]["severity"], "error");
+
+    // 不在方法声明上
+    let none = client.request_raw("java-analyzer/introduceParameterObjectInfo", at(1, 15));
     assert_eq!(none, Value::Null);
     client.shutdown();
 }

@@ -29,6 +29,8 @@ mod hover;
 mod incremental_tests;
 mod inlay_hints;
 #[cfg(test)]
+mod introduce_parameter_object_tests;
+#[cfg(test)]
 mod invert_boolean_tests;
 mod library;
 mod module_names;
@@ -82,7 +84,8 @@ pub use crate::{
     beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
     change_signature::{
         ChangeSignatureInfo, ChangeSignatureParameter, ChangeSignatureParameterEdit,
-        ChangeSignatureRequest, SignatureUpdate,
+        ChangeSignatureRequest, IntroduceParameterObjectKind, IntroduceParameterObjectRequest,
+        ParameterObjectInfo, SignatureUpdate,
     },
     code_lens::{CodeLens, CodeLensKind},
     event_markers::{EventMarker, EventMarkerDirection, EventMarkerTarget},
@@ -881,6 +884,23 @@ impl Analysis {
         new_name: &str,
     ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
         self.with_db(|db| assists::invert_boolean_edit(db, position, new_name))
+    }
+
+    /// Introduce Parameter Object 对话框的数据：光标处方法的形参、建议的类名和不能改写的地方。
+    pub fn introduce_parameter_object_info(
+        &self,
+        position: FilePosition,
+    ) -> Cancellable<Option<ParameterObjectInfo>> {
+        self.with_db(|db| change_signature::introduce_parameter_object_info(db, position))
+    }
+
+    /// 按对话框的选择计算 Introduce Parameter Object 的编辑；服务器不保存 Info 的状态。
+    pub fn introduce_parameter_object_edit(
+        &self,
+        position: FilePosition,
+        request: &IntroduceParameterObjectRequest,
+    ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
+        self.with_db(|db| change_signature::introduce_parameter_object_edit(db, position, request))
     }
 
     /// 光标处的声明的签名被改过（`tracker` 是这个文件的签名记录）：按新签名更新用法的操作。

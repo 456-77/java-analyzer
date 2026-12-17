@@ -587,6 +587,8 @@ impl GlobalState {
                 || request.method == lsp_ext::ChangeSignature::METHOD
                 || request.method == lsp_ext::InvertBooleanInfo::METHOD
                 || request.method == lsp_ext::InvertBoolean::METHOD
+                || request.method == lsp_ext::IntroduceParameterObjectInfo::METHOD
+                || request.method == lsp_ext::IntroduceParameterObject::METHOD
                 || request.method == lsp_ext::PullUpInfo::METHOD
                 || request.method == lsp_ext::PullUp::METHOD
                 || request.method == lsp_ext::PushDownInfo::METHOD
@@ -790,6 +792,14 @@ impl GlobalState {
             .on::<lsp_ext::ChangeSignature>(Tier::Normal, handlers::change_signature)
             .on::<lsp_ext::InvertBooleanInfo>(Tier::Normal, handlers::invert_boolean_info)
             .on::<lsp_ext::InvertBoolean>(Tier::Normal, handlers::invert_boolean)
+            .on::<lsp_ext::IntroduceParameterObjectInfo>(
+                Tier::Normal,
+                handlers::introduce_parameter_object_info,
+            )
+            .on::<lsp_ext::IntroduceParameterObject>(
+                Tier::Normal,
+                handlers::introduce_parameter_object,
+            )
             .on::<lsp_ext::PullUpInfo>(Tier::Normal, handlers::pull_up_info)
             .on::<lsp_ext::PullUp>(Tier::Normal, handlers::pull_up)
             .on::<lsp_ext::PushDownInfo>(Tier::Normal, handlers::push_down_info)

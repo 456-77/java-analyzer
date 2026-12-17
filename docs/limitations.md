@@ -48,7 +48,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Formatting** never joins lines, wraps only at list, chain, operator and `=` boundaries (filling
   lines, not one element per line) and never splits string literals.
 - **Refactorings** have dialog requests for extract interface, change signature, invert boolean,
-  pull up, push down and move. Pull up moves the members a method uses up with it; push down only targets direct
+  introduce parameter object, pull up, push down and move. Pull up moves the members a method uses up with it; push down only targets direct
   source subclasses and refuses abstract methods. Move covers files to a package, types into a
   class or a new file, static members into a class, and instance methods to a field or parameter
   of the declaring class. It refuses generic destination types and synchronized static methods;
@@ -86,6 +86,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   (not `Boolean`, lambda, catch or pattern variables). It refuses compound assignments,
   assignments used as a value, method references, record components, fields with Lombok
   accessors and parameters of overriding, overridden or varargs methods.
+  Introduce parameter object creates the class in the package of the method, as a top-level
+  public type (no nested class, no other package). It refuses varargs parameters, parameters that
+  the body assigns (`=`, compound assignments, `++`, `--`), types that use type variables or
+  nested source types, methods without a body, overriding or overridden methods, record
+  constructors, method references to the method, and a parameter name that hides or is hidden by
+  a symbol of the body. The class has no `equals`, `hashCode` or `toString`; the record has the
+  generated ones.
 - **Package-mismatch quick fixes** change the package declaration without updating imports or
   references in other files; the file-move action moves the file instead, so the package (and its
   references) stay unchanged. The move is offered only when the client supports `RenameFile`

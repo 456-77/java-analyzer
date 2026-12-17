@@ -929,6 +929,54 @@ assignments whose value is used, method references, record components, fields wi
 accessors and parameters of overriding, overridden or varargs methods are reported as errors
 with a null edit. An invalid identifier, a name clash or the unchanged name is also an error.
 
+### `java-analyzer/introduceParameterObjectInfo` and `java-analyzer/introduceParameterObject`
+
+Introduce Parameter Object moves some parameters of a method or constructor into a new record or
+class. The information request returns null when the position is not on a method or constructor
+declaration with parameters.
+
+```jsonc
+// Parameters: position on the declaration
+{ "textDocument": { "uri": "file:///w/src/app/Shop.java" }, "position": { "line": 2, "character": 20 } }
+// Result
+{
+  "isConstructor": false,
+  "methodName": "charge",
+  "parameters": [                    // all parameters; varargs end with "..." and cannot be moved
+    { "name": "customer", "type": "String" },
+    { "name": "amount", "type": "int" }
+  ],
+  "suggestedClassName": "ChargeParameter",
+  "suggestedParameterName": "chargeParameter",
+  "package": "app",                  // the package of the method, the only one supported
+  "problems": []                     // Errors for the suggested name and every movable parameter
+}
+```
+
+Send the same position to `introduceParameterObject` along with the choices.
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Shop.java" },
+  "position": { "line": 2, "character": 20 },
+  "parameters": ["amount", "currency"],   // become the components, in declaration order
+  "className": "ChargeParameter",
+  "package": "app",                       // optional, must be the package of the method
+  "kind": "record",                       // record | class
+  "parameterName": "charge"               // optional, defaults to the class name in lower camel case
+}
+```
+
+The response contains an LSP `WorkspaceEdit` (with a file creation for the new class) and
+problems in the Extract Interface format. The edit builds on the change signature engine: the
+selected parameters are replaced by one parameter at the position of the first of them, every
+call (including `this(...)`, `super(...)`, `new` and enum constants) passes `new ChargeParameter(a, b)`
+for the matching arguments, calls in other packages get the import, and `@param` tags follow.
+In the body, a read of a moved parameter becomes `charge.amount()` for a record and
+`charge.getAmount()` (`isAmount()` for `boolean`) for a class. The class is `public`, in its own
+file beside the method, with the imports the parameter types need. A class gets private final
+fields, a constructor and getters. Errors come with a null edit: see `docs/limitations.md`.
+
 ### `java-analyzer/pullUpInfo`, `java-analyzer/pullUp`, `java-analyzer/pushDownInfo` and `java-analyzer/pushDown`
 
 The pull-up and push-down refactorings use the same stateless information and edit

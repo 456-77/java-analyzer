@@ -576,6 +576,75 @@ pub struct InvertBooleanResult {
     pub problems: Vec<RefactorProblem>,
 }
 
+/// 对话框驱动的 Introduce Parameter Object：`Info` 返回光标处方法的形参、建议的类名和问题，
+/// `introduceParameterObject` 按对话框的选择返回编辑和问题。服务器不保存状态。
+pub enum IntroduceParameterObjectInfo {}
+pub enum IntroduceParameterObject {}
+
+impl lsp_types::request::Request for IntroduceParameterObjectInfo {
+    type Params = IntroduceParameterObjectInfoParams;
+    type Result = Option<IntroduceParameterObjectInfoResult>;
+    const METHOD: &'static str = "java-analyzer/introduceParameterObjectInfo";
+}
+
+impl lsp_types::request::Request for IntroduceParameterObject {
+    type Params = IntroduceParameterObjectParams;
+    type Result = IntroduceParameterObjectResult;
+    const METHOD: &'static str = "java-analyzer/introduceParameterObject";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntroduceParameterObjectInfoParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntroduceParameterObjectInfoResult {
+    pub is_constructor: bool,
+    pub method_name: String,
+    /// 所有形参；可变参数以 `...` 结尾，不能收进对象
+    pub parameters: Vec<ChangeSignatureParameter>,
+    pub suggested_class_name: String,
+    pub suggested_parameter_name: String,
+    /// 新类所在的包，也就是方法所在的包（目前只能建在这个包里）
+    pub package: String,
+    /// 按建议的类名和全部可选形参计算时遇到的问题
+    pub problems: Vec<RefactorProblem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParameterObjectKind {
+    Record,
+    Class,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntroduceParameterObjectParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    /// 要收进对象的形参名
+    pub parameters: Vec<String>,
+    pub class_name: String,
+    #[serde(default)]
+    pub package: Option<String>,
+    pub kind: ParameterObjectKind,
+    /// 方法里新形参的名字；缺省时用类名首字母小写
+    #[serde(default)]
+    pub parameter_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntroduceParameterObjectResult {
+    pub edit: Option<WorkspaceEdit>,
+    pub problems: Vec<RefactorProblem>,
+}
+
 /// 对话框驱动的 Pull Members Up / Push Members Down。`Info` 返回类、目标成员和可去的位置；
 /// `pullUp` / `pushDown` 按当前文本重新计算，服务器不保存状态。
 pub enum PullUpInfo {}

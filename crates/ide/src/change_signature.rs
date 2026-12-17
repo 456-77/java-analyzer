@@ -36,6 +36,16 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
+mod parameter_object;
+
+use parameter_object::Pack;
+pub(crate) use parameter_object::{
+    introduce_parameter_object_edit, introduce_parameter_object_info,
+};
+pub use parameter_object::{
+    IntroduceParameterObjectKind, IntroduceParameterObjectRequest, ParameterObjectInfo,
+};
+
 use crate::{
     navigation::{all_subclasses, diamond_anonymous_overrides_by_key},
     rename::SourceChange,
@@ -1012,6 +1022,16 @@ pub(crate) fn change_signature_edit(
     position: crate::FilePosition,
     request: &ChangeSignatureRequest,
 ) -> Result<SourceChange, String> {
+    change_signature_edit_with(db, position, request, None)
+}
+
+/// `pack` 不为空时是 Introduce Parameter Object：请求里新增的那个形参由 `pack` 里的实参打包而成。
+fn change_signature_edit_with(
+    db: &dyn Db,
+    position: crate::FilePosition,
+    request: &ChangeSignatureRequest,
+    pack: Option<&Pack>,
+) -> Result<SourceChange, String> {
     let file = base_db::source_file(db, position.file_id)
         .ok_or_else(|| base_db::tr!("找不到这个文件", "The file could not be found"))?;
     let root = base_db::parse(db, file).syntax_node();
@@ -1044,8 +1064,10 @@ pub(crate) fn change_signature_edit(
                 param.name
             ));
         }
-        if let Some(conflict) =
-            body_local_conflict(db, file, &decl, &old, param.name.as_str(), index)
+        if let Some(conflict) = pack
+            .is_none()
+            .then(|| body_local_conflict(db, file, &decl, &old, param.name.as_str(), index))
+            .flatten()
         {
             return Err(base_db::tr!(
                 "形参 `{}` 与方法体里的局部符号重名：改签名后会重声明或重绑定",
@@ -1124,9 +1146,13 @@ pub(crate) fn change_signature_edit(
     if !matches_request(&new) {
         return Err(required());
     }
+    let mapping_of = |new: &Sig| match pack {
+        Some(pack) => pack.mapping(old.params.len()),
+        None => map_params(&old.params, &new.params),
+    };
     // 已有形参上的注解和 `final` 不在对话框里，重建声明时按名字 / 位置保留。
     let mut with_modifiers = params.clone();
-    for (j, source) in map_params(&old.params, &new.params).iter().enumerate() {
+    for (j, source) in mapping_of(&new).iter().enumerate() {
         let Some(i) = source else {
             continue;
         };
@@ -1154,7 +1180,7 @@ pub(crate) fn change_signature_edit(
             .map(|exception| exception.trim().to_owned())
             .collect(),
     );
-    let mapping = map_params(&old.params, &new.params);
+    let mapping = mapping_of(&new);
     for (j, source) in mapping.iter().enumerate() {
         if source.is_none() {
             new.params[j].default = request.parameters[j].default_value.clone();
@@ -1175,6 +1201,10 @@ pub(crate) fn change_signature_edit(
     let range = TextRange::new(header.start(), end);
     let current = &file.text(db)[usize::from(range.start())..usize::from(range.end())];
     let mut refactoring = Refactoring::new(db, file, &decl, &old, &new)?;
+    if let Some(pack) = pack {
+        refactoring.mapping = mapping;
+        refactoring.pack = Some(pack.clone());
+    }
     if current != head {
         refactoring = refactoring.with_decl_header(range, head);
     }
@@ -1206,6 +1236,8 @@ struct Refactoring<'a> {
     decl_header: Option<(TextRange, String)>,
     /// 已经整体改写过的文档注释；扫描 `{@link}` 时跳过，免得和它重叠
     rewritten_docs: Vec<(FileId, TextRange)>,
+    /// Introduce Parameter Object：被打包的形参和新类
+    pack: Option<Pack>,
 }
 
 impl<'a> Refactoring<'a> {
@@ -1283,6 +1315,7 @@ impl<'a> Refactoring<'a> {
             rewritten_decls: Vec::new(),
             decl_header: None,
             rewritten_docs: Vec::new(),
+            pack: None,
         })
     }
 
@@ -1314,6 +1347,9 @@ impl<'a> Refactoring<'a> {
             self.edits.replace(db, self.file, range, text);
         }
         self.rename_in_own_body(&decl);
+        if self.pack.is_some() {
+            self.rewrite_packed_reads(&decl)?;
+        }
 
         // 覆写链上的其它声明
         let members: Vec<MethodId> = self.family[1..].to_vec();
@@ -2438,7 +2474,7 @@ impl<'a> Refactoring<'a> {
             .collect();
         // 删掉的实参不能有副作用
         for (i, group) in groups.iter().enumerate() {
-            if self.mapping.contains(&Some(i)) {
+            if self.mapping.contains(&Some(i)) || self.packs(i) {
                 continue;
             }
             if let Some(arg) = group.iter().find(|a| has_side_effects(a.syntax())) {
@@ -2454,8 +2490,13 @@ impl<'a> Refactoring<'a> {
         let impure_order: Vec<usize> = self
             .mapping
             .iter()
-            .flatten()
-            .copied()
+            .flat_map(|src| match src {
+                Some(i) => vec![*i],
+                None => self
+                    .pack
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.indices.clone()),
+            })
             .filter(|i| groups[*i].iter().any(|a| has_side_effects(a.syntax())))
             .collect();
         if impure_order.windows(2).any(|w| w[0] > w[1]) {
@@ -2513,7 +2554,21 @@ impl<'a> Refactoring<'a> {
                     }
                 }
                 None if new_param.varargs => Vec::new(),
-                None => vec![Piece::Text(self.argument_for(file, call, j))],
+                None => match self.pack.clone() {
+                    Some(pack) => {
+                        self.import_pack_class(file);
+                        let mut part = vec![Piece::Text(format!("new {}(", pack.class_name))];
+                        for (k, i) in pack.indices.iter().enumerate() {
+                            if k > 0 {
+                                part.push(Piece::Text(", ".to_owned()));
+                            }
+                            part.push(Piece::Orig(groups[*i][0].syntax().text_range()));
+                        }
+                        part.push(Piece::Text(")".to_owned()));
+                        part
+                    }
+                    None => vec![Piece::Text(self.argument_for(file, call, j))],
+                },
             };
             if part.is_empty() {
                 continue;

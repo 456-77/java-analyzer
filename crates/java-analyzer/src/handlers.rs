@@ -2286,6 +2286,77 @@ pub fn invert_boolean(
     Ok(result)
 }
 
+/// `java-analyzer/introduceParameterObjectInfo`：方法的形参、建议的类名和问题。
+pub fn introduce_parameter_object_info(
+    snap: Snapshot,
+    params: lsp_ext::IntroduceParameterObjectInfoParams,
+) -> anyhow::Result<Option<lsp_ext::IntroduceParameterObjectInfoResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let Some(info) = snap.analysis.introduce_parameter_object_info(position)? else {
+        return Ok(None);
+    };
+    Ok(Some(lsp_ext::IntroduceParameterObjectInfoResult {
+        is_constructor: info.is_constructor,
+        method_name: info.method_name,
+        parameters: info
+            .parameters
+            .into_iter()
+            .map(|param| lsp_ext::ChangeSignatureParameter {
+                name: param.name,
+                type_name: param.ty,
+            })
+            .collect(),
+        suggested_class_name: info.suggested_class_name,
+        suggested_parameter_name: info.suggested_parameter_name,
+        package: info.package,
+        problems: info.problems.into_iter().map(extract_problem).collect(),
+    }))
+}
+
+/// `java-analyzer/introduceParameterObject`：按对话框的选择重新计算编辑，不保存 Info 的状态。
+pub fn introduce_parameter_object(
+    snap: Snapshot,
+    params: lsp_ext::IntroduceParameterObjectParams,
+) -> anyhow::Result<lsp_ext::IntroduceParameterObjectResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let request = ide::IntroduceParameterObjectRequest {
+        parameters: params.parameters,
+        class_name: params.class_name,
+        package: params.package,
+        kind: match params.kind {
+            lsp_ext::ParameterObjectKind::Record => ide::IntroduceParameterObjectKind::Record,
+            lsp_ext::ParameterObjectKind::Class => ide::IntroduceParameterObjectKind::Class,
+        },
+        parameter_name: params.parameter_name,
+    };
+    let result = match snap
+        .analysis
+        .introduce_parameter_object_edit(position, &request)?
+    {
+        Ok(change) => lsp_ext::IntroduceParameterObjectResult {
+            edit: Some(proto::workspace_edit(&snap, &change)?),
+            problems: Vec::new(),
+        },
+        Err(problems) => lsp_ext::IntroduceParameterObjectResult {
+            edit: None,
+            problems: problems.into_iter().map(extract_problem).collect(),
+        },
+    };
+    Ok(result)
+}
+
 fn change_signature_error(message: &str) -> lsp_ext::ChangeSignatureResult {
     lsp_ext::ChangeSignatureResult {
         edit: None,
