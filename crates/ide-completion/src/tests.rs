@@ -822,6 +822,22 @@ fn javadoc_block_tags_follow_the_declaration() {
         !shown.contains(&"param") && !shown.contains(&"return") && !shown.contains(&"throws"),
         "{shown:?}"
     );
+    assert!(
+        !shown.contains(&"exception")
+            && !shown.contains(&"serialData")
+            && !shown.contains(&"serialField"),
+        "{shown:?}"
+    );
+
+    // `@exception` 同 `@throws`；`@serialData` 在方法上，`@serialField` 在字段上
+    let items = complete("class Main {\n    /**\n     * @ex$0\n     */\n    void f() {}\n}\n");
+    assert_eq!(labels(&items), ["exception"]);
+    let items = complete("class Main {\n    /**\n     * @serial$0\n     */\n    void f() {}\n}\n");
+    assert_eq!(labels(&items), ["serialData"]);
+    let items = complete("class Main {\n    /**\n     * @serial$0\n     */\n    int f;\n}\n");
+    assert_eq!(labels(&items), ["serial", "serialField"]);
+    let items = complete("class Main {\n    /**\n     * @sp$0\n     */\n    int f;\n}\n");
+    assert!(labels(&items).contains(&"spec"));
 }
 
 #[test]

@@ -26,6 +26,11 @@ const JAVADOC_BLOCK_TAGS: &[(&str, &str, &str)] = &[
         "可能抛出的异常",
         "An exception that may be thrown",
     ),
+    (
+        "exception",
+        "可能抛出的异常（同 @throws）",
+        "An exception that may be thrown (same as @throws)",
+    ),
     ("see", "参见", "See also"),
     (
         "since",
@@ -44,9 +49,24 @@ const JAVADOC_BLOCK_TAGS: &[(&str, &str, &str)] = &[
     ("implNote", "实现说明", "Implementation note"),
     ("serial", "序列化字段说明", "Describes a serialized field"),
     (
+        "serialData",
+        "序列化数据的说明",
+        "Describes the data written by a serialization method",
+    ),
+    (
+        "serialField",
+        "ObjectStreamField 成员的说明",
+        "Describes an ObjectStreamField component",
+    ),
+    (
         "hidden",
         "不出现在生成的文档里",
         "Hidden from the generated documentation",
+    ),
+    (
+        "spec",
+        "指向外部规范的链接",
+        "Link to an external specification",
     ),
 ];
 
@@ -85,9 +105,11 @@ fn tag_applies(tag: &str, owner: DocOwner) -> bool {
                 returns_value: true
             } | Other
         ),
-        "throws" => matches!(owner, Method { .. } | Constructor | Other),
+        "throws" | "exception" => matches!(owner, Method { .. } | Constructor | Other),
         "author" | "version" => matches!(owner, Type { .. } | Other),
         "serial" => matches!(owner, Field | Type { .. } | Other),
+        "serialField" => matches!(owner, Field | Other),
+        "serialData" => matches!(owner, Method { .. } | Other),
         "inheritDoc" => matches!(owner, Method { .. } | Other),
         _ => true,
     }
