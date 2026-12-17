@@ -7,18 +7,19 @@ use hir::{
     LocalKind, MethodCandidate, Modifiers, Ty, TypeNs,
 };
 use ide_db::{
+    imports::{importable_name, insert_import},
     symbol_index::{binary_class_index, source_type_index},
-    SymbolKind,
+    SymbolKind, TextEdit,
 };
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode, TextSize,
+    SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
 use crate::{
     context::{CompletionContext, ContextKind, Following, TypeLocation},
-    item::{score, CompletionItemKind, Completions},
+    item::{class_accessible, score, CompletionItemKind, Completions},
 };
 
 /// 在当前文件里解析完全限定名：同名的类有多份时取这个文件看得到的那一份，都看不到时取主副本。
@@ -319,10 +320,66 @@ pub(crate) fn complete_dot(
             let package = path.join("/");
             if package_exists(db, &package) {
                 package_members(acc, ctx, &package, TypeLocation::Other);
+            } else if let [name] = path {
+                let qualifier = receiver.map(|expr| expr.syntax().text_range());
+                unimported_qualifier_members(acc, ctx, name, qualifier, method_ref);
             }
         }
     }
     None
+}
+
+/// `Arrays.asLi|` 而 `Arrays` 没有 import：按名字在类型索引里精确查找，只有一个候选时给出它的静态成员，
+/// 并附带 import（`autoImport` 关闭时把限定符改写成全限定名）。名字有多个候选时不猜：
+/// 选错了会插入错误的 import。
+fn unimported_qualifier_members(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    name: &str,
+    qualifier: Option<TextRange>,
+    method_ref: bool,
+) {
+    if !ctx.config.unimported_types {
+        return;
+    }
+    let db = ctx.db;
+    let mut classes: Vec<ClassId> = source_type_index(db)
+        .exact(name)
+        .into_iter()
+        .chain(binary_class_index(db).exact(db, name))
+        .filter_map(|entry| match entry.def {
+            Definition::Class(class) => {
+                hir::lookup_class_from(db, Some(ctx.file), &class.binary_name(db))
+            }
+            _ => None,
+        })
+        .filter(|&class| {
+            hir::is_preferred_from(db, ctx.file, class) && class_accessible(ctx, class)
+        })
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    let [class] = classes[..] else {
+        return;
+    };
+    let Some(qualified) = importable_name(db, class) else {
+        return;
+    };
+    let edit = if ctx.config.auto_import {
+        insert_import(db, ctx.file, &qualified)
+    } else if let Some(range) = qualifier {
+        TextEdit {
+            range,
+            new_text: qualified,
+        }
+    } else {
+        return;
+    };
+    let start = acc.items.len();
+    static_members(acc, ctx, class, method_ref);
+    for item in &mut acc.items[start..] {
+        item.additional_edits.push(edit.clone());
+    }
 }
 
 /// `Type::|`

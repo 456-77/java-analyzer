@@ -1334,6 +1334,183 @@ class Main {}
     assert!(!labels.contains(&"bbb"), "{labels:?}");
 }
 
+#[test]
+fn unimported_qualifier_with_empty_prefix_attaches_import_to_every_item() {
+    let items = complete(
+        r#"
+//- /lib/Collectors.java
+package lib;
+
+public class Collectors {
+    public static int toList() { return 1; }
+    public static int toSet() { return 1; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    void f() {
+        Collectors.$0
+    }
+}
+"#,
+    );
+    assert!(labels(&items).contains(&"toList"), "{:?}", labels(&items));
+    for label in ["toList", "toSet"] {
+        let item = find(&items, label);
+        assert_eq!(item.additional_edits.len(), 1, "{label}");
+        assert!(item.additional_edits[0]
+            .new_text
+            .contains("import lib.Collectors;"));
+    }
+}
+
+#[test]
+fn unimported_workspace_qualifier_offers_static_members_and_import() {
+    let items = complete(
+        r#"
+//- /lib/Helper.java
+package lib;
+
+public class Helper {
+    public static int help() { return 1; }
+    int hidden() { return 1; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    void f() {
+        Helper.he$0
+    }
+}
+"#,
+    );
+    let item = find(&items, "help");
+    assert_eq!(item.additional_edits.len(), 1);
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import lib.Helper;"));
+    assert!(!labels(&items).contains(&"hidden"));
+}
+
+#[test]
+fn ambiguous_unimported_qualifier_offers_nothing() {
+    let items = complete(
+        r#"
+//- /a/Util.java
+package a;
+
+public class Util {
+    public static int fromA() { return 1; }
+}
+//- /b/Util.java
+package b;
+
+public class Util {
+    public static int fromB() { return 1; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    void f() {
+        Util.from$0
+    }
+}
+"#,
+    );
+    let labels = labels(&items);
+    assert!(
+        !labels.contains(&"fromA") && !labels.contains(&"fromB"),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn unimported_qualifier_without_auto_import_qualifies_the_receiver() {
+    let text = r#"
+//- /lib/Arrays.java
+package lib;
+
+public class Arrays {
+    public static int asList() { return 1; }
+    public static int asSet() { return 1; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    void f() {
+        var x = Arrays.asLi$0;
+    }
+}
+"#;
+    let fx = fixture(text);
+    let (file, _, offset) = fx.position();
+    let config = CompletionConfig {
+        auto_import: false,
+        ..CompletionConfig::default()
+    };
+    let items = completions(&fx.db, file, offset, &config).items;
+    let item = find(&items, "asList");
+    assert_eq!(item.additional_edits.len(), 1);
+    let edit = &item.additional_edits[0];
+    assert_eq!(edit.new_text, "lib.Arrays");
+    // 限定符 `Arrays` 紧挨着 `.asLi` 和光标
+    assert_eq!(u32::from(edit.range.len()), "Arrays".len() as u32);
+    assert_eq!(
+        u32::from(edit.range.end()) + ".asLi".len() as u32,
+        u32::from(offset)
+    );
+}
+
+#[test]
+fn imported_qualifier_adds_no_import() {
+    let items = complete(
+        r#"
+//- /lib/Arrays.java
+package lib;
+
+public class Arrays {
+    public static int asList() { return 1; }
+    public static int asSet() { return 1; }
+}
+//- /app/Main.java
+package app;
+
+import lib.Arrays;
+
+class Main {
+    void f() {
+        var x = Arrays.asLi$0;
+    }
+}
+"#,
+    );
+    assert!(find(&items, "asList").additional_edits.is_empty());
+}
+
+#[test]
+fn local_variable_shadows_unimported_type_qualifier() {
+    let items = complete(
+        r#"
+//- /app/Main.java
+package app;
+
+class Main {
+    void f() {
+        String Arrays = "";
+        Arrays.leng$0
+    }
+}
+"#,
+    );
+    let item = find(&items, "length");
+    assert!(item.additional_edits.is_empty());
+    assert!(!labels(&items).contains(&"asList"));
+}
+
 const SPAN: &str = "class Span {
     static final Span ZERO = null;
     static Span ofSeconds(long s) { return null; }

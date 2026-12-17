@@ -34,7 +34,7 @@ fn outermost(db: &dyn hir::Db, class: ClassId) -> SmolStr {
 /// 类在补全位置能不能访问（JLS 6.6.1）：它自己和它的每一层外层类都要能访问。
 /// 包私有的类只在同一个包里能用，私有的嵌套类只在同一个顶层类里能用，
 /// 受保护的嵌套类还可以在外层类的子类里用。
-fn class_accessible(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
+pub(crate) fn class_accessible(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
     let db = ctx.db;
     let package = ctx.package.get_or_init(|| file_package(ctx));
     let mut current = Some(class);
