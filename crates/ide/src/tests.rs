@@ -5790,3 +5790,191 @@ fn unimported_types_complete_from_the_module_library_version() {
         .collect();
     assert_eq!(classes, [("RequestBody", Some(" (web)"))]);
 }
+
+/// 光标处某个快速修复的所有候选：（标签，应用后的文件文本）。
+fn assists_with_id(fx: &Fixture, id: &str) -> Vec<(String, String)> {
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == id)
+        .map(|a| {
+            let text = apply_change(fx, &a.change)
+                .pop()
+                .map(|(_, text)| text)
+                .unwrap_or_default();
+            (a.label, text)
+        })
+        .collect()
+}
+
+const GENERATED_TABLE_DEF: &str =
+    "/app/build/generated/sources/annotationProcessor/java/main/lib/Test1TableDef.java";
+
+fn static_import_fixture(main: &str) -> Fixture {
+    let mut fx = fixture(&format!(
+        r#"
+//- {GENERATED_TABLE_DEF}
+package lib;
+
+public class Test1TableDef {{
+    public static final Test1TableDef TEST1 = new Test1TableDef();
+    public static int count() {{ return 1; }}
+    public static final int PACKAGE_ONLY_NO = 1;
+    static final int HIDDEN = 2;
+    private static final int SECRET = 3;
+    public final int instance = 4;
+}}
+//- /app/src/main/java/app/Main.java
+{main}
+"#
+    ));
+    assign_source_roots(
+        &mut fx,
+        &[
+            ("/app/src/main/java", base_db::SourceRootKind::Main),
+            (
+                "/app/build/generated/sources/annotationProcessor/java/main",
+                base_db::SourceRootKind::Generated,
+            ),
+        ],
+    );
+    fx
+}
+
+/// #737：生成源码目录里的类声明了 `TEST1`，别处不加限定地用它时，在 "Create class" 旁边给出静态导入。
+#[test]
+fn assist_import_static_member_for_an_unresolved_constant() {
+    let fx = static_import_fixture(
+        "package app;\n\nclass Main {\n    Object f() {\n        return TEST1$0.hashCode();\n    }\n}\n",
+    );
+    let found = assists_with_id(&fx, "import_static_member");
+    assert_eq!(found.len(), 1, "{found:?}");
+    // 标签的语言是进程级设置，只核对成员的写法
+    assert!(
+        found[0].0.contains("`Test1TableDef.TEST1`"),
+        "{}",
+        found[0].0
+    );
+    assert_eq!(
+        found[0].1,
+        "package app;\n\nimport static lib.Test1TableDef.TEST1;\n\nclass Main {\n    Object f() {\n        return TEST1.hashCode();\n    }\n}\n\n"
+    );
+    // 和新建类并列
+    assert!(
+        !assists_with_id(&fx, "create_class").is_empty(),
+        "create class stays offered"
+    );
+}
+
+#[test]
+fn assist_import_static_member_for_an_unresolved_method_call() {
+    let fx = static_import_fixture(
+        "package app;\n\nclass Main {\n    int f() {\n        return cou$0nt();\n    }\n}\n",
+    );
+    let found = assists_with_id(&fx, "import_static_member");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].0.contains("`Test1TableDef.count`"),
+        "{}",
+        found[0].0
+    );
+    assert!(found[0]
+        .1
+        .contains("import static lib.Test1TableDef.count;"));
+}
+
+#[test]
+fn assist_import_static_member_skips_what_cannot_be_imported() {
+    for name in ["HIDDEN", "SECRET", "instance", "NOPE_MISSING"] {
+        let fx = static_import_fixture(&format!(
+            "package app;\n\nclass Main {{\n    Object f() {{\n        return {name}$0;\n    }}\n}}\n"
+        ));
+        let found = assists_with_id(&fx, "import_static_member");
+        assert!(found.is_empty(), "{name}: {found:?}");
+    }
+    // 已经静态导入的名字能解析，不再提供
+    let fx = static_import_fixture(
+        "package app;\n\nimport static lib.Test1TableDef.TEST1;\n\nclass Main {\n    Object f() {\n        return TEST1$0;\n    }\n}\n",
+    );
+    assert!(assists_with_id(&fx, "import_static_member").is_empty());
+    // 字段不能当方法调用，方法也不能当字段用
+    let fx = static_import_fixture(
+        "package app;\n\nclass Main {\n    Object f() {\n        return TEST1$0();\n    }\n}\n",
+    );
+    assert!(assists_with_id(&fx, "import_static_member").is_empty());
+    let fx = static_import_fixture(
+        "package app;\n\nclass Main {\n    Object f() {\n        return count$0;\n    }\n}\n",
+    );
+    assert!(assists_with_id(&fx, "import_static_member").is_empty());
+}
+
+#[test]
+fn assist_import_static_member_names_the_owner_when_simple_names_clash() {
+    let fx = fixture(
+        r#"
+//- /a/Consts.java
+package a;
+
+public class Consts {
+    public static final int LIMIT = 1;
+}
+//- /b/Consts.java
+package b;
+
+public class Consts {
+    public static final int LIMIT = 2;
+}
+//- /c/Hidden.java
+package c;
+
+class Hidden {
+    public static final int LIMIT = 3;
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    int f() {
+        return LIMIT$0;
+    }
+}
+"#,
+    );
+    let found = assists_with_id(&fx, "import_static_member");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].0.contains("`a.Consts.LIMIT`"), "{}", found[0].0);
+    assert!(found[1].0.contains("`b.Consts.LIMIT`"), "{}", found[1].0);
+}
+
+#[test]
+fn assist_import_static_member_skips_default_package_owners() {
+    let fx = fixture(
+        "//- /Util.java\npublic class Util {\n    public static final int LIMIT = 1;\n}\n//- /Main.java\nclass Main {\n    int f() {\n        return LIMIT$0;\n    }\n}\n",
+    );
+    assert!(assists_with_id(&fx, "import_static_member").is_empty());
+}
+
+/// Past eight owners, the same package comes first, then the workspace, then the name.
+#[test]
+fn assist_import_static_member_ranks_the_same_package_first() {
+    let mut text = String::new();
+    for i in 0..9 {
+        text.push_str(&format!(
+            "//- /a{i}/Consts.java\npackage a{i};\n\npublic class Consts {{\n    public static final int LIMIT = {i};\n}}\n"
+        ));
+    }
+    text.push_str("//- /zz/Local.java\npackage zz;\n\npublic class Local {\n    public static final int LIMIT = 1;\n}\n");
+    text.push_str("//- /zz/Main.java\npackage zz;\n\nclass Main {\n    int f() {\n        return LIMIT$0;\n    }\n}\n");
+    let fx = fixture(&text);
+    let found = assists_with_id(&fx, "import_static_member");
+    assert_eq!(found.len(), 8, "{found:?}");
+    assert!(
+        found[0].1.contains("import static zz.Local.LIMIT;"),
+        "{}",
+        found[0].1
+    );
+}

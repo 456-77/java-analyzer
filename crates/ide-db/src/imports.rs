@@ -88,13 +88,34 @@ fn import_positions(db: &dyn Db, file: SourceFile) -> ImportPositions {
 
 /// 生成插入 `import <qualified_name>;` 的编辑：按 import 布局放进所属的组，组内按字母序。
 pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> TextEdit {
+    insert_import_line(db, file, qualified_name, false)
+}
+
+/// 生成插入 `import static <qualified_member>;` 的编辑，例如 `java.util.stream.Collectors.toList`。
+pub fn insert_static_import(db: &dyn Db, file: SourceFile, qualified_member: &str) -> TextEdit {
+    insert_import_line(db, file, qualified_member, true)
+}
+
+fn insert_import_line(
+    db: &dyn Db,
+    file: SourceFile,
+    qualified_name: &str,
+    is_static: bool,
+) -> TextEdit {
     let ImportPositions {
         layout,
         existing,
         package_end,
     } = import_positions(db, file);
-    let line = format!("import {qualified_name};");
-    let key = (layout.group_of(qualified_name, false) + 1, qualified_name);
+    let line = if is_static {
+        format!("import static {qualified_name};")
+    } else {
+        format!("import {qualified_name};")
+    };
+    let key = (
+        layout.group_of(qualified_name, is_static) + 1,
+        qualified_name,
+    );
     let separator = |a: usize, b: usize| {
         let blank = if a == 0 || b == 0 {
             a != b

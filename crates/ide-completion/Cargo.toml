@@ -16,3 +16,4 @@ syntax.workspace = true
 
 [dev-dependencies]
 test-fixture.workspace = true
+classfile.workspace = true

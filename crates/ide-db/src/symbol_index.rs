@@ -249,13 +249,16 @@ fn container_of(binary_name: &str) -> Option<SmolStr> {
     Some(SmolStr::new(binary_name[..idx].replace(['/', '$'], ".")))
 }
 
+/// 一个文件贡献给索引的（名字，条目）。
+type FileSymbols = Arc<Vec<(SmolStr, SymbolEntry)>>;
+
 /// 一个工作区文件里声明的类、字段、方法。
 ///
 /// 按文件缓存：编辑一个文件时只重算这个文件的条目；改动没有影响名字（方法体、形参类型）时
 /// 结果不变，salsa 不会让下面的全局索引失效，补全时也就不用重建整个索引。只依赖这个文件：
 /// 类按二进制名取主副本，重复声明的类在检索时改正（见 [`class_fixups`]）。
 #[salsa::tracked]
-fn file_symbols(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, SymbolEntry)>> {
+fn file_symbols(db: &dyn Db, file: SourceFile) -> FileSymbols {
     let tree = item_tree(db, file);
     let mut items: Vec<(SmolStr, SymbolEntry)> = Vec::new();
     for data in tree.classes.iter() {
@@ -314,6 +317,68 @@ fn file_symbols(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, SymbolEntry)
                     },
                     container: Some(class_name.clone()),
                     deprecated: method.flags.is_deprecated(),
+                },
+            ));
+        }
+    }
+    Arc::new(items)
+}
+
+/// 类里可以用 `import static` 引进来的成员：非私有的静态字段（枚举常量除外）和静态方法，
+/// 同一个类里的同名成员（重载）只记一条。
+fn static_member_names(data: &hir::ClassData) -> Vec<(SmolStr, bool)> {
+    let mut names: Vec<(SmolStr, bool)> = Vec::new();
+    let importable = |flags: Modifiers| {
+        flags.is_static()
+            && !flags.contains(Modifiers::SYNTHETIC)
+            && flags.visibility() != hir::Visibility::Private
+    };
+    for field in &data.fields {
+        if importable(field.flags) && !field.is_enum_constant() {
+            names.push((field.name.clone(), true));
+        }
+    }
+    for method in &data.methods {
+        if importable(method.flags) && !method.is_constructor {
+            names.push((method.name.clone(), false));
+        }
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    names.retain(|(name, _)| seen.insert(name.clone()));
+    names
+}
+
+/// 一个工作区文件里可以静态导入的成员，见 [`static_member_names`]。
+#[salsa::tracked]
+fn file_static_members(db: &dyn Db, file: SourceFile) -> FileSymbols {
+    let tree = item_tree(db, file);
+    let mut items: Vec<(SmolStr, SymbolEntry)> = Vec::new();
+    for data in tree.classes.iter() {
+        if data.flags.contains(Modifiers::LOCAL_CLASS) {
+            continue;
+        }
+        let class = ClassId::from_binary_name(db, &data.binary_name);
+        let class_name = SmolStr::new(data.binary_name.replace(['/', '$'], "."));
+        for (name, is_field) in static_member_names(data) {
+            // 条目里的下标只用来区分字段和方法，补全时按名字在类里重新查
+            let (def, kind) = if is_field {
+                (
+                    Definition::Field(FieldId { class, idx: 0 }),
+                    SymbolKind::Field,
+                )
+            } else {
+                (
+                    Definition::Method(MethodId { class, idx: 0 }),
+                    SymbolKind::Method,
+                )
+            };
+            items.push((
+                name,
+                SymbolEntry {
+                    def,
+                    kind,
+                    container: Some(class_name.clone()),
+                    deprecated: false,
                 },
             ));
         }
@@ -437,11 +502,16 @@ fn chunk_files(db: &dyn Db, chunk: u32) -> Vec<SourceFile> {
     files.get(start..end).unwrap_or_default().to_vec()
 }
 
-fn build_chunk(db: &dyn Db, chunk: u32, keep: impl Fn(&SymbolEntry) -> bool) -> SourceChunk {
+fn build_chunk(
+    db: &dyn Db,
+    chunk: u32,
+    symbols: fn(&dyn Db, SourceFile) -> FileSymbols,
+    keep: impl Fn(&SymbolEntry) -> bool,
+) -> SourceChunk {
     let mut items: Vec<(SmolStr, (SymbolEntry, SourceFile))> = Vec::new();
     for file in chunk_files(db, chunk) {
         items.extend(
-            file_symbols(db, file)
+            symbols(db, file)
                 .iter()
                 .filter(|(_, entry)| keep(entry))
                 .map(|(name, entry)| (name.clone(), (entry.clone(), file))),
@@ -454,15 +524,21 @@ fn build_chunk(db: &dyn Db, chunk: u32, keep: impl Fn(&SymbolEntry) -> bool) -> 
 
 #[salsa::tracked]
 fn symbol_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, chunk, |_| true))
+    Arc::new(build_chunk(db, chunk, file_symbols, |_| true))
 }
 
 // 只有类的增删、改名、过时标记的变化会改变它：改方法签名、加方法都不会让它重建
 #[salsa::tracked]
 fn type_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, chunk, |entry| {
+    Arc::new(build_chunk(db, chunk, file_symbols, |entry| {
         matches!(entry.def, Definition::Class(_))
     }))
+}
+
+// 只依赖各文件的静态成员名：方法体、非静态成员的改动不会让它重建
+#[salsa::tracked]
+fn static_member_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<SourceChunk> {
+    Arc::new(build_chunk(db, chunk, file_static_members, |_| true))
 }
 
 fn chunked(
@@ -530,6 +606,210 @@ pub fn binary_class_index(db: &dyn Db) -> Arc<SymbolIndex> {
         class_path: class_path.clone(),
         index: NameIndex::build(items),
     })
+}
+
+/// 工作区里没有源码、但常被静态导入的类：补全时即使还没有哪个文件导入过也会考虑它们的静态成员。
+/// 类路径上没有的会被跳过。
+const WELL_KNOWN_STATIC_HOLDERS: &[&str] = &[
+    "java/util/stream/Collectors",
+    "java/util/Objects",
+    "java/util/Arrays",
+    "java/util/Collections",
+    "java/util/Comparator",
+    "java/util/List",
+    "java/util/Map",
+    "java/util/Set",
+    "java/lang/Math",
+    "org/junit/jupiter/api/Assertions",
+    "org/junit/Assert",
+    "org/assertj/core/api/Assertions",
+    "org/mockito/Mockito",
+    "org/mockito/ArgumentMatchers",
+    "org/hamcrest/Matchers",
+    "org/hamcrest/MatcherAssert",
+];
+
+/// 依赖库里的静态成员：只收工作区某个文件 import 过的库类（含 `import static` 的所属类）和
+/// [`WELL_KNOWN_STATIC_HOLDERS`]，不扫描整个类路径。
+pub struct LibraryStaticMembers {
+    index: NameIndex<ClassId>,
+}
+
+impl PartialEq for LibraryStaticMembers {
+    fn eq(&self, other: &Self) -> bool {
+        self.index.entries == other.index.entries
+    }
+}
+
+impl Eq for LibraryStaticMembers {}
+
+impl std::fmt::Debug for LibraryStaticMembers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibraryStaticMembers")
+            .field("len", &self.index.len())
+            .finish()
+    }
+}
+
+/// 一个文件 import 的类的路径（`import a.B`、`import static a.B.x` 的 `a.B`、`import static a.B.*` 的
+/// `a.B`），去重排序。按文件缓存：别的签名变了而 import 没变时结果不变，下游不用重新解析路径。
+#[salsa::tracked]
+fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolStr>>> {
+    let mut paths: Vec<Vec<SmolStr>> = item_tree(db, file)
+        .imports
+        .iter()
+        .filter_map(|import| match (import.is_static, import.is_on_demand) {
+            (false, true) => None,
+            (true, false) => import
+                .segments
+                .split_last()
+                .map(|(_, owner)| owner.to_vec()),
+            _ => Some(import.segments.clone()),
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    Arc::new(paths)
+}
+
+/// 要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
+/// 不含工作区自己的类。每条不同的路径只解析一次。结果是排好序的类集合：改的不是 import 时它不变，
+/// 下游的索引也就不会重建。
+#[salsa::tracked]
+fn static_member_library_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
+    let workspace_files = workspace_source_files(db);
+    let workspace_set: rustc_hash::FxHashSet<SourceFile> =
+        workspace_files.iter().copied().collect();
+    let mut seen_paths: rustc_hash::FxHashSet<Vec<SmolStr>> = rustc_hash::FxHashSet::default();
+    let mut classes: rustc_hash::FxHashSet<ClassId> = rustc_hash::FxHashSet::default();
+    for file in workspace_files.iter() {
+        for path in file_imported_class_paths(db, *file).iter() {
+            if !seen_paths.contains(path) {
+                classes.extend(hir::resolve_qualified_class(db, path));
+                seen_paths.insert(path.clone());
+            }
+        }
+    }
+    classes.extend(
+        WELL_KNOWN_STATIC_HOLDERS
+            .iter()
+            .filter_map(|name| hir::lookup_class(db, name)),
+    );
+    let mut classes: Vec<ClassId> = classes
+        .into_iter()
+        // 工作区自己的类由源码索引负责
+        .filter(|&class| {
+            !hir::class_source_file(db, class).is_some_and(|file| workspace_set.contains(&file))
+        })
+        .collect();
+    classes.sort_unstable();
+    Arc::new(classes)
+}
+
+/// 一个库类的可静态导入成员名。按类缓存：多一条 import 只多读一个类。
+#[salsa::tracked]
+fn library_class_static_names(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    class: ClassId,
+) -> Arc<Vec<SmolStr>> {
+    let names = hir::class_data(db, class)
+        .filter(|data| data.flags.visibility() == hir::Visibility::Public)
+        .map(|data| {
+            static_member_names(&data)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        })
+        .unwrap_or_default();
+    Arc::new(names)
+}
+
+#[salsa::tracked]
+fn library_static_members(db: &dyn Db) -> Arc<LibraryStaticMembers> {
+    let ws = workspace(db);
+    let mut items: Vec<(SmolStr, ClassId)> = Vec::new();
+    for &class in static_member_library_classes(db).iter() {
+        let names = library_class_static_names(db, ws, class);
+        items.extend(names.iter().map(|name| (name.clone(), class)));
+    }
+    Arc::new(LibraryStaticMembers {
+        index: NameIndex::build(items),
+    })
+}
+
+/// 可以 `import static` 的成员的一条检索结果：成员名和声明它的类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticMemberHit {
+    pub score: i32,
+    pub name: SmolStr,
+    pub class: ClassId,
+}
+
+/// 声明了名为 `name` 的可静态导入成员的类（同名全部给出，不截断）：补全按前缀模糊检索同一份索引，
+/// 解析不了的简单名上的"静态导入"快速修复按全名精确查。
+pub fn static_member_owners(db: &dyn Db, name: &str) -> Vec<ClassId> {
+    let source = chunked(db, static_member_chunk);
+    let library = library_static_members(db);
+    let mut classes: Vec<ClassId> = source
+        .exact(name)
+        .into_iter()
+        .filter_map(|entry| match entry.def {
+            Definition::Field(field) => Some(field.class),
+            Definition::Method(method) => Some(method.class),
+            _ => None,
+        })
+        .chain(library.index.exact(name).map(|(_, &class)| class))
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    classes
+}
+
+/// 按名字模糊检索可以静态导入的成员，至多 `limit` 条，同一个类里的同名成员只算一条。
+///
+/// 范围：工作区源码里的类（含生成源码目录）、工作区文件 import 过的库类、
+/// 一小撮常见的静态成员持有类。
+pub fn search_static_members(db: &dyn Db, query: &str, limit: usize) -> Vec<StaticMemberHit> {
+    let source = chunked(db, static_member_chunk);
+    let library = library_static_members(db);
+    let mut hits: Vec<StaticMemberHit> = source
+        .search(query, limit)
+        .into_iter()
+        .filter_map(|(score, name, entry)| {
+            let class = match entry.def {
+                Definition::Field(field) => field.class,
+                Definition::Method(method) => method.class,
+                _ => return None,
+            };
+            Some(StaticMemberHit {
+                score,
+                name: name.clone(),
+                class,
+            })
+        })
+        .chain(
+            library
+                .index
+                .search(query, limit)
+                .into_iter()
+                .map(|(score, name, &class)| StaticMemberHit {
+                    score,
+                    name: name.clone(),
+                    class,
+                }),
+        )
+        .collect();
+    // 同分时按名字、类排，结果是确定的
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.class.cmp(&b.class))
+    });
+    hits.dedup_by(|a, b| a.name == b.name && a.class == b.class);
+    hits.truncate(limit);
+    hits
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1497,6 +1497,7 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
         fixes::initialize_variable,
         fixes::replace_with_equals,
         quick_fixes::create_class,
+        quick_fixes::import_static_member,
         quick_fixes::change_visibility,
         quick_fixes::remove_final,
         quick_fixes::change_type_to_match,

@@ -17,6 +17,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `gradle.enabled` | `true` | Allow Gradle to run during import. With this disabled, the importer uses a cached model if one is available and falls back to source-directory conventions otherwise. |
 | `completion.autoImport` | `true` | Add an import when completing an unimported type. With this disabled, completion inserts the fully qualified type name. |
 | `completion.unimportedTypes` | `true` | Include unimported types in completion. |
+| `completion.unimportedStaticMembers` | `true` | Include static fields and methods of classes the file does not import, for a prefix of at least three characters. Candidates come from workspace sources (generated source roots included), library classes imported somewhere in the workspace, and a short list of well-known holders such as `Collectors`, `Objects` and `Assertions`. Accepting one adds an `import static`; with `completion.autoImport` disabled it inserts the qualified form (`Collectors.toList()`). The "Import static member" quick fix is not affected by this setting. |
 | `completion.postfix` | `true` | Offer postfix templates such as `.var`, `.if`, `.for` and `.nn`. |
 | `completion.limit` | `400` | Maximum number of items per completion response, with a minimum of one. |
 | `codeLens.references` | `true` | Show reference counts above declarations. |

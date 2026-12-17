@@ -875,3 +875,106 @@ class Mail {
     assert!(found.is_empty());
     assert_eq!(executions.count("file_events"), 0, "{executions:?}");
 }
+
+/// 静态成员索引（补全未导入的静态成员用）的失效范围：别处的签名编辑不让它重建，
+/// import 没变时不重新解析路径，多一条 import 也不重读已经读过的类。
+#[test]
+fn static_member_index_survives_unrelated_signature_edits() {
+    let mut fx = fixture(
+        r#"
+//- /lib/Helper.java
+package lib;
+
+public class Helper {
+    public static int helperValue() { return 1; }
+}
+//- /app/User.java
+package app;
+
+import lib.Helper;
+
+class User {
+    int f() { return Helper.helperValue(); }
+}
+//- /app/Other.java
+package app;
+
+class Other {
+    int g() { return 1; }
+}
+"#,
+    );
+    let search = |db: &RootDatabase| ide_db::symbol_index::search_static_members(db, "helper", 20);
+    let first = search(&fx.db);
+    assert_eq!(first.len(), 1, "{first:?}");
+
+    // 另一个文件加一个方法：它的 import 没变
+    let other = source(&fx, "/app/Other.java");
+    replace(
+        &mut fx.db,
+        other,
+        "int g() { return 1; }",
+        "int g() { return 1; }\n    int h() { return 2; }",
+    );
+    let (again, executions) = record_executions(&fx.db, || search(&fx.db));
+    assert_eq!(again, first);
+    assert_eq!(
+        executions.count("file_imported_class_paths"),
+        1,
+        "{executions:?}"
+    );
+    for query in [
+        "static_member_library_classes",
+        "library_class_static_names",
+        "library_static_members",
+        "static_member_chunk",
+    ] {
+        assert_eq!(executions.count(query), 0, "{query}: {executions:?}");
+    }
+
+    // 加一条 import：重新收集类，但每个类的成员名和合并出的索引都不用重算
+    replace(
+        &mut fx.db,
+        other,
+        "class Other {",
+        "import java.util.List;\n\nclass Other {",
+    );
+    let (again, executions) = record_executions(&fx.db, || search(&fx.db));
+    assert_eq!(again, first);
+    assert_eq!(
+        executions.count("file_imported_class_paths"),
+        1,
+        "{executions:?}"
+    );
+    assert_eq!(
+        executions.count("static_member_library_classes"),
+        1,
+        "{executions:?}"
+    );
+    assert_eq!(
+        executions.count("library_class_static_names"),
+        0,
+        "{executions:?}"
+    );
+    assert_eq!(
+        executions.count("library_static_members"),
+        0,
+        "{executions:?}"
+    );
+
+    // 新增的静态成员只重建所在文件那一组
+    replace(
+        &mut fx.db,
+        other,
+        "int g()",
+        "static int helperExtra() { return 3; }\n    int g()",
+    );
+    let (found, executions) = record_executions(&fx.db, || search(&fx.db));
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(executions.count("static_member_chunk"), 1, "{executions:?}");
+    assert_eq!(
+        executions.count("library_static_members"),
+        0,
+        "{executions:?}"
+    );
+}

@@ -729,6 +729,7 @@ name = "ide-completion"
 version = "0.3.29"
 dependencies = [
  "base-db",
+ "classfile",
  "hir",
  "ide-db",
  "ide-diagnostics",

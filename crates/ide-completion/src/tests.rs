@@ -1809,3 +1809,633 @@ class Main {
     );
     assert_eq!(lambda_details(&items), vec![("() -> {}", "Runnable")]);
 }
+
+/// 一个只有静态字段和静态方法的二进制类（字段是 `int`，方法是 `()int`，都是 public static）。
+fn binary_class(name: &str, fields: &[&str], methods: &[&str]) -> Vec<u8> {
+    use classfile::access;
+
+    let utf8 = |out: &mut Vec<u8>, text: &str| {
+        out.push(1);
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
+    };
+    let members = fields.len() + methods.len();
+    let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    out.extend((7 + members as u16).to_be_bytes());
+    utf8(&mut out, name); // 1
+    out.extend([7, 0, 1]); // 2
+    utf8(&mut out, "java/lang/Object"); // 3
+    out.extend([7, 0, 3]); // 4
+    utf8(&mut out, "I"); // 5
+    utf8(&mut out, "()I"); // 6
+    for member in fields.iter().chain(methods) {
+        utf8(&mut out, member);
+    }
+    out.extend(access::PUBLIC.to_be_bytes());
+    out.extend([0, 2, 0, 4, 0, 0]); // this_class, super_class, interfaces
+    let member = |out: &mut Vec<u8>, name_idx: u16, descriptor: u16| {
+        out.extend((access::PUBLIC | access::STATIC).to_be_bytes());
+        out.extend(name_idx.to_be_bytes());
+        out.extend(descriptor.to_be_bytes());
+        out.extend([0, 0]);
+    };
+    out.extend((fields.len() as u16).to_be_bytes());
+    for idx in 0..fields.len() {
+        member(&mut out, 7 + idx as u16, 5);
+    }
+    out.extend((methods.len() as u16).to_be_bytes());
+    for idx in 0..methods.len() {
+        member(&mut out, 7 + (fields.len() + idx) as u16, 6);
+    }
+    out.extend([0, 0]); // attributes
+    out
+}
+
+/// 一个 jar：不属于任何依赖库，所有模块都看得到。
+struct TestJar {
+    classes: Vec<(String, Vec<u8>)>,
+}
+
+impl classfile::ClassContainer for TestJar {
+    fn display_name(&self) -> String {
+        "test-lib.jar".to_owned()
+    }
+    fn path(&self) -> &std::path::Path {
+        std::path::Path::new("/repo/test-lib.jar")
+    }
+    fn class_names(&self) -> Vec<String> {
+        self.classes.iter().map(|(name, _)| name.clone()).collect()
+    }
+    fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+        self.classes
+            .iter()
+            .find(|(name, _)| name == binary_name)
+            .map(|(_, bytes)| bytes.clone())
+    }
+}
+
+/// 类路径上的类：（二进制名，静态字段，静态方法）。
+type LibraryClass<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+
+fn complete_with(
+    text: &str,
+    library: &[LibraryClass<'_>],
+    generated: &[&str],
+    config: &CompletionConfig,
+) -> Vec<CompletionItem> {
+    use base_db::{salsa::Setter, workspace, FileEntry, FileKind, SourceRootKind};
+    use std::sync::Arc;
+
+    let mut fx = fixture(text);
+    if !library.is_empty() {
+        let jar = TestJar {
+            classes: library
+                .iter()
+                .map(|&(name, fields, methods)| {
+                    (name.to_owned(), binary_class(name, fields, methods))
+                })
+                .collect(),
+        };
+        let class_path = classfile::ClassPath::build(vec![Arc::new(jar)]);
+        let ws = workspace(&fx.db);
+        ws.set_class_path(&mut fx.db).to(Arc::new(class_path));
+    }
+    if !generated.is_empty() {
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        for file in fx
+            .files
+            .iter()
+            .filter(|f| generated.contains(&f.path.as_str()))
+        {
+            files.insert(
+                file.file_id,
+                FileEntry {
+                    source: file.source,
+                    kind: FileKind::Workspace {
+                        module: None,
+                        root: SourceRootKind::Generated,
+                    },
+                },
+            );
+        }
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+    }
+    let (file, _, offset) = fx.position();
+    completions(&fx.db, file, offset, config).items
+}
+
+/// 采纳候选之后的文件文本（光标处的片段占位 `$0` 去掉）。
+fn accept(text: &str, item: &CompletionItem) -> String {
+    let fx = fixture(text);
+    let (file, _, _) = fx.position();
+    let mut source = file.text(&fx.db).to_string();
+    let mut edits: Vec<(syntax::TextRange, String)> = item
+        .additional_edits
+        .iter()
+        .map(|edit| (edit.range, edit.new_text.clone()))
+        .collect();
+    edits.push((item.source_range, item.insert_text.replace("$0", "")));
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start()));
+    for (range, new_text) in edits {
+        source.replace_range(
+            usize::from(range.start())..usize::from(range.end()),
+            &new_text,
+        );
+    }
+    source
+}
+
+const HELPER: &str = r#"
+//- /lib/Helper.java
+package lib;
+
+public class Helper {
+    public static int helperValue() { return 1; }
+    public static int helperValue(int n) { return n; }
+    public static final int HELPER_LIMIT = 3;
+    private static int helperSecret() { return 1; }
+    public int helperInstance() { return 1; }
+}
+"#;
+
+#[test]
+fn unqualified_static_member_of_workspace_class_adds_static_import() {
+    let text = format!(
+        "{HELPER}//- /app/Main.java\npackage app;\n\nimport java.util.List;\n\nclass Main {{\n    int f() {{\n        return helperVal$0\n    }}\n}}\n"
+    );
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    let overloads: Vec<_> = items.iter().filter(|i| i.label == "helperValue").collect();
+    assert_eq!(overloads.len(), 2, "{:?}", labels(&items));
+    for item in &overloads {
+        assert_eq!(item.additional_edits.len(), 1);
+        assert!(item
+            .label_detail
+            .as_deref()
+            .unwrap()
+            .contains("(lib.Helper)"));
+    }
+    let item = overloads
+        .iter()
+        .find(|item| item.label_detail.as_deref().unwrap().starts_with("()"))
+        .unwrap();
+    assert_eq!(
+        accept(&text, item),
+        "package app;\n\nimport java.util.List;\n\nimport static lib.Helper.helperValue;\n\nclass Main {\n    int f() {\n        return helperValue()\n    }\n}\n"
+    );
+    let names = labels(&items);
+    assert!(!names.contains(&"helperSecret"), "{names:?}");
+    assert!(!names.contains(&"helperInstance"), "{names:?}");
+    // 字段同样给
+    let items = complete_with(
+        &text.replace("helperVal$0", "HELPER_$0"),
+        &[],
+        &[],
+        &CompletionConfig::default(),
+    );
+    let item = find(&items, "HELPER_LIMIT");
+    assert_eq!(item.additional_edits.len(), 1);
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import static lib.Helper.HELPER_LIMIT;"));
+}
+
+#[test]
+fn unqualified_static_member_of_generated_source_class() {
+    let text = r#"
+//- /app/build/generated/sources/annotationProcessor/java/main/lib/Test1TableDef.java
+package lib;
+
+public class Test1TableDef {
+    public static final Test1TableDef TEST1 = new Test1TableDef();
+}
+//- /app/src/main/java/app/Main.java
+package app;
+
+class Main {
+    Object f() {
+        return TEST$0
+    }
+}
+"#;
+    let items = complete_with(
+        text,
+        &[],
+        &["/app/build/generated/sources/annotationProcessor/java/main/lib/Test1TableDef.java"],
+        &CompletionConfig::default(),
+    );
+    let item = find(&items, "TEST1");
+    assert_eq!(item.additional_edits.len(), 1);
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import static lib.Test1TableDef.TEST1;"));
+}
+
+const LIBRARY_MAIN: &str = r#"
+//- /app/Other.java
+package app;
+
+import strutil.Strings;
+
+class Other {
+    Object f() { return Strings.class; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    int f() {
+        return joinWo$0
+    }
+}
+"#;
+
+#[test]
+fn unqualified_static_member_of_library_class_imported_elsewhere() {
+    let library: &[LibraryClass<'_>] = &[
+        ("strutil/Strings", &["EMPTY_WORDS"], &["joinWords"]),
+        ("strutil/Hidden", &[], &["joinWorldHidden"]),
+    ];
+    let items = complete_with(LIBRARY_MAIN, library, &[], &CompletionConfig::default());
+    let item = find(&items, "joinWords");
+    assert_eq!(item.additional_edits.len(), 1);
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import static strutil.Strings.joinWords;"));
+    // 没有哪个文件 import 过的库类不扫描
+    assert!(
+        !labels(&items).contains(&"joinWorldHidden"),
+        "{:?}",
+        labels(&items)
+    );
+}
+
+#[test]
+fn unqualified_static_member_of_a_well_known_holder() {
+    let text = "class Main {\n    void f() {\n        toLi$0\n    }\n}\n";
+    let library: &[LibraryClass<'_>] =
+        &[("java/util/stream/Collectors", &[], &["toList", "toSet"])];
+    let items = complete_with(text, library, &[], &CompletionConfig::default());
+    let item = find(&items, "toList");
+    assert_eq!(
+        accept(text, item),
+        "import static java.util.stream.Collectors.toList;\n\nclass Main {\n    void f() {\n        toList()\n    }\n}\n"
+    );
+    assert!(!labels(&items).contains(&"toSet"), "{:?}", labels(&items));
+}
+
+#[test]
+fn short_prefix_offers_no_unimported_static_members() {
+    let library: &[LibraryClass<'_>] = &[("java/util/stream/Collectors", &[], &["toList"])];
+    for text in [
+        HELPER.to_owned() + "//- /app/Main.java\nclass Main { int f() { return he$0 } }\n",
+        "class Main { int f() { return to$0 } }".to_owned(),
+    ] {
+        let items = complete_with(&text, library, &[], &CompletionConfig::default());
+        for item in &items {
+            assert!(
+                !item
+                    .label_detail
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("(lib.Helper)")
+                    && item.label != "toList",
+                "{:?}",
+                labels(&items)
+            );
+        }
+    }
+}
+
+#[test]
+fn unimported_static_members_can_be_switched_off() {
+    let text =
+        format!("{HELPER}//- /app/Main.java\nclass Main {{ int f() {{ return helperVal$0 }} }}\n");
+    let config = CompletionConfig {
+        unimported_static_members: false,
+        ..CompletionConfig::default()
+    };
+    let items = complete_with(&text, &[], &[], &config);
+    assert!(
+        !labels(&items).contains(&"helperValue"),
+        "{:?}",
+        labels(&items)
+    );
+}
+
+#[test]
+fn without_auto_import_a_static_member_is_inserted_qualified() {
+    let config = CompletionConfig {
+        auto_import: false,
+        ..CompletionConfig::default()
+    };
+    let library: &[LibraryClass<'_>] = &[("java/util/stream/Collectors", &[], &["toList"])];
+    // 类没有 import：全限定名，不加 import
+    let text = "class Main {\n    void f() {\n        toLi$0\n    }\n}\n";
+    let items = complete_with(text, library, &[], &config);
+    let item = find(&items, "toList");
+    assert!(item.additional_edits.is_empty());
+    assert_eq!(item.insert_text, "java.util.stream.Collectors.toList()");
+    // 类已经 import：写简单名
+    let text = "import java.util.stream.Collectors;\n\nclass Main {\n    void f() {\n        toLi$0\n    }\n}\n";
+    let items = complete_with(text, library, &[], &config);
+    let item = find(&items, "toList");
+    assert!(item.additional_edits.is_empty());
+    assert_eq!(item.insert_text, "Collectors.toList()");
+}
+
+#[test]
+fn a_name_already_in_scope_is_inserted_qualified_with_the_class_import() {
+    let text = format!(
+        "{HELPER}//- /app/Main.java\npackage app;\n\nclass Main {{\n    int helperValue;\n    int f() {{\n        return helperVal$0\n    }}\n}}\n"
+    );
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    let own = items
+        .iter()
+        .find(|i| i.label == "helperValue" && i.additional_edits.is_empty());
+    assert!(own.is_some(), "the field stays offered");
+    let item = items
+        .iter()
+        .find(|i| i.label == "helperValue" && !i.additional_edits.is_empty())
+        .expect("qualified candidate");
+    assert_eq!(item.insert_text, "Helper.helperValue()");
+    assert_eq!(item.additional_edits.len(), 1);
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import lib.Helper;"));
+}
+
+#[test]
+fn an_already_static_imported_member_is_not_offered_twice() {
+    for import in [
+        "import static lib.Helper.helperValue;",
+        "import static lib.Helper.*;",
+    ] {
+        let text = format!(
+            "{HELPER}//- /app/Main.java\npackage app;\n\n{import}\n\nclass Main {{\n    int f() {{\n        return helperVal$0\n    }}\n}}\n"
+        );
+        let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+        let found: Vec<_> = items.iter().filter(|i| i.label == "helperValue").collect();
+        assert_eq!(
+            found.len(),
+            2,
+            "{import}: the two overloads from the import"
+        );
+        assert!(
+            found.iter().all(|i| i.additional_edits.is_empty()),
+            "{import}"
+        );
+    }
+}
+
+#[test]
+fn same_named_members_of_different_classes_are_each_offered_with_their_owner() {
+    let text = r#"
+//- /a/Util.java
+package a;
+
+public class Util {
+    public static int sharedName() { return 1; }
+}
+//- /b/Util.java
+package b;
+
+public class Util {
+    public static int sharedName() { return 2; }
+}
+//- /c/Hidden.java
+package c;
+
+class Hidden {
+    public static int sharedNameHidden() { return 3; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    int f() {
+        return sharedNa$0
+    }
+}
+"#;
+    let items = complete_with(text, &[], &[], &CompletionConfig::default());
+    let mut imports: Vec<_> = items
+        .iter()
+        .filter(|i| i.label == "sharedName")
+        .map(|i| i.additional_edits[0].new_text.clone())
+        .collect();
+    imports.sort();
+    assert_eq!(imports.len(), 2, "{:?}", labels(&items));
+    assert!(imports[0].contains("import static a.Util.sharedName;"));
+    assert!(imports[1].contains("import static b.Util.sharedName;"));
+    // 包私有的类在别的包里用不了
+    assert!(!labels(&items).contains(&"sharedNameHidden"));
+}
+
+/// Names with many overloads (`assertThat`) cannot flood the list: the item limit is exact.
+#[test]
+fn unimported_static_members_stop_at_the_item_limit() {
+    let mut text = String::from("//- /lib/Bulk.java\npackage lib;\n\npublic class Bulk {\n");
+    for name in ["bulkOne", "bulkTwo", "bulkThree"] {
+        for params in 0..30 {
+            let list: Vec<String> = (0..params).map(|i| format!("int a{i}")).collect();
+            text.push_str(&format!(
+                "    public static int {name}({}) {{ return 1; }}\n",
+                list.join(", ")
+            ));
+        }
+    }
+    text.push_str("}\n//- /app/Main.java\npackage app;\n\nclass Main {\n    int f() {\n        return bulk$0\n    }\n}\n");
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    let offered = items
+        .iter()
+        .filter(|i| {
+            i.additional_edits
+                .iter()
+                .any(|e| e.new_text.contains("import static"))
+        })
+        .count();
+    assert_eq!(offered, 40, "the cap holds inside a name's overloads too");
+}
+
+#[test]
+fn default_package_owner_is_inserted_qualified_and_only_in_the_default_package() {
+    let util = "//- /Util.java\npublic class Util {\n    public static int helperValue() { return 1; }\n}\n";
+    // 默认包的文件：`import static Util.x` 不合法，写 `Util.helperValue()`
+    let text = format!("{util}//- /Main.java\nclass Main {{\n    int f() {{\n        return helperVal$0\n    }}\n}}\n");
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    let item = find(&items, "helperValue");
+    assert!(item.additional_edits.is_empty());
+    assert_eq!(item.insert_text, "Util.helperValue()");
+    // 别的包里引用不了默认包的类
+    let text = format!("{util}//- /app/Main.java\npackage app;\n\nclass Main {{\n    int f() {{\n        return helperVal$0\n    }}\n}}\n");
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    assert!(
+        !labels(&items).contains(&"helperValue"),
+        "{:?}",
+        labels(&items)
+    );
+    // 默认包类的成员类
+    let text = "//- /Outer.java\npublic class Outer {\n    public static class Inner {\n        public static final int NAME_VALUE = 1;\n    }\n}\n//- /Main.java\nclass Main {\n    int f() {\n        return NAME_$0\n    }\n}\n";
+    let items = complete_with(text, &[], &[], &CompletionConfig::default());
+    let item = find(&items, "NAME_VALUE");
+    assert!(item.additional_edits.is_empty());
+    assert_eq!(item.insert_text, "Outer.Inner.NAME_VALUE");
+}
+
+#[test]
+fn members_already_in_scope_through_the_class_hierarchy_are_not_offered_again() {
+    let base = "//- /lib/Base.java\npackage lib;\n\npublic class Base {\n    public static int helperValue() { return 1; }\n}\n//- /lib/Sub.java\npackage lib;\n\npublic class Sub extends Base {}\n";
+    // (文件, 不该出现的所属类)
+    let cases = [
+        // 自己声明的
+        ("package app;\n\nclass Main {\n    static int helperValue() { return 1; }\n    int f() { return helperVal$0 }\n}\n", "(app.Main)"),
+        // 外层类声明的
+        ("package app;\n\nclass Main {\n    static int helperValue() { return 1; }\n    class Inner {\n        int f() { return helperVal$0 }\n    }\n}\n", "(app.Main)"),
+        // 父类
+        ("package app;\n\nimport lib.Base;\n\nclass Main extends Base {\n    int f() { return helperVal$0 }\n}\n", "(lib.Base)"),
+        // 静态上下文里也一样
+        ("package app;\n\nimport lib.Base;\n\nclass Main extends Base {\n    static int f() { return helperVal$0 }\n}\n", "(lib.Base)"),
+        // 静态导入了继承这个成员的子类
+        ("package app;\n\nimport static lib.Sub.*;\n\nclass Main {\n    int f() { return helperVal$0 }\n}\n", "(lib.Base)"),
+    ];
+    for (case, forbidden) in cases {
+        let items = complete_with(
+            &format!("{base}//- /app/Main.java\n{case}"),
+            &[],
+            &[],
+            &CompletionConfig::default(),
+        );
+        let found: Vec<_> = items.iter().filter(|i| i.label == "helperValue").collect();
+        assert!(!found.is_empty(), "{case}");
+        assert!(
+            found.iter().all(|i| !i
+                .label_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains(forbidden)),
+            "{case}: {:?}",
+            found
+                .iter()
+                .map(|i| (&i.insert_text, &i.label_detail))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn an_instance_member_of_the_class_blocks_the_static_import_in_a_static_context() {
+    let text = format!(
+        "{HELPER}//- /app/Main.java\npackage app;\n\nclass Main {{\n    int helperValue() {{ return 1; }}\n    static int f() {{ return helperVal$0 }}\n}}\n"
+    );
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    for item in items.iter().filter(|i| i.label == "helperValue") {
+        assert!(
+            !item
+                .additional_edits
+                .iter()
+                .any(|e| e.new_text.contains("import static")),
+            "{item:?}"
+        );
+    }
+    assert!(items
+        .iter()
+        .any(|i| i.label == "helperValue" && i.insert_text.starts_with("Helper.")));
+}
+
+#[test]
+fn valid_candidates_are_not_starved_by_filtered_ones_ranked_before_them() {
+    let mut text = String::new();
+    for i in 0..25 {
+        text.push_str(&format!(
+            "//- /hidden/Hidden{i}.java\npackage hidden;\n\nclass Hidden{i} {{\n    public static int starveA{i:02}() {{ return 1; }}\n}}\n"
+        ));
+    }
+    text.push_str("//- /lib/Open.java\npackage lib;\n\npublic class Open {\n    public static int starveZ00() { return 1; }\n}\n");
+    text.push_str(
+        "//- /app/Main.java\npackage app;\n\nclass Main {\n    int f() { return starve$0 }\n}\n",
+    );
+    let items = complete_with(&text, &[], &[], &CompletionConfig::default());
+    assert!(
+        labels(&items).contains(&"starveZ00"),
+        "{:?}",
+        labels(&items)
+    );
+    assert!(!labels(&items).iter().any(|l| l.starts_with("starveA")));
+}
+
+#[test]
+fn nested_owner_interface_constant_and_field_with_a_method_of_the_same_name() {
+    let text = r#"
+//- /lib/Outer.java
+package lib;
+
+public class Outer {
+    public static class Inner {
+        public static final int NESTED_LIMIT = 1;
+    }
+}
+//- /lib/Consts.java
+package lib;
+
+public interface Consts {
+    int IFACE_LIMIT = 3;
+}
+//- /lib/Both.java
+package lib;
+
+public class Both {
+    public static int both = 1;
+    public static int both() { return 2; }
+}
+//- /app/Main.java
+package app;
+
+class Main {
+    int f() { return NESTED_$0 }
+}
+"#;
+    let items = complete_with(text, &[], &[], &CompletionConfig::default());
+    let item = find(&items, "NESTED_LIMIT");
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import static lib.Outer.Inner.NESTED_LIMIT;"));
+
+    let items = complete_with(
+        &text.replace("NESTED_$0", "IFACE_$0"),
+        &[],
+        &[],
+        &CompletionConfig::default(),
+    );
+    let item = find(&items, "IFACE_LIMIT");
+    assert!(item.additional_edits[0]
+        .new_text
+        .contains("import static lib.Consts.IFACE_LIMIT;"));
+
+    let items = complete_with(
+        &text.replace("NESTED_$0", "bot$0").replace("bot", "bo"),
+        &[],
+        &[],
+        &CompletionConfig::default(),
+    );
+    assert!(
+        items.iter().all(|i| i.label != "both"),
+        "prefix under three characters"
+    );
+    let items = complete_with(
+        &text.replace("NESTED_$0", "both$0"),
+        &[],
+        &[],
+        &CompletionConfig::default(),
+    );
+    let kinds: Vec<_> = items
+        .iter()
+        .filter(|i| i.label == "both" && !i.additional_edits.is_empty())
+        .map(|i| i.insert_text.as_str())
+        .collect();
+    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    assert!(
+        kinds.contains(&"both") && kinds.contains(&"both()"),
+        "{kinds:?}"
+    );
+}
