@@ -18770,6 +18770,95 @@ class Main {
         );
     }
 
+    /// 方法引用里候选自己的类型参数、`Foo::new` 里原始类名的类型参数要推断（JLS 15.13.1），
+    /// 出现在嵌套的类型实参里（`Collection<List<T>>`）时也不能当作不适用；`Foo<String>::new`
+    /// 要代换写出的类型实参。
+    #[test]
+    fn method_ref_infers_type_params_nested_in_type_arguments() {
+        let diags = check(
+            r#"
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+
+interface Indexer<A, R> {
+    R make(A index, int size);
+}
+
+class Group<T> {
+    Group(Collection<List<T>> rows) {}
+    <K> Group(Map<K, List<K>> index, int size) {}
+}
+
+class Main {
+    static <T> List<T> flatten(Collection<List<T>> rows) { return null; }
+    static String pick(Set<String> rows) { return null; }
+    static <T> List<T> pick(Collection<List<T>> rows) { return null; }
+    static <T> Integer nested(Collection<List<T>> rows) { return 0; }
+    static String nested(List<List<String>> rows) { return ""; }
+
+    <T> void m() {
+        Function<Collection<List<String>>, Group<String>> raw = Group::new;
+        Function<Collection<List<String>>, Group<String>> explicit = Group<String>::new;
+        Function<Collection<List<T>>, Group<T>> generic = Group::new;
+        Indexer<Map<String, List<String>>, Group<String>> own = Group::new;
+        Function<Collection<List<String>>, List<String>> method = Main::flatten;
+        Function<Collection<List<String>>, List<String>> overload = Main::pick;
+        Function<List<List<String>>, String> declared = Main::nested;
+    }
+}
+"#,
+        );
+        assert_eq!(without_unused(diags), [], "unexpected diagnostics");
+
+        // 外层或嵌套的类型对不上、推出的类型参数前后矛盾或违反上界时依然报错
+        let bad = check(
+            r#"
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+
+interface Indexer<A, R> {
+    R make(A index, int size);
+}
+
+class Group<T> {
+    Group(Collection<List<T>> rows) {}
+    <K> Group(Map<K, List<K>> index, int size) {}
+}
+
+class Main {
+    static <T> List<T> flatten(Collection<List<T>> rows) { return null; }
+    static <T extends Number> List<T> numbers(Collection<List<T>> rows) { return null; }
+
+    void m() {
+        Function<String, Group<String>> outer = Group::new;
+        Function<Collection<Set<String>>, Group<String>> nested = Group::new;
+        Indexer<Map<String, List<Integer>>, Group<String>> conflict = Group::new;
+        Function<String, List<String>> method = Main::flatten;
+        Function<Collection<Set<String>>, List<String>> nestedMethod = Main::flatten;
+        Function<Collection<List<String>>, List<String>> bound = Main::numbers;
+    }
+}
+"#,
+        );
+        assert_eq!(
+            without_unused(bad),
+            [
+                (DiagnosticCode::TypeMismatch, "Group::new".to_owned()),
+                (DiagnosticCode::TypeMismatch, "Group::new".to_owned()),
+                (DiagnosticCode::TypeMismatch, "Group::new".to_owned()),
+                (DiagnosticCode::TypeMismatch, "Main::flatten".to_owned()),
+                (DiagnosticCode::TypeMismatch, "Main::flatten".to_owned()),
+                (DiagnosticCode::TypeMismatch, "Main::numbers".to_owned()),
+            ]
+        );
+    }
+
     #[test]
     fn nested_grouping_by_mapping_retargets_overloaded_method_ref() {
         let diags = check(&format!(

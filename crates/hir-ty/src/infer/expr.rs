@@ -162,6 +162,33 @@ fn method_ref_target<'a>(
     };
     let mut applicable = phased(false);
     applicable.extend(phased(true));
+    // 候选自己的类型参数（原始的 `Foo::new` 还有类的）由函数类型推断（JLS 15.13.1）。按声明的
+    // 形参，嵌套在类型实参里的类型参数（`Collection<List<T>>`）和确定的类型实参对不上，所以
+    // 没有适用的候选时再按代换了推断结果的形参找一次；按声明的形参就适用的候选仍然优先
+    if applicable.is_empty() {
+        let inferred: Vec<_> = shaped
+            .iter()
+            .filter_map(|entry| {
+                let (candidate, formals) = entry;
+                let actuals = &params[params.len() - formals.len()..];
+                infer_method_ref_formals(db, candidate, formals, actuals, &variable_arity)
+                    .map(|formals| (entry, formals))
+            })
+            .collect();
+        let fitting = |fits: &dyn Fn(&Ty, &Ty) -> bool| -> Vec<&(&MethodCandidate, Vec<Ty>)> {
+            inferred
+                .iter()
+                .filter(|((candidate, _), formals)| {
+                    fits_search(takes_receiver(candidate), fits, candidate, formals)
+                })
+                .map(|(entry, _)| *entry)
+                .collect()
+        };
+        applicable = fitting(&strict);
+        if applicable.is_empty() {
+            applicable = fitting(&loose);
+        }
+    }
     if applicable.is_empty() {
         if let Some(chosen) = variable_arity_target(
             db,
@@ -273,11 +300,54 @@ fn method_ref_target<'a>(
     }
 }
 
+/// 方法引用候选的形参，代换进由函数类型的形参推出的类型参数（JLS 15.13.1，和调用一样合一）：
+/// 候选自己的类型参数（没有写出类型实参时），以及原始的 `Foo::new` 里类的类型参数（像菱形
+/// 一样推断）。推不出来的保持原样；没有要推断的、或者推出的绑定违反上界时返回 `None`。
+fn infer_method_ref_formals(
+    db: &dyn base_db::Db,
+    candidate: &MethodCandidate,
+    formals: &[Ty],
+    actuals: &[Ty],
+    variable_arity: &VariableArity<'_>,
+) -> Option<Vec<Ty>> {
+    let own = variable_arity
+        .explicit_type_args
+        .is_empty()
+        .then_some(GenericOwner::Method(candidate.id));
+    let class = variable_arity.diamond_class.map(GenericOwner::Class);
+    let owners: Vec<GenericOwner> = own
+        .into_iter()
+        .chain(class)
+        .filter(|owner| formals.iter().any(|f| f.mentions_params_of(*owner)))
+        .collect();
+    if owners.is_empty() {
+        return None;
+    }
+    let mut inference = Inference::new(owners);
+    for (formal, actual) in formals.iter().zip(actuals) {
+        inference.unify(db, formal, actual);
+    }
+    let bindings = &inference.bindings;
+    // 由通配符实参近似出来的绑定不拿来判断违反上界
+    let within_bounds = bindings.iter().all(|(param, binding)| {
+        inference.approximate.contains(&param)
+            || type_param_bounds(db, param).iter().all(|bound| {
+                let bound = bound.subst(&candidate.subst).subst(bindings);
+                bound.contains_unknown()
+                    || mentions_type_param(&bound)
+                    || is_subtype(db, binding, &bound)
+            })
+    });
+    within_bounds.then(|| formals.iter().map(|f| f.subst(bindings)).collect())
+}
+
 /// 可变参数阶段（[`variable_arity_target`]）需要的、方法引用本身的信息。
 #[derive(Clone, Copy)]
 struct VariableArity<'a> {
     /// 写出的类型实参（`Foo::<String>m`）
     explicit_type_args: &'a [Ty],
+    /// 原始类名的构造器引用（`Foo::new`）：类的类型参数和菱形一样由函数类型推断
+    diamond_class: Option<ClassId>,
     /// 目标函数类型带通配符（`Sam<?, R>`）或者是原始类型（包括经过原始父接口）：函数类型的
     /// 形参是近似出来的，不可靠
     approximate_target: bool,
@@ -7174,7 +7244,7 @@ impl InferCtx<'_> {
                 return receiver;
             }
             // `Foo::new`：按函数类型的形参选构造器，记在整个方法引用上（跳转、悬停用）
-            if let Ty::Class(class, _) = &receiver {
+            if let Ty::Class(class, args) = &receiver {
                 // 抽象类 / 接口不能实例化
                 let abstract_class = class_header(db, *class).is_some_and(|data| {
                     data.flags.contains(Modifiers::ABSTRACT) || data.is_interface()
@@ -7222,7 +7292,13 @@ impl InferCtx<'_> {
                         return receiver;
                     }
                 }
-                let candidates = constructors(db, *class, &crate::ty::Subst::empty());
+                // `Foo<String>::new` 代换写出的类型实参，原始的 `Foo::new` 留给推断
+                let subst = if args.is_empty() {
+                    Subst::empty()
+                } else {
+                    Subst::for_receiver(db, &receiver)
+                };
+                let candidates = constructors(db, *class, &subst);
                 // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
                 // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
                 let from_classes = self.access_sites();
@@ -7248,6 +7324,7 @@ impl InferCtx<'_> {
                     None,
                     VariableArity {
                         explicit_type_args: &explicit_type_args,
+                        diamond_class: args.is_empty().then_some(*class),
                         approximate_target,
                         uncertain_members: false,
                         access: &access,
@@ -7415,6 +7492,7 @@ impl InferCtx<'_> {
             is_type.then_some(&receiver),
             VariableArity {
                 explicit_type_args: &explicit_type_args,
+                diamond_class: None,
                 approximate_target,
                 uncertain_members,
                 access: &|_| Some(true),
