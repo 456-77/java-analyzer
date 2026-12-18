@@ -134,8 +134,15 @@ pub fn completions(
                 }
                 completions::types_in_scope(&mut acc, &ctx, *location);
                 extras::type_keywords(&mut acc, &ctx, *location);
+                if *location == TypeLocation::Annotation {
+                    if let Some(at) = ctx.member_annotation {
+                        extras::override_methods(&mut acc, &ctx, Some(at));
+                        extras::accessor_methods(&mut acc, &ctx, Some(at));
+                    }
+                }
                 if *location == TypeLocation::Member {
-                    extras::override_methods(&mut acc, &ctx);
+                    extras::override_methods(&mut acc, &ctx, None);
+                    extras::accessor_methods(&mut acc, &ctx, None);
                     extras::member_snippets(&mut acc, &ctx);
                     templates::member_templates(&mut acc, &ctx);
                 }

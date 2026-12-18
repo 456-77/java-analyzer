@@ -583,7 +583,7 @@ class Main {
     );
     let item = items
         .iter()
-        .find(|i| i.label.starts_with("toString("))
+        .find(|i| i.label == "public String toString() {...}")
         .unwrap_or_else(|| panic!("{:?}", labels(&items)));
     assert!(
         item.insert_text.starts_with("@Override"),
@@ -613,7 +613,7 @@ class Main {
     );
     let run = items
         .iter()
-        .find(|i| i.label == "run()")
+        .find(|i| i.label == "public void run() {...}")
         .unwrap_or_else(|| panic!("{:?}", labels(&items)));
     assert!(
         run.insert_text.contains("public void run()"),
@@ -639,7 +639,7 @@ class Main {
 }
 "#,
     );
-    let item = find(&items, "handle(String value, int count)");
+    let item = find(&items, "public void handle(String value, int count) {...}");
     assert!(
         item.insert_text
             .contains("public void handle(String value, int count)"),
@@ -665,7 +665,7 @@ class Main {
 }
 "#,
     );
-    let item = find(&items, "size()");
+    let item = find(&items, "int size() {...}");
     assert!(
         item.insert_text.contains("int size()"),
         "{}",
@@ -692,9 +692,11 @@ class Main {
 }
 "#,
     );
-    find(&items, "close()");
+    find(&items, "public void close() {...}");
     assert!(
-        items.iter().all(|i| i.label != "handle()"),
+        items
+            .iter()
+            .all(|i| i.label != "public void handle() {...}"),
         "{:?}",
         labels(&items)
     );
@@ -714,7 +716,7 @@ class Main {
 }
 "#,
     );
-    find(&items, "run()");
+    find(&items, "public void run() {...}");
 }
 
 /// 覆写接口默认方法：`Interface.super` 里的接口必须是直接父接口，父类继承来的写 `super`。
@@ -731,7 +733,7 @@ class Impl implements Middle {
     );
     let item = items
         .iter()
-        .find(|i| i.label.starts_with("hello("))
+        .find(|i| i.label == "public void hello() {...}")
         .unwrap_or_else(|| panic!("{:?}", labels(&items)));
     assert!(
         item.insert_text.contains("Middle.super.hello();"),
@@ -756,7 +758,7 @@ interface Child extends Middle {
     );
     let item = items
         .iter()
-        .find(|i| i.label.starts_with("hello("))
+        .find(|i| i.label == "public void hello() {...}")
         .unwrap_or_else(|| panic!("{:?}", labels(&items)));
     assert!(
         item.insert_text.contains("Middle.super.hello();"),
@@ -776,7 +778,7 @@ class Impl implements Base, Middle {
     );
     let item = items
         .iter()
-        .find(|i| i.label.starts_with("hello("))
+        .find(|i| i.label == "public void hello() {...}")
         .unwrap_or_else(|| panic!("{:?}", labels(&items)));
     assert!(
         item.insert_text.contains("Middle.super.hello();"),
@@ -801,7 +803,7 @@ class Impl extends Parent {
     );
     let item = items
         .iter()
-        .find(|i| i.label.starts_with("hello("))
+        .find(|i| i.label == "public void hello() {...}")
         .unwrap_or_else(|| panic!("{:?}", labels(&items)));
     assert!(
         item.insert_text.contains("super.hello();"),
@@ -4863,4 +4865,175 @@ fn method_ref_on_a_type_treats_the_first_parameter_as_receiver() {
             labels(&items)
         );
     }
+}
+
+/// 覆写候选的标签是整个签名，和 IntelliJ IDEA 一样；按签名里的文字也能找到
+/// （`pub` → `public String toString() {...}`），`Object` 的方法排在其他父类型方法后面。
+#[test]
+fn override_labels_show_the_whole_signature() {
+    let items = complete(
+        r#"
+abstract class Base {
+    abstract void run(int times);
+    protected String describe() { return ""; }
+}
+class Main extends Base {
+    $0
+}
+"#,
+    );
+    let pos = |label: &str| {
+        items
+            .iter()
+            .position(|i| i.label == label)
+            .unwrap_or_else(|| panic!("没有 `{label}`: {:?}", labels(&items)))
+    };
+    let run = pos("void run(int times) {...}");
+    let describe = pos("protected String describe() {...}");
+    let to_string = pos("public String toString() {...}");
+    assert!(
+        run < describe && describe < to_string,
+        "{:?}",
+        labels(&items)
+    );
+
+    let items = complete("class Main {\n    pub$0\n}\n");
+    find(&items, "public String toString() {...}");
+}
+
+/// 当前类字段的 getter / setter：boolean 用 `is`，final 没有 setter，静态字段（包括常量）
+/// 给静态访问器，已经有的不再给。
+#[test]
+fn accessors_for_fields() {
+    let items = complete(
+        r#"
+class User {
+    public static final int LIMIT = 10;
+    private static int count;
+    private final long id;
+    private String name;
+    private boolean active;
+    private boolean isAdmin;
+    String getName() { return name; }
+    $0
+}
+"#,
+    );
+    for label in [
+        "public static int getLIMIT() {...}",
+        "public static int getCount() {...}",
+        "public static void setCount(int count) {...}",
+        "public long getId() {...}",
+        "public void setName(String name) {...}",
+        "public boolean isActive() {...}",
+        "public void setActive(boolean active) {...}",
+        "public boolean isAdmin() {...}",
+        "public void setAdmin(boolean isAdmin) {...}",
+    ] {
+        find(&items, label);
+    }
+    for label in [
+        "public static void setLIMIT(int LIMIT) {...}",
+        "public void setId(long id) {...}",
+        "public String getName() {...}",
+        "public boolean getActive() {...}",
+    ] {
+        assert!(
+            items.iter().all(|i| i.label != label),
+            "{label}: {:?}",
+            labels(&items)
+        );
+    }
+    // getter 排在 setter 前面
+    let pos = |label: &str| items.iter().position(|i| i.label == label).unwrap();
+    assert!(
+        pos("public boolean isActive() {...}")
+            < pos("public static void setCount(int count) {...}"),
+        "{:?}",
+        labels(&items)
+    );
+
+    let setter = find(&items, "public static void setCount(int count) {...}");
+    assert_eq!(
+        setter.insert_text,
+        "public static void setCount(int count) {\n        User.count = count;\n    }"
+    );
+    let getter = find(&items, "public boolean isActive() {...}");
+    // 客户端按方法名做前缀匹配，签名里的文字（`pub`）也能匹配
+    assert_eq!(getter.lookup, "isActive public boolean isActive() {...}");
+    assert_eq!(
+        getter.insert_text,
+        "public boolean isActive() {\n        return active;\n    }"
+    );
+}
+
+/// 输入的是方法名的前缀时也能找到（`getN` → getter），接口和 record 里不给访问器。
+#[test]
+fn accessors_follow_the_prefix_and_skip_interfaces_and_records() {
+    let items = complete("class User {\n    private String name;\n    getN$0\n}\n");
+    find(&items, "public String getName() {...}");
+    assert!(
+        items
+            .iter()
+            .all(|i| !i.label.starts_with("public void setName")),
+        "{:?}",
+        labels(&items)
+    );
+
+    for source in [
+        "interface Api {\n    int LIMIT = 1;\n    get$0\n}\n",
+        "record Point(int x) {\n    static int origin;\n    get$0\n}\n",
+    ] {
+        let items = complete(source);
+        assert!(
+            items.iter().all(|i| !i.label.contains(" get")),
+            "{source}: {:?}",
+            labels(&items)
+        );
+    }
+}
+
+/// 类体里单独写 `@Over` 时，除了 `Override` 注解，还列出能生成的覆写方法和访问器，
+/// 选中后从 `@` 开始整段替换；注解写在已有的方法前面时不列。
+#[test]
+fn lone_override_annotation_lists_generated_methods() {
+    let source = "class Task implements Runnable {\n    private int x;\n    @Over$0\n}\n";
+    let items = complete(source);
+    let annotation = items
+        .iter()
+        .position(|i| i.label == "Override")
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    let run = items
+        .iter()
+        .position(|i| i.label == "public void run() {...}")
+        .unwrap_or_else(|| panic!("{:?}", labels(&items)));
+    assert!(annotation < run, "{:?}", labels(&items));
+    find(&items, "public int getX() {...}");
+    let item = &items[run];
+    let at = source.find('@').unwrap();
+    assert_eq!(u32::from(item.source_range.start()) as usize, at);
+    assert!(
+        item.insert_text.starts_with("@Override\n"),
+        "{}",
+        item.insert_text
+    );
+
+    // 不是 `Override` 的前缀时不列
+    let items = complete("class Task implements Runnable {\n    @Depr$0\n}\n");
+    assert!(
+        items.iter().all(|i| i.label != "public void run() {...}"),
+        "{:?}",
+        labels(&items)
+    );
+
+    // 已有的方法前面写注解：只补注解名
+    let items = complete(
+        "class Task implements Runnable {\n    @Over$0\n    public void run() {}\n    void g() {}\n}\n",
+    );
+    find(&items, "Override");
+    assert!(
+        items.iter().all(|i| !i.label.ends_with("{...}")),
+        "{:?}",
+        labels(&items)
+    );
 }

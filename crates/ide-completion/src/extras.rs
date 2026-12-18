@@ -1,11 +1,12 @@
 //! 不来自符号的候选：关键字、片段、postfix 模板、覆写方法生成。
 
 use hir::{
-    all_methods, class_data, is_accessible, this_ty, ClassId, GenericOwner, Modifiers,
+    all_methods, class_data, is_accessible, this_ty, ClassId, ClassKind, GenericOwner, Modifiers,
     PrimitiveType, Ty, TypeParamId, Visibility,
 };
 use ide_db::{render, SymbolKind, TextEdit};
-use syntax::{SyntaxKind, TextRange};
+use smol_str::SmolStr;
+use syntax::{SyntaxKind, TextRange, TextSize};
 
 use crate::{
     context::{CompletionContext, TypeLocation},
@@ -567,22 +568,71 @@ fn direct_superinterface(db: &dyn hir::Db, class: ClassId, owner: ClassId) -> Op
     None
 }
 
-/// 在类体里输入方法名时，生成覆写 / 实现父类型方法的整段代码。
-pub(crate) fn override_methods(acc: &mut Completions, ctx: &CompletionContext<'_>) {
+/// 类体里生成整段方法的候选（覆写、getter、setter）共用的东西：替换哪一段、怎么匹配已经输入的文字。
+///
+/// 没有 `at` 时是在成员位置输入（`toStr|`、`pub|`、`getF|`）：方法名或整个签名
+/// （`public String toString() {...}`）对得上就给，前面已经写了修饰符或返回类型时不给。
+/// 有 `at` 时是类体里单独写了一个注解（`@Over|`）：从 `@` 开始整段替换，输入的是 `Override`
+/// 的前缀才给（和 IntelliJ IDEA 一样，`@Over` 之后列出能生成的方法）。
+struct Generated {
+    range: TextRange,
+    annotation: bool,
+}
+
+impl Generated {
+    fn new(ctx: &CompletionContext<'_>, at: Option<TextSize>) -> Option<Generated> {
+        match at {
+            Some(at) => Completions::matches(ctx, "Override").then(|| Generated {
+                range: TextRange::new(at, ctx.source_range.end()),
+                annotation: true,
+            }),
+            None => {
+                // 已经写了修饰符或返回类型时不再生成整段声明
+                let after_member = ctx.prev_token.is_none_or(|kind| {
+                    matches!(
+                        kind,
+                        SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON
+                    )
+                });
+                after_member.then_some(Generated {
+                    range: ctx.source_range,
+                    annotation: false,
+                })
+            }
+        }
+    }
+
+    fn matches(&self, ctx: &CompletionContext<'_>, name: &str, label: &str) -> bool {
+        self.annotation || Completions::matches(ctx, name) || Completions::matches(ctx, label)
+    }
+
+    /// 客户端拿来过滤和排序的文字。方法名放在最前面，输入方法名的前缀（`set`、`toStr`）时是
+    /// 前缀匹配，不会排到名字里碰巧含 `Set` 的类型后面；签名跟在后面，输入 `pub` 也能留下。
+    /// `@Over` 之后输入的是注解，按 `@Override` 过滤。
+    fn lookup(&self, name: &str, label: &str) -> String {
+        if self.annotation {
+            format!("@Override {label}")
+        } else {
+            format!("{name} {label}")
+        }
+    }
+}
+
+/// 在类体里输入方法名（或 `public` 之类的修饰符、单独的 `@Override` 注解）时，生成覆写 /
+/// 实现父类型方法的整段代码。标签是整个签名，和 IntelliJ IDEA 一样。
+pub(crate) fn override_methods(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    at: Option<TextSize>,
+) {
     let db = ctx.db;
     // 匿名类 / 局部类体里取它自己（父类型是 `new` 的类型），不是外层的具名类
     let Some(class) = ctx.enclosing_classes().first().copied() else {
         return;
     };
-    // 已经写了修饰符或返回类型时不再生成整段声明
-    if ctx.prev_token.is_some_and(|kind| {
-        !matches!(
-            kind,
-            SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON
-        )
-    }) {
+    let Some(generated) = Generated::new(ctx, at) else {
         return;
-    }
+    };
     let Some(data) = class_data(db, class) else {
         return;
     };
@@ -610,7 +660,6 @@ pub(crate) fn override_methods(acc: &mut Completions, ctx: &CompletionContext<'_
             || flags.visibility() == Visibility::Private
             || !is_accessible(db, flags, candidate.id.class, Some(class))
             || declared.contains(&(method.name.as_str(), method.params.len()))
-            || !Completions::matches(ctx, &method.name)
         {
             continue;
         }
@@ -678,20 +727,35 @@ pub(crate) fn override_methods(acc: &mut Completions, ctx: &CompletionContext<'_
             }
         };
 
-        let indent = &ctx.indent;
-        let text = format!(
-            "@Override\n{indent}{visibility}{type_params}{} {}({}){throws} {{\n{indent}    {body}\n{indent}}}",
+        let signature = format!(
+            "{visibility}{type_params}{} {}({})",
             ret.display(db),
             method.name,
             params.join(", "),
         );
+        let label = format!("{signature} {{...}}");
+        if !generated.matches(ctx, &method.name, &label) {
+            continue;
+        }
+        let indent = &ctx.indent;
+        let text =
+            format!("@Override\n{indent}{signature}{throws} {{\n{indent}    {body}\n{indent}}}");
         let (insert_text, is_snippet) = if ctx.config.snippets {
             (text, true)
         } else {
             (text.replace("$0", ""), false)
         };
+        // 必须实现的抽象方法排在最前，`Object` 的方法排在最后
+        let rank = if flags.is_abstract() {
+            10
+        } else if &*owner.binary_name == "java/lang/Object" {
+            -2
+        } else {
+            0
+        };
         acc.add(CompletionItem {
-            label: format!("{}({})", method.name, params.join(", ")),
+            lookup: generated.lookup(&method.name, &label),
+            label,
             kind: CompletionItemKind::Symbol(SymbolKind::Method),
             label_detail: None,
             detail: Some(base_db::tr!(
@@ -700,16 +764,141 @@ pub(crate) fn override_methods(acc: &mut Completions, ctx: &CompletionContext<'_
                 owner.name,
                 method.name
             )),
-            lookup: method.name.to_string(),
             insert_text,
             is_snippet,
-            source_range: ctx.source_range,
+            source_range: generated.range,
             additional_edits: Vec::new(),
             deprecated: flags.is_deprecated(),
-            score: score::OVERRIDE + if flags.is_abstract() { 10 } else { 0 },
+            score: score::OVERRIDE + rank,
             resolve: None,
         });
     }
+}
+
+/// 当前类的字段的 getter / setter：`public String getName() {...}`、`public void setName(String name) {...}`。
+/// `boolean` 字段的 getter 叫 `isXxx`（字段本身叫 `isXxx` 时 getter 就是它，setter 是 `setXxx`）；
+/// `final` 字段没有 setter；静态字段（包括常量）给静态的访问器。已经有同名、同参数个数的方法
+/// （包括继承来的）时不给。接口、注解、record 里不给（record 自带访问器）。
+pub(crate) fn accessor_methods(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    at: Option<TextSize>,
+) {
+    let db = ctx.db;
+    let Some(class) = ctx.enclosing_classes().first().copied() else {
+        return;
+    };
+    let Some(data) = class_data(db, class) else {
+        return;
+    };
+    if !matches!(data.kind, ClassKind::Class | ClassKind::Enum) {
+        return;
+    }
+    let Some(generated) = Generated::new(ctx, at) else {
+        return;
+    };
+    let existing: Vec<(SmolStr, usize)> = all_methods(db, &this_ty(db, class))
+        .iter()
+        .filter_map(|m| {
+            let owner = class_data(db, m.id.class)?;
+            let method = owner.methods.get(m.id.idx as usize)?;
+            Some((SmolStr::new(method.name.as_str()), method.params.len()))
+        })
+        .collect();
+    let exists =
+        |name: &str, params: usize| existing.iter().any(|(n, p)| n == name && *p == params);
+    let indent = &ctx.indent;
+    for (idx, field) in data.fields.iter().enumerate() {
+        let flags = field.flags;
+        if field.is_enum_constant() || flags.contains(Modifiers::SYNTHETIC) {
+            continue;
+        }
+        let name = field.name.as_str();
+        let ty = hir::field_ty(
+            db,
+            hir::FieldId {
+                class,
+                idx: idx as u32,
+            },
+        );
+        let ty_text = ty.display(db);
+        let is_static = flags.is_static();
+        let modifiers = if is_static {
+            "public static "
+        } else {
+            "public "
+        };
+        let boolean = ty == Ty::Primitive(PrimitiveType::Boolean);
+        // `isActive` 这样的 boolean 字段：getter 就叫 `isActive`，setter 叫 `setActive`
+        let bare = name
+            .strip_prefix("is")
+            .filter(|rest| boolean && rest.starts_with(|c: char| c.is_uppercase()));
+        let suffix = match bare {
+            Some(rest) => rest.to_owned(),
+            None => capitalize(name),
+        };
+        let getter = match bare {
+            Some(_) => name.to_owned(),
+            None if boolean => format!("is{suffix}"),
+            None => format!("get{suffix}"),
+        };
+        // 静态字段的 setter 形参和字段同名，用类名限定字段
+        let target = if is_static {
+            format!("{}.{name}", data.name)
+        } else {
+            format!("this.{name}")
+        };
+        let mut candidates = Vec::new();
+        if !exists(&getter, 0) {
+            candidates.push((
+                getter.clone(),
+                format!("{modifiers}{ty_text} {getter}()"),
+                format!("return {name};"),
+                2,
+            ));
+        }
+        let setter = format!("set{suffix}");
+        if !flags.is_final() && !exists(&setter, 1) {
+            candidates.push((
+                setter.clone(),
+                format!("{modifiers}void {setter}({ty_text} {name})"),
+                format!("{target} = {name};"),
+                1,
+            ));
+        }
+        for (method, signature, body, rank) in candidates {
+            let label = format!("{signature} {{...}}");
+            if !generated.matches(ctx, &method, &label) {
+                continue;
+            }
+            acc.add(CompletionItem {
+                lookup: generated.lookup(&method, &label),
+                label,
+                kind: CompletionItemKind::Symbol(SymbolKind::Method),
+                label_detail: None,
+                detail: Some(if rank == 2 {
+                    base_db::tr!("{} 的 getter", "Getter for {}", name)
+                } else {
+                    base_db::tr!("{} 的 setter", "Setter for {}", name)
+                }),
+                insert_text: format!("{signature} {{\n{indent}    {body}\n{indent}}}"),
+                is_snippet: false,
+                source_range: generated.range,
+                additional_edits: Vec::new(),
+                deprecated: false,
+                score: score::OVERRIDE + rank,
+                resolve: None,
+            });
+        }
+    }
+}
+
+fn capitalize(name: &str) -> String {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// 从期望类型推出泛型类 `class` 的类型实参（`List<String> l = new ArrayList|` → `[String]`）。
