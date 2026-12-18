@@ -1159,26 +1159,47 @@ pub(crate) fn complete_annotation_arg(
     } else {
         " = "
     };
-    for method in data.methods.iter().filter(|m| {
+    for (idx, method) in data.methods.iter().enumerate().filter(|(_, m)| {
         !m.is_constructor && !m.flags.is_static() && m.params.is_empty() && !used.contains(&m.name)
     }) {
         if !Completions::matches(ctx, &method.name) {
             continue;
         }
-        let item = crate::item::CompletionItem {
-            label: method.name.to_string(),
+        let ret = &hir::method_sig(
+            ctx.db,
+            hir::MethodId {
+                class: annotation,
+                idx: idx as u32,
+            },
+        )
+        .ret;
+        let deprecated = method.flags.is_deprecated();
+        let score = score::ANNOTATION_ELEMENT + if deprecated { score::DEPRECATED } else { 0 };
+        let item = |label: String, insert_text: String, score: i32| crate::item::CompletionItem {
+            label,
             kind: CompletionItemKind::Symbol(SymbolKind::Method),
             label_detail: None,
-            detail: None,
+            detail: (!ret.is_unknown()).then(|| ret.display(ctx.db).to_string()),
             lookup: method.name.to_string(),
-            insert_text: format!("{}{assign}", method.name),
+            insert_text,
             is_snippet: false,
             source_range: ctx.source_range,
             additional_edits: Vec::new(),
-            deprecated: method.flags.is_deprecated(),
-            score: score::ANNOTATION_ELEMENT,
+            deprecated,
+            score,
             resolve: None,
         };
-        acc.add(item);
+        acc.add(item(
+            method.name.to_string(),
+            format!("{}{assign}", method.name),
+            score,
+        ));
+        // boolean 元素多半就是写 `= true` / `= false`，直接给出整句（改已有名字时不给）
+        if !assign.is_empty() && *ret == Ty::Primitive(hir::PrimitiveType::Boolean) {
+            for value in ["true", "false"] {
+                let text = format!("{} = {value}", method.name);
+                acc.add(item(text.clone(), text, score - 1));
+            }
+        }
     }
 }

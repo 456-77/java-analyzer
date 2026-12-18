@@ -3,8 +3,8 @@
 //! 期望 `Class<T>` 时的类字面量 `T.class`，以及声明的变量名。
 
 use hir::{
-    all_fields, class_data, is_assignable, lookup_class, method_sig, ClassId, ClassKind, MethodId,
-    Subst, Ty, Wildcard,
+    all_fields, class_data, is_assignable, is_subclass_of, lookup_class, method_sig, ClassId,
+    ClassKind, MethodId, Subst, Ty, Wildcard,
 };
 use ide_db::{
     imports::importable_name, imports::insert_import, render::method_params, SymbolKind, TextEdit,
@@ -14,7 +14,7 @@ use syntax::SyntaxKind;
 
 use crate::{
     context::{is_class_class, CompletionContext, ContextKind, TypeLocation},
-    item::{score, CompletionItemKind, Completions},
+    item::{score, CompletionItemKind, CompletionResolve, Completions},
 };
 
 /// 常用接口 / 抽象类的标准实现。
@@ -581,6 +581,96 @@ pub(crate) fn class_literals_of_expected(acc: &mut Completions, ctx: &Completion
         }
         add_class_literals(acc, ctx, target, seen.len() as i32);
         seen.push(target);
+    }
+}
+
+/// 注解元素值里补充的候选（候选来源都跑过之后调用，要看已有的类型候选）：
+/// - 元素类型是注解（`@Caching(evict = |)`）：`@Evict`；
+/// - 元素类型是 `Class<? extends X>`（`rollbackFor = |`）：候选里 `X` 的子类也写成 `.class`，
+///   `X` 自己的字面量由 [`class_literals_of_expected`] 给出。
+pub(crate) fn annotation_value_extras(acc: &mut Completions, ctx: &CompletionContext<'_>) {
+    let db = ctx.db;
+    let Some(expected) = &ctx.expected_ty else {
+        return;
+    };
+    if let Ty::Class(class, _) = expected {
+        if let Some(data) = class_data(db, *class).filter(|d| d.kind == ClassKind::Annotation) {
+            if Completions::matches(ctx, &data.name) {
+                if let Some((qualifier, import)) = class_qualifier(ctx, *class, &data.name) {
+                    let text = format!("@{qualifier}");
+                    let exact_prefix =
+                        !ctx.prefix.is_empty() && data.name.starts_with(ctx.prefix.as_str());
+                    acc.add(crate::item::CompletionItem {
+                        label: text.clone(),
+                        kind: CompletionItemKind::Symbol(SymbolKind::Annotation),
+                        label_detail: None,
+                        detail: None,
+                        lookup: data.name.to_string(),
+                        insert_text: text,
+                        is_snippet: false,
+                        source_range: ctx.source_range,
+                        additional_edits: import.into_iter().collect(),
+                        deprecated: false,
+                        score: score::LOCAL
+                            + score::EXPECTED_TYPE
+                            + score::EXACT_TYPE
+                            + if exact_prefix { score::EXACT_PREFIX } else { 0 },
+                        resolve: None,
+                    });
+                }
+            }
+        }
+    }
+    let Some(bound) = class_literal_bound(db, expected) else {
+        return;
+    };
+    // 同包的类（多半是项目自己的异常，排在最前），加上候选里已有的类型（导入的、常用的
+    // `java.lang` 类、输入前缀搜到的）。没输入前缀时表达式位置不列出同包里没用过的类
+    let package = ctx.package.get_or_init(|| crate::item::file_package(ctx));
+    let own = hir::package_classes(db, package)
+        .into_iter()
+        .filter(|name| Completions::matches(ctx, name))
+        .map(|name| {
+            let key = if package.is_empty() {
+                name.to_string()
+            } else {
+                format!("{package}/{name}")
+            };
+            (SmolStr::new(key), -1)
+        });
+    let listed = acc.items.iter().filter_map(|item| match &item.resolve {
+        Some(CompletionResolve::Class { binary_name }) => Some((binary_name.clone(), 0)),
+        _ => None,
+    });
+    let keys: Vec<(SmolStr, i32)> = own.chain(listed).collect();
+    let mut subclasses: Vec<ClassId> = Vec::new();
+    for (key, rank) in &keys {
+        let Some(class) = hir::class_by_key(db, key) else {
+            continue;
+        };
+        let fits = match bound {
+            Some(bound) => class != bound && is_subclass_of(db, class, bound),
+            None => true,
+        };
+        if fits && !subclasses.contains(&class) {
+            subclasses.push(class);
+            add_class_literals(acc, ctx, &Ty::class(class), *rank);
+        }
+    }
+}
+
+/// `Class<? extends X>` 的 `X`（`Some`），或 `Class<?>`（`None`：什么类都行）。
+fn class_literal_bound(db: &dyn base_db::Db, ty: &Ty) -> Option<Option<ClassId>> {
+    let Ty::Class(class, args) = ty else {
+        return None;
+    };
+    if !is_class_class(db, *class) {
+        return None;
+    }
+    match &**args {
+        [Ty::Wildcard(Wildcard::Extends(bound))] => Some(Some(bound.as_class()?)),
+        [Ty::Wildcard(Wildcard::Unbounded)] => Some(None),
+        _ => None,
     }
 }
 

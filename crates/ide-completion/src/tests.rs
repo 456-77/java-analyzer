@@ -1249,14 +1249,15 @@ fn annotation_arg_element_names() {
         ))
     };
 
-    // 括号闭合和没闭合都一样：元素名排在最前，带 `value` 的注解也给表达式候选
+    // 括号闭合和没闭合都一样：元素名排在最前，带 `value` 的注解也给 `value` 的取值；
+    // 方法调用不是常量，写不进注解（JLS 9.7.1）
     for body in ["    @Tx($0)\n", "    @Tx($0\n"] {
         let items = at(body);
         let shown = labels(&items);
         let mut first: Vec<&str> = shown[..3].to_vec();
         first.sort();
         assert_eq!(first, ["readOnly", "rollbackFor", "value"], "{shown:?}");
-        assert!(shown.contains(&"list"), "{shown:?}");
+        assert!(!shown.contains(&"list"), "{shown:?}");
         assert_eq!(find(&items, "rollbackFor").insert_text, "rollbackFor = ");
     }
 
@@ -1306,9 +1307,10 @@ fn annotation_arg_values_follow_element_type() {
         let mut first: Vec<&str> = shown[..2].to_vec();
         first.sort();
         assert_eq!(first, ["Prop.NEVER", "Prop.REQUIRED"], "{body}: {shown:?}");
-        let field = shown.iter().position(|l| *l == "field").expect("field");
-        let count = shown.iter().position(|l| *l == "count").expect("count");
-        assert!(field < count, "类型对得上的排前面 {body}: {shown:?}");
+        // 注解元素的值必须是常量（JLS 9.7.1）：实例字段和方法调用都写不进去
+        for absent in ["field", "count"] {
+            assert!(!shown.contains(&absent), "{absent} {body}: {shown:?}");
+        }
     }
     // 第一个参数直接写 `value` 的值：元素名在前，接着是 `value` 类型的常量
     let items = at("    @Only($0)\n");
@@ -1317,6 +1319,156 @@ fn annotation_arg_values_follow_element_type() {
     let mut next: Vec<&str> = shown[1..3].to_vec();
     next.sort();
     assert_eq!(next, ["Prop.NEVER", "Prop.REQUIRED"], "{shown:?}");
+}
+
+/// 注解元素的值只能是常量表达式、类字面量、枚举常量、注解或它们的数组（JLS 9.7.1）：
+/// 局部变量、实例字段、方法调用、`this`/`new`/`null` 这些都不给。
+#[test]
+fn annotation_values_offer_only_constants() {
+    let items = complete(
+        r#"
+@interface Tx { int timeout() default -1; }
+class Main {
+    static final int LIMIT = 3;
+    static int counter;
+    String field;
+    int count() { return 0; }
+    void f(int local) {
+        @Tx(timeout = $0)
+        Runnable r = null;
+    }
+}
+"#,
+    );
+    let shown = labels(&items);
+    assert!(shown.contains(&"LIMIT"), "{shown:?}");
+    for absent in [
+        "local", "counter", "field", "count", "f", "equals", "hashCode", "toString", "getClass",
+        "this", "new", "null", "super", "switch",
+    ] {
+        assert!(!shown.contains(&absent), "{absent}: {shown:?}");
+    }
+}
+
+/// `Class<? extends X>` 元素：作用域里 `X` 和它的子类写成 `.class` 字面量，排在类型名前面。
+#[test]
+fn annotation_class_values_offer_subclass_literals() {
+    let decl = "@interface Tx { Class<? extends Throwable>[] rollbackFor() default {}; }\nclass BizException extends RuntimeException {}\nclass Plain {}\n";
+    let items = complete(&format!(
+        "{decl}class Main {{\n    @Tx(rollbackFor = $0)\n    void f() {{}}\n}}\n"
+    ));
+    let shown = labels(&items);
+    // 同包的子类（项目自己的异常）排在最前
+    assert_eq!(shown[0], "BizException.class", "{shown:?}");
+    for literal in [
+        "BizException.class",
+        "RuntimeException.class",
+        "Throwable.class",
+    ] {
+        assert!(shown.contains(&literal), "{literal}: {shown:?}");
+    }
+    assert!(!shown.contains(&"Plain.class"), "{shown:?}");
+    assert!(!shown.iter().any(|l| l.starts_with("forName")), "{shown:?}");
+
+    let items = complete(&format!(
+        "{decl}class Main {{\n    @Tx(rollbackFor = Biz$0)\n    void f() {{}}\n}}\n"
+    ));
+    assert_eq!(items[0].label, "BizException.class", "{:?}", labels(&items));
+    assert_eq!(items[0].insert_text, "BizException.class");
+}
+
+/// 元素的类型是注解（`@Caching(evict = |)`）：给出 `@CacheEvict`。
+#[test]
+fn annotation_values_offer_nested_annotation() {
+    let items = complete(
+        r#"
+@interface Evict { String value() default ""; }
+@interface Caching { Evict[] evict() default {}; }
+class Main {
+    @Caching(evict = $0)
+    void f() {}
+}
+"#,
+    );
+    let first = &items[0];
+    assert_eq!(first.label, "@Evict", "{:?}", labels(&items));
+    assert_eq!(first.insert_text, "@Evict");
+}
+
+/// boolean 元素的值：`true` / `false` 排在最前面。
+#[test]
+fn annotation_boolean_values_come_first() {
+    let items = complete(
+        r#"
+@interface Tx { boolean readOnly() default false; }
+class Main {
+    static final int LIMIT = 3;
+    @Tx(readOnly = $0)
+    void f() {}
+}
+"#,
+    );
+    let mut first: Vec<&str> = labels(&items)[..2].to_vec();
+    first.sort();
+    assert_eq!(first, ["false", "true"], "{:?}", labels(&items));
+}
+
+/// `Prop.|` 在注解值里：只有常量和 `class`，没有 `valueOf`、`values`、`this` 和后缀模板。
+#[test]
+fn annotation_value_member_access_offers_only_constants() {
+    let items = complete(
+        r#"
+enum Prop { REQUIRED, NEVER }
+@interface Tx { Prop propagation() default Prop.REQUIRED; }
+class Main {
+    @Tx(propagation = Prop.$0)
+    void f() {}
+}
+"#,
+    );
+    let shown = labels(&items);
+    assert!(
+        shown.contains(&"REQUIRED") && shown.contains(&"NEVER"),
+        "{shown:?}"
+    );
+    for absent in ["valueOf", "values", "this", "ordinal", "name"] {
+        assert!(!shown.contains(&absent), "{absent}: {shown:?}");
+    }
+    assert!(
+        items.iter().all(|i| i.kind != CompletionItemKind::Snippet),
+        "{shown:?}"
+    );
+}
+
+/// 元素名带上元素的类型；boolean 元素直接给出 `= true` 和 `= false` 两项；弃用的元素排在后面。
+#[test]
+fn annotation_element_names_show_type_and_boolean_values() {
+    let items = complete(
+        r#"
+@interface Tx {
+    boolean readOnly() default false;
+    @Deprecated String label() default "";
+    int timeout() default -1;
+}
+class Main {
+    @Tx($0)
+    void f() {}
+}
+"#,
+    );
+    let shown = labels(&items);
+    assert!(
+        shown.contains(&"readOnly = true") && shown.contains(&"readOnly = false"),
+        "{shown:?}"
+    );
+    assert_eq!(
+        find(&items, "readOnly = true").insert_text,
+        "readOnly = true"
+    );
+    assert_eq!(find(&items, "timeout").detail.as_deref(), Some("int"));
+    let label = shown.iter().position(|l| *l == "label").expect("label");
+    let timeout = shown.iter().position(|l| *l == "timeout").expect("timeout");
+    assert!(timeout < label, "{shown:?}");
 }
 
 #[test]

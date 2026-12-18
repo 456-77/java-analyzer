@@ -15,7 +15,7 @@ use syntax::TextRange;
 use crate::context::{CompletionContext, ContextKind, Following, SupertypeKind, TypeLocation};
 
 /// 补全位置所在文件的包名（斜杠形式，默认包为空串）。
-fn file_package(ctx: &CompletionContext<'_>) -> String {
+pub(crate) fn file_package(ctx: &CompletionContext<'_>) -> String {
     <syntax::ast::CompilationUnit as syntax::ast::AstNode>::cast(ctx.original_root.clone())
         .and_then(|cu| cu.package())
         .and_then(|p| p.name())

@@ -252,6 +252,9 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) initializer_class: Option<ClassId>,
     /// 改写已有注解 `@Foo|(a = 1)` 的名字时，参数里用到的元素名
     pub(crate) annotation_elements: Option<Vec<SmolStr>>,
+    /// 光标在注解元素的值里（`@Foo(name = |)`、`@Foo(|)`、`@Foo(x = {A, |})`、`@Foo(x = Bar.|)`）：
+    /// 这里只能写常量、类字面量、枚举常量和注解（JLS 9.7.1）
+    pub(crate) annotation_value: bool,
     /// `@Foo|` 所在的位置（被注解的是什么），用来按 `@Target` 筛选注解
     pub(crate) annotation_site: Option<AnnotationSite>,
     /// 假树里光标外层各个 lambda 的形参名（由内到外）
@@ -471,6 +474,7 @@ impl<'a> CompletionContext<'a> {
             declared_name: None,
             initializer_class: None,
             annotation_elements: None,
+            annotation_value: false,
             annotation_site: None,
             lambda_params: Vec::new(),
             usage,
@@ -546,6 +550,7 @@ impl<'a> CompletionContext<'a> {
             ctx.kind = ContextKind::DeclHeader { keywords };
             return Some(ctx);
         }
+        ctx.annotation_value = in_annotation_value(&fake_token);
         ctx.kind = ctx.classify(&fake_token)?;
         Some(ctx)
     }
@@ -1809,6 +1814,28 @@ fn decl_header_keywords(root: &SyntaxNode, start: TextSize) -> Option<Vec<&'stat
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// 光标是否在注解参数的值里，而不是参数名上（`@Foo(na|me = 1)`）。值里套着的注解
+/// （`@Caching(evict = @Evict(|))`）按最里层的参数算。
+fn in_annotation_value(token: &SyntaxToken) -> bool {
+    let Some(arg) = token
+        .parent_ancestors()
+        .take_while(|n| {
+            !matches!(
+                n.kind(),
+                SyntaxKind::BLOCK | SyntaxKind::CLASS_BODY | SyntaxKind::LAMBDA_EXPR
+            )
+        })
+        .find_map(ast::AnnotationArg::cast)
+    else {
+        return false;
+    };
+    !arg.name_ref().is_some_and(|name| {
+        name.syntax()
+            .text_range()
+            .contains_range(token.text_range())
+    })
 }
 
 #[cfg(test)]
