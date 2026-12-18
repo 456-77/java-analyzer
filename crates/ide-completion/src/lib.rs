@@ -166,13 +166,22 @@ pub fn completions(
             switch_scrutinee,
         } => {
             prefix_dependent = true;
+            // 枚举的 `case` 标签只能写常量（Java 21 起还能写 `case null`）
+            if let Some(scrutinee) = switch_scrutinee {
+                if completions::enum_case_constants(&mut acc, &ctx, scrutinee) {
+                    if !ctx.level_below(21) {
+                        acc.add_keyword(&ctx, "null");
+                    }
+                    return finish(&ctx, acc.items, config, true);
+                }
+            }
             if switch_scrutinee.is_none() {
                 smart::lambda_for_expected(&mut acc, &ctx);
                 smart::anonymous_for_expected(&mut acc, &ctx);
                 smart::constants_of_expected(&mut acc, &ctx);
                 smart::class_literals_of_expected(&mut acc, &ctx);
             }
-            let scope = completions::complete_expr(&mut acc, &ctx, switch_scrutinee.as_ref());
+            let scope = completions::complete_expr(&mut acc, &ctx);
             if switch_scrutinee.is_none() {
                 chain::chain_expr(&mut acc, &ctx, &scope);
             }
@@ -193,7 +202,7 @@ pub fn completions(
                 prefix_dependent = true;
                 smart::constants_of_expected(&mut acc, &ctx);
                 smart::class_literals_of_expected(&mut acc, &ctx);
-                completions::complete_expr(&mut acc, &ctx, None);
+                completions::complete_expr(&mut acc, &ctx);
                 extras::expr_keywords(&mut acc, &ctx, false);
             }
         }
@@ -245,7 +254,16 @@ pub fn completions(
         acc.add_keyword(&ctx, "instanceof");
     }
 
-    let mut items = acc.items;
+    finish(&ctx, acc.items, config, prefix_dependent)
+}
+
+/// 按相关度排序并截断。
+fn finish(
+    ctx: &CompletionContext<'_>,
+    mut items: Vec<CompletionItem>,
+    config: &CompletionConfig,
+    prefix_dependent: bool,
+) -> CompletionList {
     // 类型位置上，类型按它在本文件里被写成类型的次数排序（只当静态调用限定符用的类，
     // 比如 `Math.max(...)` 里的 `Math`，在声明的类型位置上很少出现）
     let type_usage = match &ctx.kind {
@@ -253,7 +271,7 @@ pub fn completions(
             qualifier,
             location,
         } if qualifier.is_empty() && *location != TypeLocation::Annotation => {
-            Some(type_position_usage(&ctx))
+            Some(type_position_usage(ctx))
         }
         _ => None,
     };

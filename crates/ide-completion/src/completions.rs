@@ -434,11 +434,20 @@ fn local_in_scope(root: &SyntaxNode, local: &LocalData, offset: TextSize) -> boo
             None => return false,
         },
     };
-    name_node
+    let Some(scope) = name_node
         .ancestors()
         .skip(1)
         .find(|n| SCOPE_KINDS.contains(&n.kind()))
-        .is_some_and(|scope| scope.text_range().contains_inclusive(offset))
+    else {
+        return false;
+    };
+    // `for (T x : expr) body`：`x` 的作用域只有循环体，`expr` 里还不能用它
+    if let Some(foreach) = ast::ForeachStmt::cast(scope.clone()) {
+        return foreach
+            .body()
+            .is_some_and(|body| body.syntax().text_range().contains_inclusive(offset));
+    }
+    scope.text_range().contains_inclusive(offset)
 }
 
 /// 光标处可见的局部符号；内层的同名声明遮蔽外层的。
@@ -1040,31 +1049,37 @@ pub(crate) struct ExprScope {
     pub(crate) floor: i32,
 }
 
-/// 表达式 / 语句开头：局部符号、当前类及外层类的成员、静态 import、类型。
-pub(crate) fn complete_expr(
+/// 枚举的 `case` 标签：只能写它的常量。不是枚举时返回 `false`，由调用方照常给表达式候选。
+pub(crate) fn enum_case_constants(
     acc: &mut Completions,
     ctx: &CompletionContext<'_>,
-    switch_scrutinee: Option<&Ty>,
-) -> ExprScope {
+    scrutinee: &Ty,
+) -> bool {
     let db = ctx.db;
-
-    // `case` 标签里优先给出枚举常量
-    if let Some(class) = switch_scrutinee.and_then(|ty| ty.as_class()) {
-        if class_data(db, class).is_some_and(|d| d.kind == hir::ClassKind::Enum) {
-            for field in all_fields(db, &Ty::class(class)) {
-                let is_constant = class_data(db, field.id.class)
-                    .and_then(|d| {
-                        d.fields
-                            .get(field.id.idx as usize)
-                            .map(|f| f.is_enum_constant())
-                    })
-                    .unwrap_or(false);
-                if is_constant {
-                    acc.add_field(ctx, &field, score::ENUM_CASE);
-                }
-            }
+    let Some(class) = scrutinee.as_class() else {
+        return false;
+    };
+    if !class_data(db, class).is_some_and(|d| d.kind == hir::ClassKind::Enum) {
+        return false;
+    }
+    for field in all_fields(db, &Ty::class(class)) {
+        let is_constant = class_data(db, field.id.class)
+            .and_then(|d| {
+                d.fields
+                    .get(field.id.idx as usize)
+                    .map(|f| f.is_enum_constant())
+            })
+            .unwrap_or(false);
+        if is_constant {
+            acc.add_field(ctx, &field, score::ENUM_CASE);
         }
     }
+    true
+}
+
+/// 表达式 / 语句开头：局部符号、当前类及外层类的成员、静态 import、类型。
+pub(crate) fn complete_expr(acc: &mut Completions, ctx: &CompletionContext<'_>) -> ExprScope {
+    let db = ctx.db;
 
     // `T x = |`：正在声明的变量自己还不能用
     let declaring = ctx

@@ -837,6 +837,87 @@ class Main {
     assert!(labels(&items).contains(&"RED"));
 }
 
+/// 枚举的 `case` 标签只能写它的常量：局部变量、字段、方法、类型和 `new`/`this` 都不给。
+#[test]
+fn enum_switch_case_offers_only_constants() {
+    let items = complete(
+        r#"
+enum Color { RED, GREEN }
+class Main {
+    static final int LIMIT = 3;
+    String field;
+    void f(Color c, int n) {
+        switch (c) {
+            case $0
+        }
+    }
+}
+"#,
+    );
+    let labels = labels(&items);
+    assert!(
+        labels.contains(&"RED") && labels.contains(&"GREEN"),
+        "{labels:?}"
+    );
+    for absent in ["c", "n", "LIMIT", "field", "f", "Main", "new", "this"] {
+        assert!(!labels.contains(&absent), "{absent}: {labels:?}");
+    }
+}
+
+/// 枚举以外的 `case` 照常给表达式候选（常量、字符串……）。
+#[test]
+fn int_switch_case_keeps_expression_candidates() {
+    let items = complete(
+        r#"
+class Main {
+    static final int LIMIT = 3;
+    void f(int n) {
+        switch (n) {
+            case $0
+        }
+    }
+}
+"#,
+    );
+    assert!(labels(&items).contains(&"LIMIT"), "{:?}", labels(&items));
+}
+
+/// `for (T x : |)`：循环变量的作用域只有循环体，冒号右边还不能用它。
+#[test]
+fn foreach_variable_not_visible_in_iterable() {
+    let items = complete(
+        r#"
+import java.util.List;
+class Main {
+    void f(List<String> names) {
+        for (String n : $0) {}
+    }
+}
+"#,
+    );
+    let labels = labels(&items);
+    assert!(labels.contains(&"names"), "{labels:?}");
+    assert!(!labels.contains(&"n"), "{labels:?}");
+}
+
+/// 循环体里循环变量照常可见。
+#[test]
+fn foreach_variable_visible_in_body() {
+    let items = complete(
+        r#"
+import java.util.List;
+class Main {
+    void f(List<String> names) {
+        for (String n : names) {
+            $0
+        }
+    }
+}
+"#,
+    );
+    assert!(labels(&items).contains(&"n"), "{:?}", labels(&items));
+}
+
 #[test]
 fn no_completion_in_comments_and_strings() {
     assert!(complete("class Main { // foo$0\n}").is_empty());
