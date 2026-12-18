@@ -1,10 +1,10 @@
 //! 按期望类型给出的候选：`new` 之后期望类型的实现类、函数式接口位置的 lambda、
 //! 期望某个类时它自己的常量（枚举常量、`BigDecimal.ZERO`）和静态工厂方法（`Duration.ofSeconds(…)`），
-//! 以及声明的变量名。
+//! 期望 `Class<T>` 时的类字面量 `T.class`，以及声明的变量名。
 
 use hir::{
     all_fields, class_data, is_assignable, lookup_class, method_sig, ClassId, ClassKind, MethodId,
-    Subst, Ty,
+    Subst, Ty, Wildcard,
 };
 use ide_db::{
     imports::importable_name, imports::insert_import, render::method_params, SymbolKind, TextEdit,
@@ -13,7 +13,7 @@ use smol_str::SmolStr;
 use syntax::SyntaxKind;
 
 use crate::{
-    context::{CompletionContext, TypeLocation},
+    context::{is_class_class, CompletionContext, ContextKind, TypeLocation},
     item::{score, CompletionItemKind, Completions},
 };
 
@@ -263,6 +263,29 @@ fn add_lambda(
     true
 }
 
+/// 类在光标处的写法：作用域里能直接用简单名就用简单名，没导入时带 import 编辑
+/// （关了自动导入就写全名）；简单名被别的类占用时写全名。
+fn class_qualifier(
+    ctx: &CompletionContext<'_>,
+    class: ClassId,
+    name: &str,
+) -> Option<(String, Option<TextEdit>)> {
+    let db = ctx.db;
+    match hir::resolve_simple_type(db, &ctx.scope, name) {
+        Some(hir::TypeNs::Class(found)) if found == class => Some((name.to_owned(), None)),
+        Some(_) => Some((importable_name(db, class)?, None)),
+        None => {
+            let q = importable_name(db, class)?;
+            if ctx.config.auto_import {
+                let import = insert_import(db, ctx.file, &q);
+                Some((name.to_owned(), Some(import)))
+            } else {
+                Some((q, None))
+            }
+        }
+    }
+}
+
 /// 期望类型是某个类时，它自己的静态常量（`TimeUnit.SECONDS`、`BigDecimal.ZERO`）
 /// 和返回该类型的静态工厂方法（`Duration.ofSeconds(…)`、`List.of(…)`）。
 pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionContext<'_>) {
@@ -286,24 +309,8 @@ pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionConte
     }
     let is_enum = data.kind == ClassKind::Enum;
     let class_ty = Ty::class(class);
-    let mut import = None;
-    let qualifier = match hir::resolve_simple_type(db, &ctx.scope, &data.name) {
-        Some(hir::TypeNs::Class(found)) if found == class => data.name.to_string(),
-        Some(_) => match importable_name(db, class) {
-            Some(q) => q,
-            None => return,
-        },
-        None => {
-            let Some(q) = importable_name(db, class) else {
-                return;
-            };
-            if ctx.config.auto_import {
-                import = Some(insert_import(db, ctx.file, &q));
-                data.name.to_string()
-            } else {
-                q
-            }
-        }
+    let Some((qualifier, import)) = class_qualifier(ctx, class, &data.name) else {
+        return;
     };
     let mut added = 0;
     for field in all_fields(db, &class_ty) {
@@ -361,6 +368,127 @@ pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionConte
         added += 1;
     }
     static_factories(acc, ctx, expected_ty, class, &qualifier, &import);
+}
+
+/// 期望类型是 `Class<T>`（`T` 已知）时，给出类字面量 `T.class`。
+///
+/// `Class<? extends T>` / `Class<? super T>` 也给 `T.class`；原始 `Class`、`Class<?>`、类型变量
+/// 和带类型实参的 `T`（`List.class` 的类型是 `Class<List>`，赋不给 `Class<List<String>>`）不给。
+/// 包装类另给基本类型的字面量（`int.class` 的类型是 `Class<Integer>`，JLS 15.8.2）。
+pub(crate) fn class_literals_of_expected(acc: &mut Completions, ctx: &CompletionContext<'_>) {
+    let db = ctx.db;
+    // 重载调用在这个位置有几个形参类型就各给一项
+    let expected = if ctx.overload_expected_tys.is_empty() {
+        ctx.expected_ty.as_slice()
+    } else {
+        &ctx.overload_expected_tys
+    };
+    let mut seen: Vec<&Ty> = Vec::new();
+    for ty in expected {
+        let Some(target) = class_literal_target(db, ty) else {
+            continue;
+        };
+        if seen.contains(&target) {
+            continue;
+        }
+        add_class_literals(acc, ctx, target, seen.len() as i32);
+        seen.push(target);
+    }
+}
+
+/// `Class<T>` 里能写成字面量的 `T`。
+fn class_literal_target<'a>(db: &dyn base_db::Db, ty: &'a Ty) -> Option<&'a Ty> {
+    let Ty::Class(class, args) = ty else {
+        return None;
+    };
+    let [arg] = &**args else {
+        return None;
+    };
+    if !is_class_class(db, *class) {
+        return None;
+    }
+    let target = match arg {
+        Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => &**bound,
+        other => other,
+    };
+    fn writable(ty: &Ty) -> bool {
+        match ty {
+            Ty::Class(_, args) => args.is_empty(),
+            Ty::Array(element) => matches!(**element, Ty::Primitive(_)) || writable(element),
+            _ => false,
+        }
+    }
+    writable(target).then_some(target)
+}
+
+fn add_class_literals(acc: &mut Completions, ctx: &CompletionContext<'_>, target: &Ty, rank: i32) {
+    let db = ctx.db;
+    let mut element = target;
+    let mut suffix = String::new();
+    while let Ty::Array(inner) = element {
+        suffix.push_str("[]");
+        element = inner;
+    }
+    let (name, kind, class) = match element {
+        Ty::Class(class, _) => {
+            let Some(data) = class_data(db, *class) else {
+                return;
+            };
+            (
+                data.name.to_string(),
+                SymbolKind::of_class(data.kind),
+                Some(*class),
+            )
+        }
+        Ty::Primitive(p) => (p.name().to_owned(), SymbolKind::Class, None),
+        _ => return,
+    };
+    // 前缀对不上的先丢掉，不为它们去解析导入
+    let primitive = element
+        .unboxed(db)
+        .filter(|p| suffix.is_empty() && class.is_some() && Completions::matches(ctx, p.name()));
+    let named = Completions::matches(ctx, &name);
+    if !named && primitive.is_none() {
+        return;
+    }
+    let mut score = score::LOCAL + score::EXPECTED_TYPE + score::EXACT_TYPE + 1 - rank;
+    // 注解参数位置上元素名排在最前面，字面量不抢它的位置。再留出使用频率给类型加的最多 10 分
+    // （`apply_usage_frequency` 的 `MAX_TYPE_BONUS`）
+    if matches!(ctx.kind, ContextKind::AnnotationArg { .. }) {
+        score = score.min(score::ANNOTATION_ELEMENT - 11);
+    }
+    let detail = format!("Class<{}>", target.display(db));
+    let mut add = |lookup: &str, qualifier: &str, import: Option<TextEdit>, score: i32| {
+        let text = format!("{qualifier}{suffix}.class");
+        let exact_prefix = !ctx.prefix.is_empty() && lookup.starts_with(&ctx.prefix);
+        acc.add(crate::item::CompletionItem {
+            label: text.clone(),
+            kind: CompletionItemKind::Symbol(kind),
+            label_detail: None,
+            detail: Some(detail.clone()),
+            lookup: lookup.to_owned(),
+            insert_text: text,
+            is_snippet: false,
+            source_range: ctx.source_range,
+            additional_edits: import.into_iter().collect(),
+            deprecated: false,
+            score: score + if exact_prefix { score::EXACT_PREFIX } else { 0 },
+            resolve: None,
+        });
+    };
+    if named {
+        match class {
+            Some(class) => {
+                if let Some((qualifier, import)) = class_qualifier(ctx, class, &name) {
+                    add(&name, &qualifier, import, score);
+                }
+            }
+            None => add(&name, &name, None, score),
+        }
+    }
+    if let Some(primitive) = primitive {
+        add(primitive.name(), primitive.name(), None, score - 3);
+    }
 }
 
 /// 期望类型自己声明的、返回值可赋给期望类型的公开静态方法。同名重载只给形参最少的一个，

@@ -6,8 +6,8 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    class_data, is_assignable, method_sig, resolve_type_path, BodyId, ClassId, Modifiers,
-    Semantics, Ty, TypeNs, TypeScope,
+    class_data, is_assignable, method_sig, resolve_type_path, BodyId, ClassId, GenericOwner,
+    Modifiers, Semantics, Ty, TypeNs, TypeParamId, TypeScope, Wildcard,
 };
 use ide_db::annotations::{annotation_site, AnnotationSite};
 use ide_db::SymbolKind;
@@ -264,6 +264,40 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) prev_token: Option<SyntaxKind>,
     /// 假树里占位符后面是否补了一个分号
     pub(crate) fake_terminator: bool,
+}
+
+pub(crate) fn is_class_class(db: &dyn base_db::Db, class: ClassId) -> bool {
+    &*class.binary_name(db) == "java/lang/Class"
+}
+
+/// 在 `pattern` 里找类型变量 `var` 出现的位置，取 `actual` 在同一位置的具体类型；
+/// `? extends T` / `? super T` 取 `T`（javac 也把变量推断成这个界），`?` 和推断不出来的类型不算。
+fn bind_type_param(
+    db: &dyn base_db::Db,
+    pattern: &Ty,
+    actual: &Ty,
+    var: TypeParamId,
+) -> Option<Ty> {
+    match (pattern, actual) {
+        (Ty::TypeParam(p), ty) if *p == var => {
+            let ty = match ty {
+                Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => &**bound,
+                other => other,
+            };
+            (!ty.is_wildcard() && !ty.contains_unknown()).then(|| ty.clone())
+        }
+        // 同名类可能有两份副本（别的模块里看到的同一个类），按名字比
+        (Ty::Class(a, pattern_args), Ty::Class(b, actual_args))
+            if a == b || a.binary_name(db) == b.binary_name(db) =>
+        {
+            pattern_args
+                .iter()
+                .zip(actual_args.iter())
+                .find_map(|(p, a)| bind_type_param(db, p, a, var))
+        }
+        (Ty::Array(p), Ty::Array(a)) => bind_type_param(db, p, a, var),
+        _ => None,
+    }
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -1057,19 +1091,68 @@ impl<'a> CompletionContext<'a> {
                     .or_else(|| info.candidates.first());
                 let method = info.chosen.or_else(|| candidate.map(|c| c.id))?;
                 let sig = method_sig(self.db, method);
-                let params = match candidate.filter(|c| c.id == method) {
+                let chosen = candidate.filter(|c| c.id == method);
+                let params = match chosen {
                     Some(c) => c.param_tys(self.db),
                     None => sig.params.clone(),
                 };
                 let last = params.len().checked_sub(1)?;
-                match params.get(idx.min(last))? {
+                let param = match params.get(idx.min(last))? {
                     Ty::Array(element) if sig.varargs && idx >= last => (**element).clone(),
                     other => other.clone(),
+                };
+                match chosen {
+                    Some(c) => self.bind_class_arg(&parent, c, param),
+                    None => param,
                 }
             }
             _ => return None,
         };
         (!ty.is_unknown() && ty != Ty::Void).then_some(ty)
+    }
+
+    /// 形参是 `Class<E>`、`E` 是被调方法自己的类型变量时，用调用所处位置的期望类型定下 `E`
+    /// （`EnumSet<Level> s = EnumSet.noneOf(|)` 的形参是 `Class<Level>`）。定不下来时原样返回。
+    fn bind_class_arg(
+        &self,
+        arg_list: &SyntaxNode,
+        candidate: &hir::MethodCandidate,
+        param: Ty,
+    ) -> Ty {
+        let Ty::Class(class, args) = &param else {
+            return param;
+        };
+        let [Ty::TypeParam(var)] = &**args else {
+            return param;
+        };
+        if var.owner != GenericOwner::Method(candidate.id) || !is_class_class(self.db, *class) {
+            return param;
+        }
+        let ret = candidate.ret_ty(self.db);
+        let bound = arg_list
+            .parent()
+            .and_then(|call| self.expected_type_of(&call))
+            .and_then(|target| match ret {
+                // 返回值就是 `E` 本身（`<A> A find(Class<A>)`）：目标类型直接就是 `E`
+                Ty::TypeParam(p) if p == *var => {
+                    // 目标是 `Object` 时什么类型都行，不给 `Object.class`
+                    let target = target.boxed(self.db);
+                    let usable = !target.is_wildcard()
+                        && !target.contains_unknown()
+                        && target
+                            .as_class()
+                            .is_some_and(|c| &*c.binary_name(self.db) != "java/lang/Object");
+                    usable.then_some(target)
+                }
+                _ => {
+                    let sup = hir::find_super(self.db, &ret, target.as_class()?)?;
+                    bind_type_param(self.db, &sup, &target, *var)
+                }
+            });
+        match bound {
+            Some(ty) => Ty::class_with_args(*class, vec![ty]),
+            None => param,
+        }
     }
 
     /// 实参位置上，重载的各个候选在这个位置的形参类型。
@@ -1144,6 +1227,7 @@ impl<'a> CompletionContext<'a> {
                 continue;
             }
             if let Some(ty) = param_at(idx).filter(|ty| !ty.is_unknown()) {
+                let ty = self.bind_class_arg(&parent, candidate, ty);
                 if !tys.contains(&ty) {
                     tys.push(ty);
                 }
