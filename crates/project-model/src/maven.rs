@@ -317,7 +317,8 @@ fn build_helper_sources(plugin: &XmlNode) -> (Vec<String>, Vec<String>) {
         };
         let entries: Vec<String> = sources
             .children_named("source")
-            .filter_map(|s| (!s.text.is_empty()).then(|| s.text.clone()))
+            .filter(|s| !s.text.is_empty())
+            .map(|s| s.text.clone())
             .collect();
         if add_main {
             main.extend(entries.iter().cloned());
