@@ -216,6 +216,60 @@ pub(crate) fn lambda_for_expected(acc: &mut Completions, ctx: &CompletionContext
     }
 }
 
+/// 方法引用的候选方法能实现期望的函数式接口时的加分：形参个数对得上、函数式接口的
+/// 参数能传给它、返回值能当作接口方法的返回值。`Type::实例方法` 的第一个参数是接收者。
+/// 参数类型完全一致的（`forEach(System.out::|)` 里的 `println(String)`）再多加一点。
+pub(crate) fn method_ref_fit(
+    ctx: &CompletionContext<'_>,
+    method: &hir::MethodCandidate,
+    is_static: bool,
+    type_receiver: bool,
+) -> i32 {
+    let db = ctx.db;
+    // `expr::m` 只能引用实例方法
+    if is_static && !type_receiver {
+        return 0;
+    }
+    let targets = &ctx.method_ref_targets;
+    let mut best = 0;
+    for target in targets {
+        let Some(sam) = hir::functional_method(db, target) else {
+            continue;
+        };
+        let sam_params: Vec<Ty> = sam
+            .param_tys(db)
+            .iter()
+            .map(|ty| ty.wildcard_bound(db))
+            .collect();
+        let args = if type_receiver && !is_static {
+            match sam_params.split_first() {
+                Some((_, rest)) => rest,
+                None => continue,
+            }
+        } else {
+            &sam_params[..]
+        };
+        let params = method.param_tys(db);
+        if params.len() != args.len()
+            || !args
+                .iter()
+                .zip(&params)
+                .all(|(arg, param)| hir::is_assignable(db, arg, param))
+        {
+            continue;
+        }
+        let sam_ret = sam.ret_ty(db);
+        if sam_ret != Ty::Void
+            && !hir::is_assignable(db, &method.ret_ty(db), &sam_ret.wildcard_bound(db))
+        {
+            continue;
+        }
+        let exact = args.iter().zip(&params).all(|(arg, param)| arg == param);
+        best = best.max(score::EXPECTED_TYPE + if exact { score::EXACT_TYPE } else { 0 });
+    }
+    best
+}
+
 /// 给 `expected` 加一个 lambda 片段，不是函数式接口时返回 `false`。`rank` 越大排得越后。
 fn add_lambda(
     acc: &mut Completions,

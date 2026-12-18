@@ -287,6 +287,8 @@ pub(crate) struct Completions {
     seen_classes: FxHashSet<ClassId>,
     /// 链式候选被截断：前缀变长后会有别的链冒出来，客户端要重新请求
     pub(crate) chains_capped: bool,
+    /// 正在给 `Type::` 补方法引用：实例方法的第一个参数是接收者（JLS 15.13.1）
+    pub(crate) type_method_ref: bool,
 }
 
 impl Completions {
@@ -537,6 +539,12 @@ impl Completions {
             }
             _ => 0,
         };
+        // 方法引用：有一个重载能当作目标函数式接口的实现时排在前面
+        let fits_target = if name_only {
+            crate::smart::method_ref_fit(ctx, method, m.flags.is_static(), self.type_method_ref)
+        } else {
+            0
+        };
         let mut item = Self::base(
             ctx,
             m.name.as_str(),
@@ -544,6 +552,7 @@ impl Completions {
             base_score
                 + bonus
                 + arity
+                + fits_target
                 + if name_only {
                     0
                 } else {

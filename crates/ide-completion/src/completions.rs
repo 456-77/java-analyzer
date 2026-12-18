@@ -158,6 +158,7 @@ fn static_members(
         method_ref,
     );
     if method_ref {
+        acc.type_method_ref = true;
         // `Foo::bar` 也可以引用实例方法
         members_of(
             acc,
@@ -395,6 +396,7 @@ pub(crate) fn complete_type_method_ref(
     ty: &ast::Type,
 ) {
     let ty = ctx.sema.resolve_type(ctx.file, ty);
+    acc.type_method_ref = true;
     match &ty {
         Ty::Array(_) => {}
         _ => members_of(acc, ctx, &ty, MemberFilter::Instance, true, true),

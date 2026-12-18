@@ -235,6 +235,8 @@ pub(crate) struct CompletionContext<'a> {
     /// 实参位置上重载方法 / 构造器各自在这个位置的形参类型（按已写的实参和个数筛过、去重）；
     /// 只有调用有多个候选时才有值，此时 `expected_ty` 只是其中之一的猜测
     pub(crate) overload_expected_tys: Vec<Ty>,
+    /// 光标在方法引用 `x::|` 里时，这个方法引用可能的目标函数式接口（调用有多个重载时可能有几个）
+    pub(crate) method_ref_targets: Vec<Ty>,
     pub(crate) in_static_context: bool,
     /// `new` 前面已经写了创建外层实例的表达式（`outer.new Inner()`）
     pub(crate) new_qualifier: bool,
@@ -467,6 +469,7 @@ impl<'a> CompletionContext<'a> {
             body,
             expected_ty: None,
             overload_expected_tys: Vec::new(),
+            method_ref_targets: Vec::new(),
             in_static_context,
             new_qualifier: false,
             followed_by_paren,
@@ -706,6 +709,11 @@ impl<'a> CompletionContext<'a> {
             }
             SyntaxKind::METHOD_REF => {
                 let method_ref = ast::MethodRef::cast(parent.clone())?;
+                self.method_ref_targets = self
+                    .expected_type_of(&parent)
+                    .into_iter()
+                    .chain(self.overloaded_arg_tys(&parent))
+                    .collect();
                 if let Some(receiver) = method_ref.receiver_expr() {
                     Some(self.dot_context(&parent, receiver, true))
                 } else {

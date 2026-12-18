@@ -4794,3 +4794,73 @@ class Main {
     );
     find(&items, "SunChannel");
 }
+
+const METHOD_REF_MODEL: &str = r#"
+interface Sink<T> { void accept(T value); }
+interface Mapper<A, B> { B apply(A value); }
+class Printer {
+    void print(boolean b) {}
+    void print(int i) {}
+    void print(String s) {}
+    void println() {}
+    void println(String s) {}
+    void flush() {}
+    static int parse(String s) { return 0; }
+    int size() { return 0; }
+    String name() { return ""; }
+}
+class Box {
+    static void each(Sink<String> sink) {}
+    static void map(Mapper<Printer, String> mapper) {}
+}
+"#;
+
+/// 方法引用只写方法名：同名的重载只列一条，不带形参表。
+#[test]
+fn method_ref_lists_each_name_once() {
+    let items = complete(&format!(
+        "{METHOD_REF_MODEL}class Main {{\n    void f(Printer out) {{\n        Box.each(out::$0);\n    }}\n}}\n"
+    ));
+    let prints: Vec<&CompletionItem> = items.iter().filter(|i| i.label == "print").collect();
+    assert_eq!(prints.len(), 1, "{:?}", labels(&items));
+    assert_eq!(prints[0].label_detail, None);
+    assert_eq!(prints[0].insert_text, "print");
+    // 只有一个重载的保留形参表
+    assert_eq!(find(&items, "flush").label_detail.as_deref(), Some("()"));
+}
+
+/// 能实现目标函数式接口的方法排在前面：`Sink<String>` 要一个接受 `String` 的方法。
+#[test]
+fn method_ref_ranks_methods_that_fit_the_target() {
+    let items = complete(&format!(
+        "{METHOD_REF_MODEL}class Main {{\n    void f(Printer out) {{\n        Box.each(out::$0);\n    }}\n}}\n"
+    ));
+    let print = find(&items, "print").score;
+    let println = find(&items, "println").score;
+    // `out::parse` 引用不了静态方法，`flush`、`size` 的形参对不上
+    for other in ["flush", "size", "parse"] {
+        let other = find(&items, other).score;
+        assert!(
+            print >= other + crate::item::score::EXPECTED_TYPE
+                && println >= other + crate::item::score::EXPECTED_TYPE,
+            "{:?}",
+            labels(&items)
+        );
+    }
+}
+
+/// `Type::实例方法` 的第一个参数是接收者：`Mapper<Printer, String>` 配 `Printer::name`。
+#[test]
+fn method_ref_on_a_type_treats_the_first_parameter_as_receiver() {
+    let items = complete(&format!(
+        "{METHOD_REF_MODEL}class Main {{\n    void f() {{\n        Box.map(Printer::$0);\n    }}\n}}\n"
+    ));
+    let name = find(&items, "name").score;
+    for other in ["flush", "print", "parse", "size"] {
+        assert!(
+            name > find(&items, other).score,
+            "{other}: {:?}",
+            labels(&items)
+        );
+    }
+}
