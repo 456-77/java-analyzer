@@ -3,7 +3,7 @@
 //! - 显示调用栈时，从类名和 `SourceFile` 属性得到 `pkg/Outer.java`，在源码根和源码包里找。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -11,7 +11,7 @@ use std::{
 };
 
 use base_db::tr;
-use syntax::ast;
+use syntax::ast::{self, AstNode};
 
 /// 读源文件；非 UTF-8 的字节（GBK 等编码的注释、字符串）换成 U+FFFD。这里只用到包名、
 /// 类名和 import，不必按工程的编码解码。
@@ -128,6 +128,116 @@ pub fn relative_source_path(class_name: &str, source_file: Option<&str>) -> Stri
     }
 }
 
+/// VM 里加载的类的一个方法：名字（`<init>`、`main`）和行号表里的行。
+#[derive(Debug, Clone)]
+pub struct LoadedMethod {
+    pub name: String,
+    pub lines: Vec<i32>,
+}
+
+/// 源码里的一个方法或构造器，和预计有字节码的行。
+struct DeclLines {
+    name: String,
+    lines: BTreeSet<i32>,
+}
+
+/// 一行是不是会有字节码的代码：空行、注释、只有括号的行、`else` / `try` 这类开头不算。
+fn is_code_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*')
+    {
+        return false;
+    }
+    let words = line.trim_matches(|c: char| "{}();,".contains(c) || c.is_whitespace());
+    !matches!(words, "" | "else" | "try" | "finally" | "do")
+}
+
+/// 源码里各方法、构造器预计有字节码的行：方法体里的代码行；构造器还有声明所在的行
+/// （隐式的 `super()`），没有返回值的方法和构造器还有右花括号的行（隐式的 `return`）。
+fn decl_lines(text: &str) -> Vec<DeclLines> {
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let line_of = |offset: usize| starts.partition_point(|&s| s <= offset) as i32;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let unit = ast::CompilationUnit::parse(text).tree();
+    let mut decls = Vec::new();
+    for node in unit.syntax().descendants() {
+        let (name, body, returns_nothing, header) =
+            if let Some(method) = ast::MethodDecl::cast(node.clone()) {
+                let void = method
+                    .return_type()
+                    .is_some_and(|ty| ty.syntax().to_string().trim() == "void");
+                (method.name(), method.body(), void, None)
+            } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+                let header = ctor.name().map(|n| n.syntax().text_range().start());
+                (ctor.name(), ctor.body(), true, header)
+            } else {
+                continue;
+            };
+        let (Some(name), Some(body)) = (name, body) else {
+            continue;
+        };
+        let range = body.syntax().text_range();
+        let first = line_of(usize::from(range.start()));
+        let last = line_of(usize::from(range.end()).saturating_sub(1));
+        // 左花括号那一行通常是声明本身；写在一行里的方法体整行都算
+        let mut set: BTreeSet<i32> = if first == last {
+            BTreeSet::from([first])
+        } else {
+            (first + 1..=last)
+                .filter(|&line| {
+                    lines
+                        .get(line as usize - 1)
+                        .is_some_and(|text| is_code_line(text))
+                })
+                .collect()
+        };
+        if returns_nothing {
+            set.insert(last);
+        }
+        if let Some(header) = header {
+            set.insert(line_of(usize::from(header)));
+        }
+        decls.push(DeclLines {
+            name: name.text().to_string(),
+            lines: set,
+        });
+    }
+    decls
+}
+
+/// 源码和 VM 里加载的类对不上的程度，越小越像这个类的源码。`class_name` 是 Java 名字
+/// （`demo.Outer$Inner`）。每个有行号的方法和源码里同名的声明比较：行号表里有、源码那里不是代码
+/// 的行，和源码里是代码、行号表里没有的行，各算一处；源码里没有同名声明时整个方法都算。
+pub fn source_mismatch(text: &str, class_name: &str, methods: &[LoadedMethod]) -> usize {
+    let simple = class_name.rsplit(['.', '$']).next().unwrap_or(class_name);
+    let decls = decl_lines(text);
+    let mut total = 0;
+    for method in methods {
+        if method.lines.is_empty() || method.name == "<clinit>" {
+            continue;
+        }
+        let name = if method.name == "<init>" {
+            // 匿名类（`Outer$1`）的构造器在源码里没有声明
+            if simple.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            simple
+        } else {
+            method.name.as_str()
+        };
+        let loaded: BTreeSet<i32> = method.lines.iter().copied().collect();
+        total += decls
+            .iter()
+            .filter(|decl| decl.name == name)
+            .map(|decl| loaded.symmetric_difference(&decl.lines).count())
+            .min()
+            .unwrap_or(loaded.len());
+    }
+    total
+}
+
 /// 找到的源码。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoundSource {
@@ -216,6 +326,23 @@ impl SourceLocator {
             .or_else(|| self.find_in_archives(relative));
         self.cache.insert(relative.to_owned(), found.clone());
         found
+    }
+
+    /// 源码根和已知源文件里所有这个相对路径的文件（按源码根的顺序，已知文件在最后）。
+    /// 两个工程声明了同名的类时会有多份，见 [`source_mismatch`]。
+    pub fn files(&self, relative: &str) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = Vec::new();
+        let candidates = self
+            .roots
+            .iter()
+            .map(|root| root.join(relative).components().collect::<PathBuf>())
+            .chain(self.known.get(relative).cloned());
+        for path in candidates {
+            if path.is_file() && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        files
     }
 
     fn find_in_archives(&mut self, relative: &str) -> Option<FoundSource> {
@@ -378,6 +505,52 @@ fn entry_names(path: &Path) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loaded(methods: &[(&str, &[i32])]) -> Vec<LoadedMethod> {
+        methods
+            .iter()
+            .map(|(name, lines)| LoadedMethod {
+                name: (*name).to_owned(),
+                lines: lines.to_vec(),
+            })
+            .collect()
+    }
+
+    /// 两个工程里同名的类：按行号表挑出编译成正在运行的字节码的那份
+    #[test]
+    fn mismatch_prefers_the_source_the_class_was_compiled_from() {
+        let world = "package com.example;\n\npublic class DemoMain {\n    public static void main(String[] args) {\n        System.out.println(\"World\");\n    }\n}\n";
+        let hello = "package com.example;\n\npublic class DemoMain {\n    public static void main(String[] args) {\n        System.out.println(\"Hello\");\n        System.out.println(\"World\");\n    }\n}\n";
+        // javac：默认构造器在类声明那一行，`main` 的隐式 return 在右花括号那一行
+        let world_class = loaded(&[("<init>", &[3]), ("main", &[5, 6])]);
+        let hello_class = loaded(&[("<init>", &[3]), ("main", &[5, 6, 7])]);
+        let name = "com.example.DemoMain";
+        assert!(
+            source_mismatch(world, name, &world_class) < source_mismatch(hello, name, &world_class)
+        );
+        assert!(
+            source_mismatch(hello, name, &hello_class) < source_mismatch(world, name, &hello_class)
+        );
+        assert_eq!(source_mismatch(world, name, &world_class), 1);
+        assert_eq!(source_mismatch(hello, name, &hello_class), 1);
+    }
+
+    /// 同一个文件名下的第二个顶层类只在一份源码里声明：按它自己的方法挑
+    #[test]
+    fn mismatch_counts_methods_missing_from_the_source() {
+        let with_shared = "package p;\n\npublic class Helper {\n    static int one() {\n        return 1;\n    }\n}\n\nclass Shared {\n    static int two() {\n        return 2;\n    }\n}\n";
+        let without = "package p;\n\npublic class Helper {\n    static int one() {\n        return 1;\n    }\n}\n";
+        let shared = loaded(&[("<init>", &[9]), ("two", &[11])]);
+        assert_eq!(source_mismatch(with_shared, "p.Shared", &shared), 1);
+        assert_eq!(source_mismatch(without, "p.Shared", &shared), 2);
+        // 构造器：声明那一行算隐式的 `super()`
+        let ctor = "class A {\n    int x;\n    A(int x) {\n        this.x = x;\n    }\n}\n";
+        let a = loaded(&[("<init>", &[3, 4, 5])]);
+        assert_eq!(source_mismatch(ctor, "A", &a), 0);
+        // 匿名类的构造器、静态初始化不参与比较
+        let anon = loaded(&[("<init>", &[3]), ("<clinit>", &[1])]);
+        assert_eq!(source_mismatch(ctor, "A$1", &anon), 0);
+    }
 
     #[test]
     fn classes_of_a_source_file() {

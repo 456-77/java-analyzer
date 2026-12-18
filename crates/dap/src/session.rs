@@ -25,7 +25,9 @@ use crate::{
     },
     launch::{self, AttachArgs, Debuggee, LaunchArgs, StepFilterSettings},
     protocol::{Output, Request},
-    sources::{relative_source_path, FoundSource, SourceLocator},
+    sources::{
+        read_lossy, relative_source_path, source_mismatch, FoundSource, LoadedMethod, SourceLocator,
+    },
 };
 
 /// 等 JDWP 回复的时间。目标 JVM 卡住时请求最多等这么久，不会让编辑器一直挂着
@@ -1365,7 +1367,11 @@ impl Session {
             let class_name = vm.class_name(class).ok()?;
             let source_file = vm.source_file(class).ok().flatten();
             let relative = relative_source_path(&class_name, source_file.as_deref());
-            match self.sources.find(&relative)? {
+            let found = match self.matching_file(vm, class, &class_name, &relative) {
+                Some(path) => FoundSource::File(path),
+                None => self.sources.find(&relative)?,
+            };
+            match found {
                 FoundSource::File(path) => Some(json!({
                     "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
                     "path": path,
@@ -1387,6 +1393,53 @@ impl Session {
         })();
         self.class_sources.insert(class, source.clone());
         source
+    }
+
+    /// 几个源码根里都有这个相对路径（两个工程声明了同名的类）时，挑和 VM 里加载的类的行号表
+    /// 对得上的那份；只有一份、或者分不出来时返回 `None`，按源码根的顺序找。
+    fn matching_file(
+        &self,
+        vm: &Vm,
+        class: u64,
+        class_name: &str,
+        relative: &str,
+    ) -> Option<PathBuf> {
+        let files = self.sources.files(relative);
+        if files.len() < 2 {
+            return None;
+        }
+        let methods: Vec<LoadedMethod> = vm
+            .methods(class)
+            .ok()?
+            .iter()
+            .filter(|m| !m.is_synthetic())
+            .map(|m| LoadedMethod {
+                name: m.name.clone(),
+                lines: vm
+                    .line_table(class, m.id)
+                    .map(|table| table.lines.iter().map(|(_, line)| *line).collect())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        if methods.iter().all(|m| m.lines.is_empty()) {
+            return None;
+        }
+        let scored: Vec<(usize, PathBuf)> = files
+            .into_iter()
+            .map(|path| {
+                let text = read_lossy(&path).unwrap_or_default();
+                (source_mismatch(&text, class_name, &methods), path)
+            })
+            .collect();
+        let best = scored.iter().map(|(score, _)| *score).min()?;
+        // 第一份就是最好的之一时不用改
+        if scored[0].0 == best {
+            return None;
+        }
+        scored
+            .into_iter()
+            .find(|(score, _)| *score == best)
+            .map(|(_, path)| path)
     }
 
     fn source(&mut self, args: &Value) -> anyhow::Result<Value> {

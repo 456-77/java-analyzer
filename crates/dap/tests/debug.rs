@@ -1549,6 +1549,57 @@ public class App {
 }
 "#;
 
+/// 两个工程声明了同一个类（#739）：栈帧的源码按运行的字节码的行号表挑，不按源码根的先后。
+#[test]
+fn frame_source_matches_the_running_copy_of_a_duplicated_class() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("duplicate-class");
+    let world = "package com.example;\n\npublic class DemoMain {\n    public static void main(String[] args) {\n        System.out.println(\"World\");\n    }\n}\n";
+    let hello = "package com.example;\n\npublic class DemoMain {\n    public static void main(String[] args) {\n        System.out.println(\"Hello\");\n        System.out.println(\"World\");\n    }\n}\n";
+    let app = dir.join("app/src/main/java");
+    let docs = dir.join("_docs/test/src/main/java");
+    let app_file = app.join("com/example/DemoMain.java");
+    let docs_file = docs.join("com/example/DemoMain.java");
+    write(&app_file, world);
+    write(&docs_file, hello);
+    let app_out = dir.join("app/target/classes");
+    let docs_out = dir.join("_docs/test/target/classes");
+    javac(&jdk, &app_out, &[&app_file]);
+    javac(&jdk, &docs_out, &[&docs_file]);
+
+    // 运行哪一份，另一份的源码根都排在前面（报告里的布局：在 `app` 的文件里设断点，栈帧却是
+    // `_docs/test` 的文件）
+    for (out, first, second, expected) in [
+        (&app_out, &docs, &app, &app_file),
+        (&docs_out, &app, &docs, &docs_file),
+    ] {
+        let mut client = Client::start();
+        client.request(
+            "launch",
+            json!({
+                "mainClass": "com.example.DemoMain",
+                "projectRoot": dir,
+                "classPaths": [out],
+                "sourcePaths": [first, second],
+                "javaExec": java(&jdk),
+            }),
+        );
+        client.wait_event("initialized");
+        // 两份源码的第 5 行都有代码：断点设在哪份，字节码里都有这一行
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": expected}, "breakpoints": [{"line": 5}]}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        let (_, name, _, path) = client.top_frame(thread);
+        assert_eq!(name, "com.example.DemoMain.main");
+        assert_eq!(Path::new(&path), expected.as_path());
+        client.finish();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 外部 jar 里的类：断点所在的外部源文件直接作为栈帧来源；没有断点的库类从 jar 旁边的
 /// `-sources.jar` 取源码（`sourceReference`）。
 #[test]
