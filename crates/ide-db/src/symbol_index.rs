@@ -94,14 +94,16 @@ impl<T> NameIndex<T> {
     ///
     /// 先顺序扫描掩码，缺任何一个字节就跳过，不必读取名字。剩下的按子序列规则逐个核对。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &T)> {
-        Self::search_many([self], query, limit)
+        Self::search_many([self], query, limit, |_| true)
     }
 
     /// 各组共用同一份查询和候选缓冲区。只排最后留下的结果，不必逐组排序再合并。
+    /// `keep` 在截断之前筛掉不要的条目，免得它们占掉前 `limit` 个名额。
     fn search_many<'a>(
         indexes: impl IntoIterator<Item = &'a Self>,
         query: &str,
         limit: usize,
+        keep: impl Fn(&T) -> bool,
     ) -> Vec<(i32, &'a SmolStr, &'a T)> {
         if query.is_empty() || limit == 0 {
             return Vec::new();
@@ -123,6 +125,9 @@ impl<T> NameIndex<T> {
                     continue;
                 }
                 let (name, item) = &index.entries[i];
+                if !keep(item) {
+                    continue;
+                }
                 if let Some(score) = fuzzy_score(query, name) {
                     res.push((score, name, base + i, item));
                     // 短前缀能命中几万个名字；定期丢掉不可能进入前 limit 的候选。
@@ -172,7 +177,8 @@ pub struct SymbolEntry {
 /// 只保留简单名和类路径摘要下标。命中后再驻留二进制名、分配 ClassId 和构造包名。
 pub struct SymbolIndex {
     class_path: Arc<classfile::ClassPath>,
-    index: NameIndex<u32>,
+    /// 摘要下标和类的种类：种类跟名字放在一起，按种类筛选时不必再去读摘要
+    index: NameIndex<(u32, SymbolKind)>,
 }
 
 impl PartialEq for SymbolIndex {
@@ -191,18 +197,21 @@ impl std::fmt::Debug for SymbolIndex {
     }
 }
 
+fn class_kind(summary: &classfile::ClassSummary) -> SymbolKind {
+    if summary.access & access::ANNOTATION != 0 {
+        SymbolKind::Annotation
+    } else if summary.access & access::INTERFACE != 0 {
+        SymbolKind::Interface
+    } else if summary.access & access::ENUM != 0 {
+        SymbolKind::Enum
+    } else {
+        SymbolKind::Class
+    }
+}
+
 impl SymbolIndex {
-    fn entry(&self, db: &dyn Db, idx: u32) -> SymbolEntry {
+    fn entry(&self, db: &dyn Db, (idx, kind): (u32, SymbolKind)) -> SymbolEntry {
         let summary = &self.class_path.summaries()[idx as usize];
-        let kind = if summary.access & access::ANNOTATION != 0 {
-            SymbolKind::Annotation
-        } else if summary.access & access::INTERFACE != 0 {
-            SymbolKind::Interface
-        } else if summary.access & access::ENUM != 0 {
-            SymbolKind::Enum
-        } else {
-            SymbolKind::Class
-        };
         SymbolEntry {
             def: Definition::Class(ClassId::from_binary_name(db, &summary.name)),
             kind,
@@ -217,10 +226,20 @@ impl SymbolIndex {
         query: &str,
         limit: usize,
     ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
-        self.index
-            .search(query, limit)
+        self.search_kinds(db, query, limit, |_| true)
+    }
+
+    /// 同 [`Self::search`]，只留种类让 `keep` 接受的类（在截断之前筛）。
+    pub fn search_kinds(
+        &self,
+        db: &dyn Db,
+        query: &str,
+        limit: usize,
+        keep: impl Fn(SymbolKind) -> bool,
+    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        NameIndex::search_many([&self.index], query, limit, |&(_, kind)| keep(kind))
             .into_iter()
-            .map(|(score, name, &idx)| (score, name, self.entry(db, idx)))
+            .map(|(score, name, &item)| (score, name, self.entry(db, item)))
             .collect()
     }
 
@@ -232,7 +251,7 @@ impl SymbolIndex {
     ) -> impl Iterator<Item = SymbolEntry> + 'a {
         self.index
             .exact(name)
-            .map(move |(_, &idx)| self.entry(db, idx))
+            .map(move |(_, &item)| self.entry(db, item))
     }
 
     pub fn len(&self) -> usize {
@@ -434,10 +453,25 @@ pub struct SourceIndex {
 impl SourceIndex {
     /// 模糊检索，按分数从高到低返回至多 `limit` 条；结果和把所有条目放进一个索引时相同。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, SymbolEntry)> {
-        NameIndex::search_many(self.chunks.iter().map(|chunk| &chunk.index), query, limit)
-            .into_iter()
-            .map(|(score, name, (entry, file))| (score, name, self.fix(entry, *file)))
-            .collect()
+        self.search_kinds(query, limit, |_| true)
+    }
+
+    /// 同 [`Self::search`]，只留种类让 `keep` 接受的条目（在截断之前筛）。
+    pub fn search_kinds(
+        &self,
+        query: &str,
+        limit: usize,
+        keep: impl Fn(SymbolKind) -> bool,
+    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        NameIndex::search_many(
+            self.chunks.iter().map(|chunk| &chunk.index),
+            query,
+            limit,
+            |(entry, _)| keep(entry.kind),
+        )
+        .into_iter()
+        .map(|(score, name, (entry, file))| (score, name, self.fix(entry, *file)))
+        .collect()
     }
 
     /// 名字恰好是 `name` 的全部条目（不截断），按文件号顺序。
@@ -600,7 +634,13 @@ pub fn binary_class_index(db: &dyn Db) -> Arc<SymbolIndex> {
     indices.sort_by_cached_key(|&idx| binary_preference(&summaries[idx as usize].name));
     let items = indices
         .into_iter()
-        .map(|idx| (SmolStr::new(summaries[idx as usize].simple_name()), idx))
+        .map(|idx| {
+            let summary = &summaries[idx as usize];
+            (
+                SmolStr::new(summary.simple_name()),
+                (idx, class_kind(summary)),
+            )
+        })
         .collect();
     Arc::new(SymbolIndex {
         class_path: class_path.clone(),
@@ -899,7 +939,7 @@ mod tests {
             let hits = all.search(query, usize::MAX);
             for limit in [0, 1, 7, 33, 120, 350] {
                 assert_eq!(
-                    NameIndex::search_many(&chunks, query, limit),
+                    NameIndex::search_many(&chunks, query, limit, |_| true),
                     hits[..limit.min(hits.len())]
                 );
             }

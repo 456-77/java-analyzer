@@ -857,18 +857,28 @@ pub(crate) fn types_in_scope(
     let limit = ctx.config.unimported_limit;
     let source = source_type_index(db);
     let binary = binary_class_index(db);
+    // `@` 后面只能写注解：在截断之前就筛掉普通类。短前缀命中的普通类成千上万，截断之后再筛，
+    // 前 `limit` 个可能一个注解都不剩
+    let accepts = |kind| location != TypeLocation::Annotation || kind == SymbolKind::Annotation;
     // 库里的类在索引里只记主副本：换成这个文件看得到的那一份（各模块可以依赖同一个库的不同版本）
     let binary_hits = binary
-        .search(db, &ctx.prefix, limit)
+        .search_kinds(db, &ctx.prefix, limit, accepts)
         .into_iter()
         .filter_map(|(fuzzy, name, mut entry)| {
             if let Definition::Class(class) = &mut entry.def {
                 *class = hir::lookup_class_from(db, Some(ctx.file), &class.binary_name(db))?;
+                // 索引里的种类按主副本算：这个文件看得到的那一份不是注解就不给（同 #532 的导入修复）
+                if location == TypeLocation::Annotation
+                    && !class_data(db, *class)
+                        .is_some_and(|data| data.kind == hir::ClassKind::Annotation)
+                {
+                    return None;
+                }
             }
             Some((fuzzy, name, entry))
         });
     let hits = source
-        .search(&ctx.prefix, limit * 2)
+        .search_kinds(&ctx.prefix, limit * 2, accepts)
         .into_iter()
         .chain(binary_hits);
     for (fuzzy, name, entry) in hits {

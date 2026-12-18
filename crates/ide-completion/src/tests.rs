@@ -2825,6 +2825,11 @@ class Main {
 
 /// 一个只有静态字段和静态方法的二进制类（字段是 `int`，方法是 `()int`，都是 public static）。
 fn binary_class(name: &str, fields: &[&str], methods: &[&str]) -> Vec<u8> {
+    binary_type(name, classfile::access::PUBLIC, fields, methods)
+}
+
+/// 同 [`binary_class`]，类本身的访问标志是 `flags`（注解、枚举）。
+fn binary_type(name: &str, flags: u16, fields: &[&str], methods: &[&str]) -> Vec<u8> {
     use classfile::access;
 
     let utf8 = |out: &mut Vec<u8>, text: &str| {
@@ -2844,7 +2849,7 @@ fn binary_class(name: &str, fields: &[&str], methods: &[&str]) -> Vec<u8> {
     for member in fields.iter().chain(methods) {
         utf8(&mut out, member);
     }
-    out.extend(access::PUBLIC.to_be_bytes());
+    out.extend(flags.to_be_bytes());
     out.extend([0, 2, 0, 4, 0, 0]); // this_class, super_class, interfaces
     let member = |out: &mut Vec<u8>, name_idx: u16, descriptor: u16| {
         out.extend((access::PUBLIC | access::STATIC).to_be_bytes());
@@ -2936,6 +2941,122 @@ fn complete_with(
     }
     let (file, _, offset) = fx.position();
     completions(&fx.db, file, offset, config).items
+}
+
+/// 类路径上只有 `types`（二进制名，访问标志）时，在 `text` 的光标处补全。
+fn complete_with_types(
+    text: &str,
+    types: &[(&str, u16)],
+    config: &CompletionConfig,
+) -> Vec<CompletionItem> {
+    use base_db::{salsa::Setter, workspace};
+    use std::sync::Arc;
+
+    let mut fx = fixture(text);
+    let jar = TestJar {
+        classes: types
+            .iter()
+            .map(|&(name, flags)| (name.to_owned(), binary_type(name, flags, &[], &[])))
+            .collect(),
+    };
+    let class_path = classfile::ClassPath::build(vec![Arc::new(jar)]);
+    let ws = workspace(&fx.db);
+    ws.set_class_path(&mut fx.db).to(Arc::new(class_path));
+    let (file, _, offset) = fx.position();
+    completions(&fx.db, file, offset, config).items
+}
+
+const ANNOTATION_FLAGS: u16 = classfile::access::PUBLIC
+    | classfile::access::INTERFACE
+    | classfile::access::ABSTRACT
+    | classfile::access::ANNOTATION;
+
+#[test]
+fn annotation_position_keeps_library_annotations_ranked_below_plain_classes() {
+    // 名字更短的普通类分数更高；截断之后再筛掉它们，注解就一个都不剩了
+    let config = CompletionConfig {
+        unimported_limit: 2,
+        ..CompletionConfig::default()
+    };
+    let types = [
+        ("lib/Re0", classfile::access::PUBLIC),
+        ("lib/Re1", classfile::access::PUBLIC),
+        ("lib/Re2", classfile::access::PUBLIC),
+        ("lib/RestController", ANNOTATION_FLAGS),
+    ];
+    let items = complete_with_types(
+        r#"
+//- /app/Main.java
+package app;
+
+@Re$0
+class Main {}
+"#,
+        &types,
+        &config,
+    );
+    find(&items, "RestController");
+    assert!(!labels(&items).contains(&"Re0"), "{:?}", labels(&items));
+}
+
+#[test]
+fn annotation_position_keeps_source_annotations_ranked_below_plain_classes() {
+    let config = CompletionConfig {
+        unimported_limit: 2,
+        ..CompletionConfig::default()
+    };
+    let items = complete_with(
+        r#"
+//- /lib/Re0.java
+package lib;
+public class Re0 {}
+//- /lib/Re1.java
+package lib;
+public class Re1 {}
+//- /lib/Re2.java
+package lib;
+public class Re2 {}
+//- /lib/Re3.java
+package lib;
+public class Re3 {}
+//- /lib/Re4.java
+package lib;
+public class Re4 {}
+//- /lib/RestController.java
+package lib;
+public @interface RestController {}
+//- /app/Main.java
+package app;
+
+@Re$0
+class Main {}
+"#,
+        &[],
+        &[],
+        &config,
+    );
+    find(&items, "RestController");
+}
+
+#[test]
+fn annotation_position_checks_the_copy_the_file_sees() {
+    // 类路径上的 `lib.Retry` 是注解，这个工程自己的那一份是普通类：写在 `@` 后面编译不过
+    let types = [("lib/Retry", ANNOTATION_FLAGS)];
+    let items = complete_with_types(
+        r#"
+//- /lib/Retry.java
+package lib;
+public class Retry {}
+//- /app/Main.java
+package app;
+
+@Retr$0
+class Main {}
+"#,
+        &types,
+        &CompletionConfig::default(),
+    );
+    assert!(!labels(&items).contains(&"Retry"), "{:?}", labels(&items));
 }
 
 /// 采纳候选之后的文件文本（光标处的片段占位 `$0` 去掉）。
