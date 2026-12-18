@@ -108,6 +108,9 @@ struct RawPom {
     managed: Vec<RawDep>,
     source_dir: Option<String>,
     test_source_dir: Option<String>,
+    /// build-helper-maven-plugin 的 add-source / add-test-source 额外源码目录（未插值）
+    extra_sources: Vec<String>,
+    extra_test_sources: Vec<String>,
     /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
     build_dir: Option<String>,
     output_dir: Option<String>,
@@ -238,6 +241,12 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         }
                         continue;
                     }
+                    Some("build-helper-maven-plugin") => {
+                        let (extra, extra_test) = build_helper_sources(plugin);
+                        pom.extra_sources.extend(extra);
+                        pom.extra_test_sources.extend(extra_test);
+                        continue;
+                    }
                     _ => continue,
                 }
                 if let Some(config) = plugin.child("configuration") {
@@ -272,6 +281,51 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
             }
         }
     }
+}
+
+/// build-helper-maven-plugin 的 `add-source` / `add-test-source` execution 配置的源码目录。
+/// Maven 运行插件时才把这些目录加入编译，静态导入不执行插件，只能直接读 `<executions>`。
+fn build_helper_sources(plugin: &XmlNode) -> (Vec<String>, Vec<String>) {
+    let mut main = Vec::new();
+    let mut test = Vec::new();
+    let Some(executions) = plugin.child("executions") else {
+        return (main, test);
+    };
+    for execution in executions.children_named("execution") {
+        if execution.child_text("phase") == Some("none") {
+            continue;
+        }
+        let goals: Vec<&str> = execution
+            .child("goals")
+            .map(|g| g.children_named("goal").map(|n| n.text.as_str()).collect())
+            .unwrap_or_default();
+        let add_main = goals.contains(&"add-source");
+        let add_test = goals.contains(&"add-test-source");
+        if !add_main && !add_test {
+            continue;
+        }
+        let config = execution
+            .child("configuration")
+            .or_else(|| plugin.child("configuration"));
+        let Some(config) = config else { continue };
+        if config.child_text("skip") == Some("true") {
+            continue;
+        }
+        let Some(sources) = config.child("sources") else {
+            continue;
+        };
+        let entries: Vec<String> = sources
+            .children_named("source")
+            .filter_map(|s| (!s.text.is_empty()).then(|| s.text.clone()))
+            .collect();
+        if add_main {
+            main.extend(entries.iter().cloned());
+        }
+        if add_test {
+            test.extend(entries);
+        }
+    }
+    (main, test)
 }
 
 /// maven-toolchains-plugin 配置里的 JDK 版本：插件级的 `<configuration>` 或某个 execution 的。
@@ -705,6 +759,9 @@ struct Effective {
     /// 父 POM 里写的 `${project.basedir}/custom` 对子模块是子模块目录下的 `custom`
     source_dir: Option<String>,
     test_source_dir: Option<String>,
+    /// build-helper-maven-plugin 额外加的源码目录（未插值，和 build 目录一样先继承再按模块插值）
+    extra_sources: Vec<String>,
+    extra_test_sources: Vec<String>,
     build_dir: Option<String>,
     output_dir: Option<String>,
     test_output_dir: Option<String>,
@@ -1268,6 +1325,8 @@ impl Resolver {
             eff.raw_managed = parent.raw_managed.clone();
             eff.source_dir = parent.source_dir.clone();
             eff.test_source_dir = parent.test_source_dir.clone();
+            eff.extra_sources = parent.extra_sources.clone();
+            eff.extra_test_sources = parent.extra_test_sources.clone();
             eff.build_dir = parent.build_dir.clone();
             eff.output_dir = parent.output_dir.clone();
             eff.test_output_dir = parent.test_output_dir.clone();
@@ -1401,6 +1460,15 @@ impl Resolver {
                 *eff_dir = Some(dir.clone());
             }
         }
+        eff.extra_sources.extend(raw.extra_sources.iter().cloned());
+        eff.extra_test_sources
+            .extend(raw.extra_test_sources.iter().cloned());
+        let mut seen = FxHashSet::default();
+        eff.extra_sources
+            .retain(|source| seen.insert(source.clone()));
+        let mut seen = FxHashSet::default();
+        eff.extra_test_sources
+            .retain(|source| seen.insert(source.clone()));
 
         for (own, inherited) in [
             (&raw.compiler_level, &mut eff.raw_level),
@@ -1945,11 +2013,8 @@ fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
-    let resolve = |configured: &Option<String>, default: &str| {
-        let path = PathBuf::from(configured.as_deref().map_or_else(
-            || default.to_owned(),
-            |dir| interpolate(dir, &eff.properties),
-        ));
+    let resolve = |dir: &str| {
+        let path = PathBuf::from(interpolate(dir, &eff.properties));
         if path.is_absolute() {
             path
         } else {
@@ -1958,14 +2023,26 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
     };
     let mut roots = vec![
         SourceRoot {
-            path: resolve(&eff.source_dir, "src/main/java"),
+            path: resolve(eff.source_dir.as_deref().unwrap_or("src/main/java")),
             kind: SourceRootKind::Main,
         },
         SourceRoot {
-            path: resolve(&eff.test_source_dir, "src/test/java"),
+            path: resolve(eff.test_source_dir.as_deref().unwrap_or("src/test/java")),
             kind: SourceRootKind::Test,
         },
     ];
+    for source in &eff.extra_sources {
+        roots.push(SourceRoot {
+            path: resolve(source),
+            kind: SourceRootKind::Main,
+        });
+    }
+    for source in &eff.extra_test_sources {
+        roots.push(SourceRoot {
+            path: resolve(source),
+            kind: SourceRootKind::Test,
+        });
+    }
     // GMavenPlus / groovy-eclipse-compiler 联合编译 `src/main/groovy` 里的 Java 文件
     if eff.groovy_sources {
         roots.push(SourceRoot {
@@ -1990,7 +2067,8 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
             }
         }
     }
-    roots.retain(|root| root.path.is_dir());
+    let mut seen = FxHashSet::default();
+    roots.retain(|root| root.path.is_dir() && seen.insert((root.path.clone(), root.kind)));
     roots
 }
 
@@ -3961,6 +4039,67 @@ mod tests {
             [
                 (child.join("src/java"), SourceRootKind::Main),
                 (child.join("src/test/java"), SourceRootKind::Test)
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// build-helper-maven-plugin 的 add-source / add-test-source 把非标准目录加入源码根，
+    /// 父 POM 里写的目录按子模块 basedir 插值；skip / phase=none 的 execution 不生效。
+    #[test]
+    fn build_helper_plugin_adds_source_roots() {
+        let dir = temp_dir("build-helper-sources");
+        write(
+            &dir.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging><modules><module>child</module></modules>\
+             <properties><extra>common/src/main/java</extra></properties>\
+             <build><plugins><plugin>\
+             <groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId>\
+             <executions>\
+             <execution><id>add-source</id><goals><goal>add-source</goal></goals>\
+             <configuration><sources>\
+             <source>${project.basedir}/${extra}</source>\
+             <source>server/src/main/java</source>\
+             </sources></configuration></execution>\
+             <execution><id>add-test-source</id><goals><goal>add-test-source</goal></goals>\
+             <configuration><sources><source>server/src/test/java</source></sources></configuration></execution>\
+             <execution><id>skipped</id><goals><goal>add-source</goal></goals>\
+             <configuration><skip>true</skip><sources><source>ignored/src/main/java</source></sources></configuration></execution>\
+             <execution><id>unbound</id><phase>none</phase><goals><goal>add-source</goal></goals>\
+             <configuration><sources><source>unbound/src/main/java</source></sources></configuration></execution>\
+             </executions></plugin></plugins></build></project>",
+        );
+        let child = dir.join("child");
+        write(
+            &child.join("pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version></parent><artifactId>child</artifactId></project>",
+        );
+        for root in [
+            "src/main/java",
+            "src/test/java",
+            "common/src/main/java",
+            "server/src/main/java",
+            "server/src/test/java",
+            "ignored/src/main/java",
+            "unbound/src/main/java",
+        ] {
+            std::fs::create_dir_all(child.join(root)).unwrap();
+        }
+        let mut resolver = resolver(dir.join("repo"));
+        let eff = resolver.effective(&child.join("pom.xml"), 0).unwrap();
+        assert_eq!(
+            source_roots(&eff)
+                .into_iter()
+                .map(|r| (r.path, r.kind))
+                .collect::<Vec<_>>(),
+            [
+                (child.join("src/main/java"), SourceRootKind::Main),
+                (child.join("src/test/java"), SourceRootKind::Test),
+                (child.join("common/src/main/java"), SourceRootKind::Main),
+                (child.join("server/src/main/java"), SourceRootKind::Main),
+                (child.join("server/src/test/java"), SourceRootKind::Test),
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -49,7 +49,7 @@ Member synthesis for Lombok (accessors with `AccessLevel`, `@Accessors(fluent / 
 
 ## Projects
 
-Maven (including `test-jar` dependencies and Eclipse PDE / Tycho bundles, and `relocation` POMs followed like Maven does; the local repository is located like Maven does, from `MAVEN_OPTS`, the user and the installation `settings.xml`, or set with `maven.localRepository` / `maven.settings`; `mvn` runs only when artifacts are missing from it), Gradle, manual configuration via `java-analyzer.toml`; per-module language level, preview setting and source encoding (used to decode source files not open in the editor); automatic JDK discovery
+Maven (including `test-jar` dependencies, Eclipse PDE / Tycho bundles, `relocation` POMs followed like Maven does, and the source roots `build-helper-maven-plugin` adds with `add-source` / `add-test-source`; the local repository is located like Maven does, from `MAVEN_OPTS`, the user and the installation `settings.xml`, or set with `maven.localRepository` / `maven.settings`; `mvn` runs only when artifacts are missing from it), Gradle, manual configuration via `java-analyzer.toml`; per-module language level, preview setting and source encoding (used to decode source files not open in the editor); automatic JDK discovery
 
 ## Libraries
 
