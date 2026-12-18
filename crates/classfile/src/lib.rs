@@ -139,7 +139,8 @@ impl std::fmt::Debug for ClassPath {
 }
 
 impl ClassPath {
-    /// 并行索引所有容器（命中磁盘缓存的直接读取），然后合并。
+    /// 并行索引所有容器（命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
+    /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。
     pub fn build(containers: Vec<Arc<dyn ClassContainer>>) -> ClassPath {
         let indexed: Vec<Vec<ClassSummary>> = containers
             .par_iter()
@@ -150,7 +151,11 @@ impl ClassPath {
             containers,
             ..ClassPath::default()
         };
-        for (container_idx, summaries) in indexed.into_iter().enumerate() {
+        let (jdk, rest): (Vec<_>, Vec<_>) = indexed
+            .into_iter()
+            .enumerate()
+            .partition(|(idx, _)| res.containers[*idx].is_jdk());
+        for (container_idx, summaries) in jdk.into_iter().chain(rest) {
             res.add_summaries(container_idx as u32, summaries);
         }
         res.sort_names();

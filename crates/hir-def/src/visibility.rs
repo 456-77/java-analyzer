@@ -10,8 +10,10 @@
 //!
 //! 同名的类出现在多个模块、源码和 jar 或多个 jar 里时，每一份是一个独立的 `ClassId`。
 //! 从文件出发按名字解析时（[`lookup_class_from`]）按 javac 类路径的顺序挑看得到的那一份：
-//! 本模块（测试代码先看本模块的测试代码）→ 依赖（按依赖列表的顺序，模块和依赖库交错）→
-//! 散落文件 → 谁都能看到的类路径容器（JDK 等）。
+//! 本模块（测试代码先看本模块的测试代码）→ JDK → 依赖（按依赖列表的顺序，模块和依赖库交错）→
+//! 散落文件 → 其他谁都能看到的类路径容器。JDK 排在依赖前面：javac 先查启动类路径（JDK 9 起
+//! JDK 模块里的包也不会从类路径上读），依赖 jar 里带的同名类（`xml-apis` 里旧版的
+//! `org.w3c.dom`）遮不住 JDK 的。
 
 use std::{path::Path, sync::Arc};
 
@@ -76,10 +78,12 @@ struct Sight {
     container_ranks: FxHashMap<u32, u32>,
 }
 
-/// 同名类各副本的先后：本模块的测试代码、本模块的主代码、依赖（按列表顺序）、散落文件、公共容器。
+/// 同名类各副本的先后：本模块的测试代码、本模块的主代码、JDK、依赖（按列表顺序）、散落文件、
+/// 其他公共容器。
 const RANK_OWN_TESTS: u32 = 0;
 const RANK_OWN_MAIN: u32 = 1;
-const RANK_DEPENDENCY: u32 = 2;
+const RANK_JDK: u32 = 2;
+const RANK_DEPENDENCY: u32 = 1 << 23;
 const RANK_UNRESTRICTED: u32 = 1 << 24;
 const RANK_SHARED: u32 = 1 << 25;
 
@@ -381,10 +385,11 @@ impl Sight {
             },
             ClassOrigin::Binary { container } => match self.container_ranks.get(&container) {
                 Some(pos) => Some(RANK_DEPENDENCY + pos),
-                None => self
-                    .containers
-                    .contains(container as usize)
-                    .then_some(RANK_SHARED + container),
+                None if !self.containers.contains(container as usize) => None,
+                None if workspace(db).class_path(db).is_jdk_container(container) => {
+                    Some(RANK_JDK + container)
+                }
+                None => Some(RANK_SHARED + container),
             },
         }
     }

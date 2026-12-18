@@ -2865,6 +2865,54 @@ fn dependent_diagnostics_refresh_when_a_class_path_jar_changes() {
     client.shutdown();
 }
 
+/// 依赖 jar 里带着 JDK 的类（`xml-apis` 里旧版的 `org.w3c.dom`、打进 jar 的 `java.util`）：
+/// 和 javac 一样用 JDK 的那一份，jar 里的遮不住它。
+#[test]
+fn jdk_classes_win_over_copies_in_dependency_jars() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/old-apis.jar\"]\n";
+    let caller = "package app;\n\nimport java.util.ArrayList;\nimport java.util.List;\nimport org.w3c.dom.Node;\n\nclass Caller {\n    long run(Node node) {\n        List<String> names = new ArrayList<>();\n        names.forEach(n -> {});\n        return names.stream().count() + node.getTextContent().length();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Caller.java", caller),
+    ]);
+    write_jar(
+        &project.path("lib/old-apis.jar"),
+        &[
+            ("java/util/List.class", class_bytes("java/util/List")),
+            ("org/w3c/dom/Node.class", class_bytes("org/w3c/dom/Node")),
+        ],
+    );
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": { "semanticTokens": { "refreshSupport": true } },
+    });
+    let mut client = Client::start_with_options(
+        &project.root,
+        capabilities,
+        json!({ "downloadSources": false }),
+    );
+    let caller_url = project.url("app/src/app/Caller.java");
+    client.open(&caller_url, caller);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    // 没有 JDK 时不报语义诊断（同 `wait_pulled_unresolved`）
+    if std::env::var_os("JAVA_HOME").is_none() {
+        client.shutdown();
+        return;
+    }
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": caller_url } }),
+    );
+    let errors: Vec<_> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == 1)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    client.shutdown();
+}
+
 #[test]
 fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
     let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\n";
