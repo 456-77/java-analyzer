@@ -208,6 +208,26 @@ impl AnalysisHost {
         }
     }
 
+    /// 释放已经被新结果取代、按 salsa 的做法要留到下一个版本才释放的旧缓存（重新导入后旧的
+    /// 类路径和依赖它的一整代结果）。不开新版本，现有缓存都还有效；salsa 借这一步执行的 LRU
+    /// 上限暂时放开，超出上限的语法树等缓存照旧留到下一个版本才淘汰。
+    ///
+    /// 还有快照活着时什么也不做、返回 `false`：这时拿可变访问会取消快照上正在进行的查询。
+    pub fn release_replaced_results(&mut self) -> bool {
+        if !self.db.is_only_handle() {
+            return false;
+        }
+        let suspend = |db: &mut RootDatabase, suspend: bool| {
+            base_db::suspend_parse_lru(db, suspend);
+            ide_db::imports::suspend_import_positions_lru(db, suspend);
+            ide_diagnostics::suspend_used_identifiers_lru(db, suspend);
+        };
+        suspend(&mut self.db, true);
+        salsa::Database::trigger_lru_eviction(&mut self.db);
+        suspend(&mut self.db, false);
+        true
+    }
+
     /// 取一个快照。代价很小（共享存储）。
     pub fn analysis(&self) -> Analysis {
         Analysis {

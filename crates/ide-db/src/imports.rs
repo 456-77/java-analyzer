@@ -54,6 +54,12 @@ struct ImportPositions {
     package_end: Option<TextSize>,
 }
 
+/// 暂停（`true`）或恢复 [`import_positions`] 的 LRU 上限（和下面属性里的值一致），
+/// 见 `ide::AnalysisHost::release_replaced_results`。
+pub fn suspend_import_positions_lru(db: &mut dyn Db, suspend: bool) {
+    import_positions::set_lru_capacity(db, if suspend { usize::MAX } else { 64 });
+}
+
 #[salsa::tracked(returns(ref), lru = 64)]
 fn import_positions(db: &dyn Db, file: SourceFile) -> ImportPositions {
     let cu = base_db::parse(db, file).tree();

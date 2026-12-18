@@ -250,6 +250,12 @@ pub fn source_file(db: &dyn Db, file_id: FileId) -> Option<SourceFile> {
     file_entry(db, file_id).map(|entry| entry.source)
 }
 
+/// 暂停（`true`）或恢复 [`parse`] 的 LRU 上限（和下面属性里的值一致），
+/// 见 `ide::AnalysisHost::release_replaced_results`。
+pub fn suspend_parse_lru(db: &mut dyn Db, suspend: bool) {
+    parse::set_lru_capacity(db, if suspend { usize::MAX } else { 256 });
+}
+
 /// 解析一个文件。语法树占内存较多，只保留最近使用的一批，其余按需重算。
 #[salsa::tracked(lru = 256)]
 pub fn parse(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {

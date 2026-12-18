@@ -161,6 +161,8 @@ pub(crate) const BEAN_MARKERS_CHANGED_DELAY: Duration = if cfg!(test) {
 } else {
     Duration::from_millis(300)
 };
+/// 还有请求在用快照、暂时不能释放旧缓存时，隔多久再试。
+const RELEASE_REPLACED_RETRY: Duration = Duration::from_millis(200);
 const LOAD_TOKEN: &str = "java-analyzer/load";
 const INDEX_TOKEN: &str = "java-analyzer/index";
 
@@ -243,6 +245,8 @@ pub struct GlobalState {
     diagnostic_refresh_at: Option<Instant>,
     /// 什么时候重建类路径：构建工具一次会覆盖很多依赖包，合并成一次重建
     class_path_refresh_at: Option<Instant>,
+    /// 什么时候再试着释放被取代的旧缓存（见 [`Self::release_replaced_results`]）
+    release_replaced_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
     /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件
@@ -305,6 +309,7 @@ impl GlobalState {
             config_associations_changed_at: None,
             diagnostic_refresh_at: None,
             class_path_refresh_at: None,
+            release_replaced_at: None,
             watcher: None,
             pending_skeletons: Vec::new(),
             skeleton_done: Default::default(),
@@ -357,6 +362,10 @@ impl GlobalState {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let release_replaced_timer = match self.release_replaced_at {
+                Some(at) => crossbeam_channel::at(at),
+                None => crossbeam_channel::never(),
+            };
             select! {
                 recv(connection.receiver) -> message => {
                     let Ok(message) = message else { return Ok(()) };
@@ -400,6 +409,7 @@ impl GlobalState {
                     self.class_path_refresh_at = None;
                     self.reload_class_path();
                 }
+                recv(release_replaced_timer) -> _ => self.release_replaced_results(),
             }
             self.process_changes();
             self.download_wanted_sources();
@@ -1805,6 +1815,22 @@ impl GlobalState {
         self.refresh_client();
     }
 
+    /// 索引建好之后释放被取代的旧缓存。重新导入换掉了类路径和工程结构，旧的一整代结果
+    /// （包括旧的类路径）按 salsa 的做法要等到下一次编辑才释放，在那之前多占一份内存。
+    /// 还有请求在用快照时不打断它们，稍后再试。
+    fn release_replaced_results(&mut self) {
+        self.release_replaced_at = None;
+        if self.shutdown_requested {
+            return;
+        }
+        if self.host.release_replaced_results() {
+            // 旧结果在这个线程上释放，空出来的页大多属于当初分配它们的 rayon 线程
+            crate::release_idle_worker_memory();
+        } else {
+            self.release_replaced_at = Some(Instant::now() + RELEASE_REPLACED_RETRY);
+        }
+    }
+
     /// 后台预热：解析全部源文件、建立符号索引。
     fn start_priming(&mut self) {
         if self.priming {
@@ -1824,6 +1850,8 @@ impl GlobalState {
                 },
                 Err(_) => Task::PrimeCancelled,
             };
+            // 先放掉快照：收到 Primed 时要释放旧缓存（见 release_replaced_results）
+            drop(analysis);
             let _ = tx.send(task);
         });
     }
@@ -1880,6 +1908,7 @@ impl GlobalState {
             } => {
                 self.priming = false;
                 crate::release_idle_worker_memory();
+                self.release_replaced_results();
                 tracing::info!("索引完成: {files} 个文件, {symbols} 个符号, {millis} ms");
                 self.end_progress(
                     INDEX_TOKEN,

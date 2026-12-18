@@ -138,6 +138,13 @@ impl RootDatabase {
         base_db::init_workspace(&db);
         db
     }
+
+    /// 没有别的句柄（快照及其复制品）还活着。快照都从这个句柄复制出来，在持有它的线程上为
+    /// `true` 之后，到这个线程再取快照之前一直成立。只认整个 `RootDatabase` 的复制品：
+    /// 单独复制出来的 salsa 存储不算在内。
+    pub fn is_only_handle(&self) -> bool {
+        Arc::strong_count(&self.parse_cache) == 1
+    }
 }
 
 impl std::fmt::Debug for RootDatabase {

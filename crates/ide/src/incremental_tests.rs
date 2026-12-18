@@ -1053,3 +1053,80 @@ public interface Right {}
     assert!(hir::all_supers(&fx.db, a).contains(&left));
     assert!(hir::all_supers(&fx.db, b).contains(&right));
 }
+
+/// 重新导入换掉类路径之后，旧的一整代结果（连同旧的类路径）不必等到下一次编辑才释放：
+/// 没有快照时 [`AnalysisHost::release_replaced_results`] 就放掉它们，而且不开新版本，
+/// 现有缓存照常复用；还有快照时什么也不做，不打断快照上的查询。
+#[test]
+fn replaced_class_path_is_released_without_a_new_revision() {
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    // 比语法树的 LRU 上限（256）多的文件：释放旧结果时不提前淘汰超出上限的语法树
+    let mut text = String::from(MAIN);
+    for i in 0..300 {
+        text.push_str(&format!(
+            "//- /p/filler/F{i}.java
+class F{i} {{}}
+"
+        ));
+    }
+    let files: Vec<(FileId, Option<FileChange>)> = split_fixture(&text)
+        .into_iter()
+        .chain(split_fixture(MINICORE))
+        .enumerate()
+        .map(|(i, (path, content))| {
+            (
+                FileId(i as u32),
+                Some(FileChange::at_path(
+                    &path,
+                    Arc::from(content.as_str()),
+                    kind,
+                )),
+            )
+        })
+        .collect();
+    let old = Arc::new(classfile::ClassPath::default());
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        class_path: Some(old.clone()),
+        ..Change::default()
+    });
+    host.analysis().prime_caches().unwrap();
+
+    // 重新导入：新的类路径，预热算出新一代结果，旧的那一代还留在 salsa 里
+    host.apply_change(Change {
+        class_path: Some(Arc::new(classfile::ClassPath::default())),
+        ..Change::default()
+    });
+    host.analysis().prime_caches().unwrap();
+    let config = DiagnosticsConfig::default();
+    let all: Vec<FileId> = (0..302).map(FileId).collect();
+    for &file in &all {
+        host.analysis().diagnostics(file, &config).unwrap();
+        host.analysis().file_structure(file).unwrap();
+    }
+    let old = {
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        weak
+    };
+    assert!(old.upgrade().is_some());
+
+    let snapshot = host.analysis();
+    assert!(!host.release_replaced_results());
+    assert!(old.upgrade().is_some());
+    drop(snapshot);
+
+    assert!(host.release_replaced_results());
+    assert!(old.upgrade().is_none());
+    let (_, executed, _) = host.analysis().record_query_events(|a| {
+        for &file in &all {
+            a.diagnostics(file, &config).unwrap();
+            a.file_structure(file).unwrap();
+        }
+    });
+    assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
+}

@@ -1425,6 +1425,12 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     used
 }
 
+/// 暂停（`true`）或恢复 [`used_identifiers_in_file`] 的 LRU 上限（和它属性里的值一致），
+/// 见 `ide::AnalysisHost::release_replaced_results`。
+pub fn suspend_used_identifiers_lru(db: &mut dyn Db, suspend: bool) {
+    used_identifiers_in_file::set_lru_capacity(db, if suspend { usize::MAX } else { 64 });
+}
+
 /// 同 [`used_identifiers`]，按文件缓存：整理 import 的代码操作和未使用 import 的诊断
 /// 在同一次编辑上共用一次遍历。
 #[salsa::tracked(lru = 64)]
