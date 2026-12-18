@@ -181,7 +181,7 @@ fn is_build_file(path: &Path) -> bool {
             | "gradle.properties"
             | "libs.versions.toml"
             | "java-analyzer.toml"
-    )
+    ) || name == "maven.config" && path.parent().and_then(Path::file_name) == Some(".mvn".as_ref())
 }
 
 /// 重新导入之后 VFS 里不再属于新工程的文件：新加载的源文件、配置文件和依赖库物化出来的文件
@@ -504,6 +504,7 @@ impl GlobalState {
         let globs = [
             "**/*.java",
             "**/pom.xml",
+            "**/.mvn/maven.config",
             "**/*.gradle",
             "**/*.gradle.kts",
             "**/gradle.properties",
@@ -2073,7 +2074,14 @@ mod tests {
     use rustc_hash::FxHashSet;
     use vfs::{ChangeKind, Vfs};
 
-    use super::stale_paths;
+    use super::{is_build_file, stale_paths};
+
+    #[test]
+    fn maven_config_is_a_build_file_only_under_dot_mvn() {
+        assert!(is_build_file("/w/.mvn/maven.config".as_ref()));
+        assert!(!is_build_file("/w/conf/maven.config".as_ref()));
+        assert!(!is_build_file("/w/.mvn/jvm.config".as_ref()));
+    }
 
     /// 重新导入后：新工程之外、已关闭的文件要删掉；打开着的文件留到编辑器关闭时；
     /// 依赖库物化出来的文件不参与。
