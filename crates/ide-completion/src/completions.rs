@@ -1030,12 +1030,22 @@ pub(crate) fn complete_package(
     }
 }
 
+/// `complete_expr` 之后链式候选要用的东西。
+pub(crate) struct ExprScope {
+    /// 光标处可见的局部符号，离光标近的在前
+    pub(crate) locals: Vec<LocalData>,
+    /// `T x = |` 里正在声明的变量：它自己还不能用
+    pub(crate) declaring: Option<TextRange>,
+    /// 直接候选里最低的分数，链排在它后面
+    pub(crate) floor: i32,
+}
+
 /// 表达式 / 语句开头：局部符号、当前类及外层类的成员、静态 import、类型。
 pub(crate) fn complete_expr(
     acc: &mut Completions,
     ctx: &CompletionContext<'_>,
     switch_scrutinee: Option<&Ty>,
-) {
+) -> ExprScope {
     let db = ctx.db;
 
     // `case` 标签里优先给出枚举常量
@@ -1108,8 +1118,14 @@ pub(crate) fn complete_expr(
     }
 
     static_imports(acc, ctx);
+    let floor = crate::chain::direct_floor(acc, ctx);
     unimported_static_members(acc, ctx);
     types_in_scope(acc, ctx, TypeLocation::Other);
+    ExprScope {
+        locals,
+        declaring,
+        floor,
+    }
 }
 
 /// `@Foo(|)`：注解的元素名，排在表达式候选前面；其他参数已经写了的不再给。

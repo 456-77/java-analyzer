@@ -172,7 +172,10 @@ pub fn completions(
                 smart::constants_of_expected(&mut acc, &ctx);
                 smart::class_literals_of_expected(&mut acc, &ctx);
             }
-            completions::complete_expr(&mut acc, &ctx, switch_scrutinee.as_ref());
+            let scope = completions::complete_expr(&mut acc, &ctx, switch_scrutinee.as_ref());
+            if switch_scrutinee.is_none() {
+                chain::chain_expr(&mut acc, &ctx, &scope);
+            }
             extras::expr_keywords(&mut acc, &ctx, *statement_start);
             if *statement_start {
                 extras::statement_snippets(&mut acc, &ctx);
