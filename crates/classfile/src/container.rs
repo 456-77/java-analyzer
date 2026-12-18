@@ -7,7 +7,7 @@ use std::{
     sync::Mutex,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     jimage::JImage,
@@ -105,6 +105,8 @@ pub struct JarContainer {
     path: PathBuf,
     archive: CachedZip,
     jdk: bool,
+    /// 只露出这些类（JDK 8 及更早的 `rt.jar` 按 `ct.sym` 筛过）；`None` 时是 jar 里的全部类
+    visible: Option<FxHashSet<String>>,
 }
 
 impl JarContainer {
@@ -113,6 +115,7 @@ impl JarContainer {
             archive: CachedZip::new(path.clone()),
             path,
             jdk: false,
+            visible: None,
         }
     }
 
@@ -124,9 +127,39 @@ impl JarContainer {
         }
     }
 
+    /// JDK 8 及更早的 `rt.jar`：只露出 `ct.sym` 里有的类。javac 默认按 `ct.sym` 编译，
+    /// `com.sun.xml.internal` 这类内部包不在里面。`ct.sym` 读不出类时露出全部。
+    pub fn jdk_with_symbols(path: PathBuf, ct_sym: &Path) -> JarContainer {
+        let visible = ct_sym_classes(ct_sym).filter(|classes| !classes.is_empty());
+        JarContainer {
+            visible,
+            ..JarContainer::jdk(path)
+        }
+    }
+
     fn with_archive<T>(&self, f: impl FnOnce(&mut zip::ZipArchive<Reopening>) -> T) -> Option<T> {
         self.archive.with(|archive, _| f(archive))
     }
+
+    fn is_visible(&self, binary_name: &str) -> bool {
+        self.visible
+            .as_ref()
+            .is_none_or(|visible| visible.contains(binary_name))
+    }
+}
+
+/// JDK 8 及更早的 `lib/ct.sym` 里 `rt.jar` 的类（条目 `META-INF/sym/rt.jar/java/lang/Object.class`）。
+fn ct_sym_classes(ct_sym: &Path) -> Option<FxHashSet<String>> {
+    let archive = zip::ZipArchive::new(File::open(ct_sym).ok()?).ok()?;
+    let classes = archive
+        .file_names()
+        .filter_map(|name| {
+            name.strip_prefix("META-INF/sym/rt.jar/")?
+                .strip_suffix(".class")
+                .map(str::to_owned)
+        })
+        .collect();
+    Some(classes)
 }
 
 impl ClassContainer for JarContainer {
@@ -145,6 +178,13 @@ impl ClassContainer for JarContainer {
         &self.path
     }
 
+    fn variant(&self) -> String {
+        match self.visible {
+            Some(_) => "ct.sym".to_owned(),
+            None => String::new(),
+        }
+    }
+
     fn class_names(&self) -> Vec<String> {
         self.with_archive(|archive| {
             archive
@@ -152,7 +192,7 @@ impl ClassContainer for JarContainer {
                 // 多版本 jar 的 META-INF/versions/N/ 下是同名类的覆盖版本，这里只取基础版本
                 .filter(|name| !name.starts_with("META-INF/"))
                 .filter_map(|name| name.strip_suffix(".class"))
-                .filter(|name| is_indexable_class(name))
+                .filter(|name| is_indexable_class(name) && self.is_visible(name))
                 .map(str::to_owned)
                 .collect()
         })
@@ -184,10 +224,9 @@ impl ClassContainer for JarContainer {
                     continue;
                 };
                 let name = file.name().to_owned();
-                let Some(binary_name) = name
-                    .strip_suffix(".class")
-                    .filter(|n| !name.starts_with("META-INF/") && is_indexable_class(n))
-                else {
+                let Some(binary_name) = name.strip_suffix(".class").filter(|n| {
+                    !name.starts_with("META-INF/") && is_indexable_class(n) && self.is_visible(n)
+                }) else {
                     continue;
                 };
                 buf.clear();

@@ -281,7 +281,8 @@ fn candidate_homes() -> Vec<PathBuf> {
 /// 为目标语言级别选择 JDK 类的来源。
 ///
 /// - 目标级别低于 JDK 自身版本且 `ct.sym` 里有该版本：用 `ct.sym`（等价于 `javac --release N`）。
-/// - 否则用运行时镜像 `lib/modules`；JDK 8 用 `rt.jar` 及同目录、`ext/` 下的 jar。
+/// - 否则用运行时镜像 `lib/modules`；JDK 8 用 `rt.jar` 及同目录、`ext/` 下的 jar，`rt.jar` 只露出
+///   `ct.sym` 里有的类（javac 默认如此）。
 pub fn jdk_containers(jdk: &JdkInfo, target_release: Option<u32>) -> Vec<Arc<dyn ClassContainer>> {
     let ct_sym = jdk.home.join("lib/ct.sym");
     if let Some(release) = target_release {
@@ -310,10 +311,18 @@ pub fn jdk_containers(jdk: &JdkInfo, target_release: Option<u32>) -> Vec<Arc<dyn
     }
 
     for lib in [jdk.home.join("jre/lib"), jdk.home.join("lib")] {
-        if lib.join("rt.jar").is_file() {
+        let rt = lib.join("rt.jar");
+        if rt.is_file() {
             return jdk8_jars(&lib)
                 .into_iter()
-                .map(|jar| Arc::new(JarContainer::jdk(jar)) as Arc<dyn ClassContainer>)
+                .map(|jar| {
+                    let container = if jar == rt && ct_sym.is_file() {
+                        JarContainer::jdk_with_symbols(jar, &ct_sym)
+                    } else {
+                        JarContainer::jdk(jar)
+                    };
+                    Arc::new(container) as Arc<dyn ClassContainer>
+                })
                 .collect();
         }
     }
@@ -494,6 +503,55 @@ mod tests {
         assert_eq!(
             pick_jdk(None, vec![jdk8, jdk6.clone()], Some(6)).map(|jdk| jdk.home),
             Some(jdk6.home)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// JDK 8 的 `rt.jar` 只露出 `lib/ct.sym` 里有的类，和 javac 默认一样；其他 jar 不受影响。
+    #[test]
+    fn jdk8_rt_jar_is_limited_to_ct_sym() {
+        use std::io::Write;
+        let write_zip = |path: &Path, entries: &[&str]| {
+            let mut jar = zip::ZipWriter::new(File::create(path).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for entry in entries {
+                jar.start_file(*entry, options).unwrap();
+                jar.write_all(b"").unwrap();
+            }
+            jar.finish().unwrap();
+        };
+        let root = temp_root("ctsym8");
+        let jdk = fake_jdk(&root, "jdk8", "1.8.0_514", true);
+        write_zip(
+            &jdk.home.join("jre/lib/rt.jar"),
+            &[
+                "java/lang/Object.class",
+                "sun/misc/Unsafe.class",
+                "com/sun/xml/internal/ws/api/WSService.class",
+            ],
+        );
+        write_zip(
+            &jdk.home.join("jre/lib/jce.jar"),
+            &["javax/crypto/Cipher.class"],
+        );
+        let names = |containers: Vec<Arc<dyn ClassContainer>>| -> Vec<String> {
+            let mut names: Vec<String> = containers.iter().flat_map(|c| c.class_names()).collect();
+            names.sort();
+            names
+        };
+        // 没有 ct.sym（只装了 JRE）：全部类
+        assert_eq!(names(jdk_containers(&jdk, Some(8))).len(), 4);
+        write_zip(
+            &jdk.home.join("lib/ct.sym"),
+            &[
+                "META-INF/sym/rt.jar/java/lang/Object.class",
+                "META-INF/sym/rt.jar/sun/misc/Unsafe.class",
+            ],
+        );
+        assert_eq!(
+            names(jdk_containers(&jdk, Some(8))),
+            ["java/lang/Object", "javax/crypto/Cipher", "sun/misc/Unsafe"]
         );
         let _ = std::fs::remove_dir_all(&root);
     }
