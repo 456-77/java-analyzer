@@ -66,9 +66,56 @@ fn matches_char(q: char, c: char) -> bool {
 }
 
 /// 补全用的前缀匹配：`prefix` 为空时全部匹配。
+///
+/// 输入按顺序拆成几段，每段是候选里从一个词首（开头、驼峰的大写字母、`_` `$` 之后、
+/// 数字和字母的交界）开始的一串连续字符，例如 `toStr` 匹配 `toString`、`NPE` 和 `nuPoEx`
+/// 匹配 `NullPointerException`、`List` 匹配 `ArrayList`。不接受零散的子序列：
+/// `sout` 不匹配 `ClassNotFoundException`，`equ` 不匹配 `requireNonNull`。
 pub fn matches_prefix(prefix: &str, candidate: &str) -> bool {
-    let mut chars = candidate.chars();
-    prefix.chars().all(|q| chars.any(|c| matches_char(q, c)))
+    // 绝大多数候选是整段前缀匹配或第一个字符就对不上：不用分配
+    let mut rest = candidate.chars();
+    if prefix
+        .chars()
+        .all(|q| rest.next().is_some_and(|c| matches_char(q, c)))
+    {
+        return true;
+    }
+    let chars: Vec<char> = candidate.chars().collect();
+    let starts: Vec<bool> = (0..chars.len())
+        .map(|i| i == 0 || is_word_start(chars[i - 1], chars[i]))
+        .collect();
+    // `reached[i]`：已经输入的部分匹配到候选的第 `i` 个字符之前
+    let mut reached = vec![false; chars.len() + 1];
+    reached[0] = true;
+    let mut first = true;
+    for q in prefix.chars() {
+        let mut next = vec![false; chars.len() + 1];
+        // 最靠前的停留点之后的任何词首都可以开始新的一段
+        let mut can_jump = false;
+        for i in 0..chars.len() {
+            can_jump |= reached[i];
+            if !matches_char(q, chars[i]) {
+                continue;
+            }
+            // 接着上一段连续匹配（第一个字符前面没有上一段）
+            let continues = !first && reached[i];
+            if continues || (can_jump && starts[i]) {
+                next[i + 1] = true;
+            }
+        }
+        if !next.contains(&true) {
+            return false;
+        }
+        reached = next;
+        first = false;
+    }
+    true
+}
+
+fn is_word_start(prev: char, c: char) -> bool {
+    matches!(prev, '_' | '$' | '.' | '/')
+        || (c.is_uppercase() && !prev.is_uppercase())
+        || (c.is_ascii_digit() != prev.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -94,11 +141,56 @@ mod tests {
         assert_eq!(fuzzy_score("K", "K"), None);
         for query in ["", "é", "É", "k", "K", "a2", "ab", "A", "éB"] {
             for candidate in ["", "K", "aB", "ab2", "_É水", "aéβB", "École", "école"] {
-                assert_eq!(
-                    matches_prefix(query, candidate),
-                    fuzzy_score(query, candidate).is_some()
-                );
+                // 补全的匹配比打分严：匹配上的一定能打分
+                if matches_prefix(query, candidate) {
+                    assert!(
+                        fuzzy_score(query, candidate).is_some(),
+                        "{query} {candidate}"
+                    );
+                }
             }
+        }
+    }
+
+    #[test]
+    fn completion_matches_word_starts() {
+        for (query, candidate) in [
+            ("toStr", "toString"),
+            ("equ", "equals"),
+            ("equ", "equalsIgnoreCase"),
+            ("ArrayL", "ArrayList"),
+            ("NPE", "NullPointerException"),
+            ("npe", "NullPointerException"),
+            ("nuPoEx", "NullPointerException"),
+            ("nullpo", "NullPointerException"),
+            ("List", "ArrayList"),
+            ("val", "MAX_VALUE"),
+            ("mv", "MAX_VALUE"),
+            ("gOD", "getOrDefault"),
+            ("god", "getOrDefault"),
+            ("utf8", "UTF_8"),
+            ("b64", "Base64"),
+            ("é", "École"),
+        ] {
+            assert!(
+                matches_prefix(query, candidate),
+                "{query} should match {candidate}"
+            );
+        }
+        for (query, candidate) in [
+            ("sout", "ClassNotFoundException"),
+            ("sout", "IllegalMonitorStateException"),
+            ("equ", "requireNonNull"),
+            ("toStr", "getOriginalTargetString"),
+            ("ArrayL", "ArrayIndexOutOfBoundsException"),
+            ("rr", "ArrayList"),
+            ("NPE", "nullpointerexception"),
+            ("ist", "ArrayList"),
+        ] {
+            assert!(
+                !matches_prefix(query, candidate),
+                "{query} should not match {candidate}"
+            );
         }
     }
 

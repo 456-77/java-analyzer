@@ -217,6 +217,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) original_root: SyntaxNode,
     /// 可见性检查共用的包名，不随候选类型改变。
     pub(crate) package: std::cell::OnceCell<String>,
+    /// JDK 模块无条件导出的包（`/` 分隔）；类路径上没有 `java.base` 模块（JDK 8 及以前）时是 `None`
+    pub(crate) exported_packages: std::cell::OnceCell<Option<rustc_hash::FxHashSet<SmolStr>>>,
     /// 由内到外的各层类，按请求缓存：类型位置的每个候选都会用到。
     enclosing_classes: std::cell::OnceCell<Vec<ClassId>>,
     /// 光标前已经输入的标识符部分
@@ -451,6 +453,7 @@ impl<'a> CompletionContext<'a> {
             offset,
             original_root,
             package: std::cell::OnceCell::new(),
+            exported_packages: std::cell::OnceCell::new(),
             enclosing_classes: std::cell::OnceCell::new(),
             prefix,
             source_range,

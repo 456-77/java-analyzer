@@ -4627,14 +4627,19 @@ fn expr_chain_is_not_offered_in_annotations_and_switch_scrutinees() {
     );
 }
 
-/// 前缀是模糊匹配（不是前缀开头）时也给，排在前缀开头的后面。
+/// 前缀匹配变量名中间的词（不是变量名开头）时也给；零散的子序列不算匹配。
 #[test]
 fn expr_chain_accepts_a_fuzzy_prefix() {
+    let list = complete_main(
+        "    void f(Order lastOrder, Order ordinal) { String s = ord$0; }",
+        &CompletionConfig::default(),
+    );
+    find(&list.items, "lastOrder.customer().name()");
     let list = complete_main(
         "    void f(Order order, Order ordinal) { String s = ordr$0; }",
         &CompletionConfig::default(),
     );
-    find(&list.items, "order.customer().name()");
+    assert!(!labels(&list.items).contains(&"order.customer().name()"));
 }
 
 /// 一个变量的第一跳很多、中间类型超过预算时，后面的变量还能走到。
@@ -4700,9 +4705,7 @@ fn expr_chain_score_ignores_unimported_static_members() {
 fn expr_chain_ranks_between_direct_candidates_and_keywords() {
     let items = complete_expr_chain("String s = ord$0;");
     let chain = find(&items, "order.customer().name()").score;
-    for keyword in ["Order", "Override"] {
-        assert!(chain > find(&items, keyword).score, "{keyword}");
-    }
+    assert!(chain > find(&items, "Order").score);
     assert!(chain < find(&items, "order").score);
 }
 
@@ -4717,4 +4720,77 @@ fn expr_chain_survives_the_item_limit() {
     assert_eq!(list.items.len(), 30);
     assert!(list.is_incomplete);
     find(&list.items, "cust.name()");
+}
+
+const JDK_MODULES: &str = r#"
+//- /jdk/java.base/module-info.java
+module java.base {
+    exports java.lang;
+}
+//- /jdk/java.base/sun/nio/ch/SunChannel.java
+package sun.nio.ch;
+public class SunChannel {}
+//- /jdk/java.base/jdk/internal/misc/InternalUnsafe.java
+package jdk.internal.misc;
+public class InternalUnsafe {}
+//- /jdk/jdk.unsupported/module-info.java
+module jdk.unsupported {
+    exports sun.misc;
+}
+//- /jdk/jdk.unsupported/sun/misc/SunUnsafe.java
+package sun.misc;
+public class SunUnsafe {}
+//- /jdk/jdk.httpserver/module-info.java
+module jdk.httpserver {
+    exports com.sun.net.httpserver;
+}
+//- /jdk/jdk.httpserver/com/sun/net/httpserver/SunHttpServer.java
+package com.sun.net.httpserver;
+public class SunHttpServer {}
+//- /jdk/java.xml/module-info.java
+module java.xml {
+    exports javax.xml.parsers to java.base;
+}
+//- /jdk/java.xml/com/sun/org/apache/SunXmlParser.java
+package com.sun.org.apache;
+public class SunXmlParser {}
+"#;
+
+/// 还没导入的 JDK 内部类（模块没导出的 `sun.*`、`com.sun.*`、`jdk.*`）不给；
+/// 导出了的照常给。
+#[test]
+fn unimported_types_skip_jdk_internal_packages() {
+    let items = complete(&format!(
+        "{JDK_MODULES}//- /app/Main.java\npackage app;\nclass Main {{\n    void f() {{\n        Sun$0\n    }}\n}}\n"
+    ));
+    let shown = labels(&items);
+    assert!(shown.contains(&"SunUnsafe"), "{shown:?}");
+    assert!(shown.contains(&"SunHttpServer"), "{shown:?}");
+    for hidden in ["SunChannel", "SunXmlParser"] {
+        assert!(!shown.contains(&hidden), "{hidden}: {shown:?}");
+    }
+    let items = complete(&format!(
+        "{JDK_MODULES}//- /app/Main.java\npackage app;\nclass Main {{\n    void f() {{\n        InternalU$0\n    }}\n}}\n"
+    ));
+    assert!(!labels(&items).contains(&"InternalUnsafe"));
+}
+
+/// 没有 `java.base` 模块（JDK 8 的类路径）时不知道哪些包是内部的，都给。
+#[test]
+fn unimported_types_keep_sun_packages_without_modules() {
+    let items = complete(
+        r#"
+//- /lib/sun/nio/ch/SunChannel.java
+package sun.nio.ch;
+public class SunChannel {}
+//- /app/Main.java
+package app;
+class Main {
+    void f() {
+        SunC$0
+    }
+}
+"#,
+    );
+    find(&items, "SunChannel");
 }
