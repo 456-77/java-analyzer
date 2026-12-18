@@ -10,5 +10,5 @@ class Main {
         };
     }
 }
-//? complete anon_body has run()
-//? complete generic_body has "compare(String o1, String o2)"
+//? complete anon_body has "public void run() {...}"
+//? complete generic_body has "public int compare(String o1, String o2) {...}"

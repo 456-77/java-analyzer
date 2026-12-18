@@ -54,16 +54,19 @@ public class Service {
     public void remove() {}
 }
 //? complete first_arg has value readOnly rollbackFor timeout
-//? complete first_arg order rollbackFor list
+//? complete first_arg order rollbackFor String
+//? complete first_arg lacks list
 //? complete prefix first rollbackFor
 //? complete second_arg has rollbackFor timeout
 //? complete second_arg lacks readOnly list
 //? complete no_value has millis name
 //? complete no_value lacks list
 //? complete enum_value has Propagation.REQUIRED Propagation.REQUIRES_NEW Propagation.NEVER
-//? complete enum_value order Propagation.NEVER list
+//? complete enum_value order Propagation.NEVER String
+//? complete enum_value lacks list
 //? complete value_shorthand first value
 //? complete value_shorthand has RetentionPolicy.RUNTIME
 //? complete value_shorthand lacks list
 //? complete unclosed has readOnly rollbackFor
-//? complete unclosed order rollbackFor list
+//? complete unclosed order rollbackFor String
+//? complete unclosed lacks list
