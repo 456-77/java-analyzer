@@ -1810,6 +1810,782 @@ class Main {
     assert_eq!(lambda_details(&items), vec![("() -> {}", "Runnable")]);
 }
 
+fn anonymous_items(items: &[CompletionItem]) -> Vec<&CompletionItem> {
+    items
+        .iter()
+        .filter(|i| i.label.starts_with("new ") && i.label.ends_with("() {…}"))
+        .collect()
+}
+
+/// 函数式接口的实参位置：lambda 和匿名类都给，lambda 在前，方法骨架按类型实参代换。
+#[test]
+fn anonymous_class_for_functional_interface_argument() {
+    let items = complete(
+        r#"
+interface Order<T> {
+    int compare(T first, T second);
+}
+class Main {
+    void sort(Order<? super String> order) {}
+    void f() {
+        sort($0);
+    }
+}
+"#,
+    );
+    let anonymous = anonymous_items(&items);
+    assert_eq!(anonymous.len(), 1, "{:?}", labels(&items));
+    let item = anonymous[0];
+    assert_eq!(item.label, "new Order<String>() {…}");
+    assert!(item.is_snippet);
+    assert!(item.additional_edits.is_empty());
+    assert!(
+        item.insert_text.starts_with("new Order<String>() {\n"),
+        "{}",
+        item.insert_text
+    );
+    assert!(
+        item.insert_text
+            .contains("public int compare(String first, String second)")
+            && item.insert_text.contains("return 0;"),
+        "{}",
+        item.insert_text
+    );
+    assert!(item.insert_text.contains("$0"), "{}", item.insert_text);
+    let lambda = items.iter().position(|i| i.label.contains("->")).unwrap();
+    let anon = items.iter().position(|i| std::ptr::eq(i, item)).unwrap();
+    assert!(lambda < anon, "{:?}", labels(&items));
+}
+
+/// 接口有两个抽象方法时不是函数式接口：前缀为空不给，写了 `new` 才给，每个方法一个骨架。
+#[test]
+fn anonymous_class_for_non_functional_interface_needs_new_prefix() {
+    let source = |prefix: &str| {
+        format!(
+            r#"
+interface Handler {{
+    void open();
+    int close(String reason);
+}}
+class Main {{
+    void use(Handler h) {{}}
+    void f() {{
+        use({prefix}$0);
+    }}
+}}
+"#
+        )
+    };
+    assert!(anonymous_items(&complete(&source(""))).is_empty());
+    assert!(anonymous_items(&complete(&source("Hand"))).is_empty());
+    for prefix in ["n", "ne", "new"] {
+        let items = complete(&source(prefix));
+        let anonymous = anonymous_items(&items);
+        assert_eq!(anonymous.len(), 1, "{prefix}: {:?}", labels(&items));
+        let text = &anonymous[0].insert_text;
+        assert!(text.starts_with("new Handler() {"), "{text}");
+        assert!(text.contains("public void open()"), "{text}");
+        assert!(text.contains("public int close(String reason)"), "{text}");
+    }
+}
+
+/// 类型实参里的通配符取界：`? super T` 写成 `T`，`?` 写成 `Object`，`? extends` 写成它的界。
+#[test]
+fn anonymous_class_substitutes_wildcard_bounds() {
+    let items = complete(
+        r#"
+interface Mapper<A, B, C> {
+    C map(A a, B b);
+}
+class Main {
+    void use(Mapper<? super String, ?, ? extends Number> m) {}
+    void f() {
+        use(ne$0);
+    }
+}
+"#,
+    );
+    let anonymous = anonymous_items(&items);
+    assert_eq!(anonymous.len(), 1, "{:?}", labels(&items));
+    assert_eq!(
+        anonymous[0].label,
+        "new Mapper<String, Object, Number>() {…}"
+    );
+    assert!(
+        anonymous[0]
+            .insert_text
+            .contains("public Number map(String a, Object b)"),
+        "{}",
+        anonymous[0].insert_text
+    );
+}
+
+/// 返回位置和赋值位置也一样。
+#[test]
+fn anonymous_class_for_return_and_assignment() {
+    let items = complete(
+        r#"
+class Main {
+    Runnable make() {
+        return $0;
+    }
+}
+"#,
+    );
+    assert_eq!(anonymous_items(&items).len(), 1, "{:?}", labels(&items));
+
+    let items = complete(
+        r#"
+class Main {
+    Runnable r;
+    void f() {
+        r = ne$0;
+    }
+}
+"#,
+    );
+    assert_eq!(anonymous_items(&items).len(), 1, "{:?}", labels(&items));
+
+    let items = complete(
+        r#"
+class Main {
+    void f() {
+        Runnable r = $0;
+    }
+}
+"#,
+    );
+    let anonymous = anonymous_items(&items);
+    assert_eq!(anonymous.len(), 1, "{:?}", labels(&items));
+    assert!(
+        anonymous[0].insert_text.contains("public void run()"),
+        "{}",
+        anonymous[0].insert_text
+    );
+}
+
+/// 抽象类只在有可访问的无参构造器时给。
+#[test]
+fn anonymous_class_for_abstract_class_needs_no_arg_constructor() {
+    let items = complete(
+        r#"
+abstract class Base {
+    abstract int size();
+    void helper() {}
+}
+class Main {
+    void use(Base b) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let anonymous = anonymous_items(&items);
+    assert_eq!(anonymous.len(), 1, "{:?}", labels(&items));
+    assert!(
+        anonymous[0].insert_text.contains("public int size()")
+            || anonymous[0].insert_text.contains("int size()"),
+        "{}",
+        anonymous[0].insert_text
+    );
+    assert!(!anonymous[0].insert_text.contains("helper"));
+
+    for constructor in ["Base(int n) {}", "private Base() {}"] {
+        let items = complete(&format!(
+            r#"
+abstract class Base {{
+    {constructor}
+    abstract int size();
+}}
+class Main {{
+    void use(Base b) {{}}
+    void f() {{
+        use(new$0);
+    }}
+}}
+"#
+        ));
+        assert!(
+            anonymous_items(&items).is_empty(),
+            "{constructor}: {:?}",
+            labels(&items)
+        );
+    }
+
+    let items = complete(
+        r#"
+abstract class Base {
+    protected Base() {}
+    abstract int size();
+}
+class Main {
+    void use(Base b) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    assert_eq!(anonymous_items(&items).len(), 1, "{:?}", labels(&items));
+}
+
+/// 重载：每个候选在这个位置的接口各给一项，同一个类型只给一项，lambda 在前。
+#[test]
+fn anonymous_class_for_overloaded_call_is_deduplicated() {
+    let items = complete(
+        r#"
+import java.util.function.Consumer;
+class Main {
+    void run(int n) {}
+    void run(Runnable r) {}
+    void run(Runnable r, int n) {}
+    void run(Consumer<String> c) {}
+    void f() {
+        run($0);
+    }
+}
+"#,
+    );
+    let labels: Vec<&str> = anonymous_items(&items)
+        .iter()
+        .map(|i| i.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["new Runnable() {…}", "new Consumer<String>() {…}"],
+        "{labels:?}"
+    );
+}
+
+/// 没有 import 的接口、类型实参和骨架里出现的类型各加一条 import；简单名被别的类占用时不给。
+#[test]
+fn anonymous_class_adds_imports() {
+    let source = |main_extra: &str| {
+        format!(
+            r#"
+//- /dep/Handler.java
+package dep;
+public interface Handler<T> {{
+    void handle(T value, dep.model.Item item);
+}}
+//- /dep/model/Item.java
+package dep.model;
+public class Item {{}}
+//- /dep/model/Other.java
+package dep.model;
+public class Other {{}}
+//- /app/Main.java
+package app;
+{main_extra}
+class Main {{
+    void use(dep.Handler<dep.model.Other> h) {{}}
+    void f() {{
+        use(new$0);
+    }}
+}}
+"#
+        )
+    };
+    let items = complete(&source(""));
+    let anonymous = anonymous_items(&items);
+    assert_eq!(anonymous.len(), 1, "{:?}", labels(&items));
+    let item = anonymous[0];
+    assert_eq!(item.label, "new Handler<Other>() {…}");
+    assert!(
+        item.insert_text
+            .contains("public void handle(Other value, Item item)"),
+        "{}",
+        item.insert_text
+    );
+    // 同一组的 import 合并成一个编辑，条目之间没有空行
+    assert_eq!(
+        item.additional_edits.len(),
+        1,
+        "{:?}",
+        item.additional_edits
+    );
+    assert_eq!(
+        item.additional_edits[0].new_text,
+        "\n\nimport dep.Handler;\nimport dep.model.Item;\nimport dep.model.Other;"
+    );
+
+    // 简单名 `Item` 已经是别的类：骨架写不出来，不给
+    let items = complete(&source("class Item {}"));
+    assert!(anonymous_items(&items).is_empty(), "{:?}", labels(&items));
+}
+
+/// 被调方法自己的类型变量还没有确定时，写不出类型实参：不给。
+#[test]
+fn no_anonymous_class_with_unresolved_method_type_parameter() {
+    let items = complete(
+        r#"
+interface Order<T> {
+    int compare(T first, T second);
+}
+class Main {
+    <T> void take(Order<T> order) {}
+    void f() {
+        take(ne$0);
+    }
+}
+"#,
+    );
+    assert!(anonymous_items(&items).is_empty(), "{:?}", labels(&items));
+}
+
+fn only_anonymous<'a>(items: &'a [CompletionItem], what: &str) -> &'a CompletionItem {
+    let anonymous = anonymous_items(items);
+    assert_eq!(anonymous.len(), 1, "{what}: {:?}", labels(items));
+    anonymous[0]
+}
+
+/// 成员类写成 `Map.Entry`：要看最外层的 `Map` 在不在作用域里，不能 import `Map.Entry`。
+#[test]
+fn anonymous_class_with_nested_member_types() {
+    let source = |imports: &str, declarations: &str| {
+        format!(
+            r#"
+{imports}
+interface Visitor<T> {{
+    void visit(T value);
+}}
+{declarations}
+class Main {{
+    void use(Visitor<java.util.Map.Entry<String, Integer>> v) {{}}
+    void f() {{
+        use(new$0);
+    }}
+}}
+"#
+        )
+    };
+    let items = complete(&source("import java.util.Map;", ""));
+    let item = only_anonymous(&items, "Map imported");
+    assert_eq!(item.label, "new Visitor<Map.Entry<String, Integer>>() {…}");
+    assert!(
+        item.additional_edits.is_empty(),
+        "{:?}",
+        item.additional_edits
+    );
+    assert!(
+        item.insert_text
+            .contains("public void visit(Map.Entry<String, Integer> value)"),
+        "{}",
+        item.insert_text
+    );
+
+    let items = complete(&source("", ""));
+    let item = only_anonymous(&items, "Map not imported");
+    assert_eq!(
+        item.additional_edits.len(),
+        1,
+        "{:?}",
+        item.additional_edits
+    );
+    assert!(
+        item.additional_edits[0]
+            .new_text
+            .contains("import java.util.Map;"),
+        "{:?}",
+        item.additional_edits
+    );
+    assert!(!item.additional_edits[0].new_text.contains("Entry"));
+
+    // `Map` 是本文件里的另一个类
+    let items = complete(&source("", "class Map {}"));
+    assert!(anonymous_items(&items).is_empty(), "{:?}", labels(&items));
+}
+
+/// 几条 import 合并成一个编辑，带完整的文本：没有 import、已经有 import、没有 package 的文件。
+#[test]
+fn anonymous_class_merges_imports_into_one_edit() {
+    let dep = r#"
+//- /dep/Handler.java
+package dep;
+public interface Handler<T> {
+    void handle(T value, dep.model.Item item);
+}
+//- /dep/model/Item.java
+package dep.model;
+public class Item {}
+//- /dep/model/Other.java
+package dep.model;
+public class Other {}
+//- /app/Main.java
+"#;
+    let main = |header: &str| {
+        format!(
+            "{dep}{header}\nclass Main {{\n    void use(dep.Handler<dep.model.Other> h) {{}}\n    void f() {{\n        use(new$0);\n    }}\n}}\n"
+        )
+    };
+    let texts = |source: String| -> Vec<String> {
+        let items = complete(&source);
+        only_anonymous(&items, "imports")
+            .additional_edits
+            .iter()
+            .map(|edit| edit.new_text.clone())
+            .collect()
+    };
+    assert_eq!(
+        texts(main("package app;\n")),
+        vec!["\n\nimport dep.Handler;\nimport dep.model.Item;\nimport dep.model.Other;"]
+    );
+    assert_eq!(
+        texts(main("package app;\nimport java.util.List;\n")),
+        vec!["import dep.Handler;\nimport dep.model.Item;\nimport dep.model.Other;\n"]
+    );
+    assert_eq!(
+        texts(main("")),
+        vec!["import dep.Handler;\nimport dep.model.Item;\nimport dep.model.Other;\n\n"]
+    );
+}
+
+/// 自动 import 关闭：接口写全限定名，骨架里要 import 的类型写不出来，不给。
+#[test]
+fn anonymous_class_without_auto_import_qualifies_the_interface() {
+    let source = |signature: &str| {
+        format!(
+            r#"
+//- /dep/Handler.java
+package dep;
+public interface Handler {{
+    {signature}
+}}
+//- /dep/Item.java
+package dep;
+public class Item {{}}
+//- /app/Main.java
+package app;
+class Main {{
+    void use(dep.Handler h) {{}}
+    void f() {{
+        use(new$0);
+    }}
+}}
+"#
+        )
+    };
+    let config = CompletionConfig {
+        auto_import: false,
+        ..CompletionConfig::default()
+    };
+    let complete_manual = |text: &str| {
+        let fx = fixture(text);
+        let (file, _, offset) = fx.position();
+        completions(&fx.db, file, offset, &config).items
+    };
+    let items = complete_manual(&source("void run();"));
+    let item = only_anonymous(&items, "qualified");
+    assert_eq!(item.label, "new dep.Handler() {…}");
+    assert!(item.additional_edits.is_empty());
+    assert!(
+        item.insert_text.starts_with("new dep.Handler() {"),
+        "{}",
+        item.insert_text
+    );
+
+    let items = complete_manual(&source("void run(Item item);"));
+    assert!(anonymous_items(&items).is_empty(), "{:?}", labels(&items));
+}
+
+/// `?` 写成类型参数声明的上界；有复杂上界时不给。
+#[test]
+fn anonymous_class_unbounded_wildcard_uses_declared_bound() {
+    let source = |declaration: &str, ty: &str| {
+        format!(
+            r#"
+{declaration}
+class Main {{
+    void use({ty} h) {{}}
+    void f() {{
+        use(new$0);
+    }}
+}}
+"#
+        )
+    };
+    let items = complete(&source(
+        "interface Handler<T extends Number> {\n    void handle(T value);\n}",
+        "Handler<?>",
+    ));
+    let item = only_anonymous(&items, "bounded");
+    assert_eq!(item.label, "new Handler<Number>() {…}");
+    assert!(
+        item.insert_text
+            .contains("public void handle(Number value)"),
+        "{}",
+        item.insert_text
+    );
+
+    let items = complete(&source(
+        "interface Handler<T> {\n    void handle(T value);\n}",
+        "Handler<?>",
+    ));
+    assert_eq!(
+        only_anonymous(&items, "unbounded").label,
+        "new Handler<Object>() {…}"
+    );
+
+    let items = complete(&source(
+        "interface Handler<T extends Comparable<T>> {\n    void handle(T value);\n}",
+        "Handler<?>",
+    ));
+    assert!(anonymous_items(&items).is_empty(), "{:?}", labels(&items));
+}
+
+/// 同名不同形参的具体方法不算实现；抽象类里重新声明成抽象的 `toString` 要实现，接口里的不用。
+#[test]
+fn anonymous_class_stub_selection() {
+    let items = complete(
+        r#"
+abstract class Base {
+    abstract void f(int count);
+    void f(String name) {}
+    abstract void g(String name);
+    void g(String name, int n) {}
+}
+class Main {
+    void use(Base b) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let text = &only_anonymous(&items, "overloads").insert_text;
+    assert!(text.contains("void f(int count)"), "{text}");
+    assert!(text.contains("void g(String name)"), "{text}");
+    assert!(!text.contains("void h("), "{text}");
+
+    // 父类的具体方法按类型实参代换后比较：`h(T)` 在 `Generic<String>` 里已经被 `h(String)` 实现
+    let items = complete(
+        r#"
+abstract class Generic<T> {
+    abstract void h(T value);
+    abstract void k(T value);
+}
+abstract class Sub extends Generic<String> {
+    void h(String value) {}
+}
+class Main {
+    void use(Sub s) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let text = &only_anonymous(&items, "generic").insert_text;
+    assert!(text.contains("void k(String value)"), "{text}");
+    assert!(!text.contains("void h("), "{text}");
+
+    let items = complete(
+        r#"
+abstract class Base {
+    public abstract String toString();
+    abstract void run();
+}
+class Main {
+    void use(Base b) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let text = &only_anonymous(&items, "abstract toString").insert_text;
+    assert!(text.contains("public String toString()"), "{text}");
+
+    let items = complete(
+        r#"
+interface Task {
+    String toString();
+    boolean equals(Object other);
+    void run();
+}
+class Main {
+    void use(Task t) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let text = &only_anonymous(&items, "interface Object methods").insert_text;
+    assert!(text.contains("public void run()"), "{text}");
+    assert!(
+        !text.contains("toString") && !text.contains("equals"),
+        "{text}"
+    );
+}
+
+/// 默认方法不生成，继承来的抽象方法只生成一次，protected 抽象方法保持 protected，
+/// 数组和可变参数照原样写。
+#[test]
+fn anonymous_class_stub_signatures() {
+    let items = complete(
+        r#"
+interface A {
+    void a();
+}
+interface B extends A {
+    void b(int[] ids, String... names);
+    default void c() {}
+}
+class Main {
+    void use(B b) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let text = &only_anonymous(&items, "inherited").insert_text;
+    assert_eq!(text.matches("public void a()").count(), 1, "{text}");
+    assert!(
+        text.contains("public void b(int[] ids, String... names)"),
+        "{text}"
+    );
+    assert!(!text.contains(" c()"), "{text}");
+
+    let items = complete(
+        r#"
+abstract class Base {
+    protected abstract void tick();
+    abstract void local();
+}
+class Main {
+    void use(Base b) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let text = &only_anonymous(&items, "visibility").insert_text;
+    assert!(text.contains("    protected void tick()"), "{text}");
+    assert!(
+        text.contains("    void local()") && !text.contains("public void local"),
+        "{text}"
+    );
+}
+
+/// 标识符里的 `$` 在片段里要转义。
+#[test]
+fn anonymous_class_escapes_snippet_characters() {
+    let items = complete(
+        r#"
+interface Hook$ {
+    void on$Event(String na$me);
+}
+class Main {
+    void use(Hook$ h) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#,
+    );
+    let item = only_anonymous(&items, "dollar");
+    assert_eq!(item.label, "new Hook$() {…}");
+    assert!(
+        item.insert_text.starts_with("new Hook\\$() {"),
+        "{}",
+        item.insert_text
+    );
+    assert!(
+        item.insert_text
+            .contains("public void on\\$Event(String na\\$me)"),
+        "{}",
+        item.insert_text
+    );
+}
+
+/// Java 8 之前没有 lambda，前缀为空时匿名类照样给（函数式接口）。
+#[test]
+fn anonymous_class_for_functional_interface_before_java_8() {
+    let source = r#"
+class Main {
+    void run(Runnable r) {}
+    void f() {
+        run($0);
+    }
+}
+"#;
+    let items = complete_at_level(source, 7);
+    assert_eq!(only_anonymous(&items, "java 7").label, "new Runnable() {…}");
+    assert!(lambda_details(&items).is_empty());
+}
+
+/// `final` 类、`Object`、枚举、未知类型和不可见的类型不给。
+#[test]
+fn no_anonymous_class_for_unsuitable_types() {
+    for (declarations, ty) in [
+        ("final class Sealed {}", "Sealed"),
+        ("enum Color { RED }", "Color"),
+        ("class Plain {}", "Plain"),
+        (
+            "sealed interface Shape permits Circle {}\nfinal class Circle implements Shape {}",
+            "Shape",
+        ),
+        ("", "Object"),
+        ("", "String"),
+        ("", "Missing"),
+    ] {
+        let items = complete(&format!(
+            r#"
+{declarations}
+class Main {{
+    void use({ty} value) {{}}
+    void f() {{
+        use(new$0);
+    }}
+}}
+"#
+        ));
+        assert!(
+            anonymous_items(&items).is_empty(),
+            "{ty}: {:?}",
+            labels(&items)
+        );
+    }
+}
+
+/// 不带快照支持的客户端、和没有可实现方法（泛型方法）的接口不给。
+#[test]
+fn no_anonymous_class_without_snippets_or_with_generic_methods() {
+    let source = r#"
+interface Converter {
+    <R> R convert(String value);
+}
+class Main {
+    void use(Converter c, Runnable r) {}
+    void f() {
+        use(new$0);
+    }
+}
+"#;
+    assert!(anonymous_items(&complete(source)).is_empty());
+
+    let fx = fixture(
+        r#"
+class Main {
+    void f() {
+        Runnable r = $0;
+    }
+}
+"#,
+    );
+    let (file, _, offset) = fx.position();
+    let config = CompletionConfig {
+        snippets: false,
+        ..CompletionConfig::default()
+    };
+    let items = completions(&fx.db, file, offset, &config).items;
+    assert!(anonymous_items(&items).is_empty(), "{:?}", labels(&items));
+}
+
 /// 一个只有静态字段和静态方法的二进制类（字段是 `int`，方法是 `()int`，都是 public static）。
 fn binary_class(name: &str, fields: &[&str], methods: &[&str]) -> Vec<u8> {
     use classfile::access;

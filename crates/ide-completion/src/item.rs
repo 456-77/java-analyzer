@@ -668,7 +668,9 @@ impl Completions {
                 } else if needs_body {
                     // 需要实现的抽象方法都生成出来；生成不了时（泛型方法、不知道类型实参）给空的类体
                     match crate::extras::anonymous_class_stubs(ctx, class, &insert) {
-                        Some((header, body)) => insert = format!("{header}() {body}"),
+                        Some((header, body)) => {
+                            insert = format!("{}() {body}", crate::extras::snippet_escape(&header));
+                        }
                         None => {
                             let indent = &ctx.indent;
                             let diamond = type_args(9);

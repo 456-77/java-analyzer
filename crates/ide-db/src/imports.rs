@@ -97,6 +97,36 @@ pub fn insert_import(db: &dyn Db, file: SourceFile, qualified_name: &str) -> Tex
     insert_import_line(db, file, qualified_name, false)
 }
 
+/// 一次插入几条 import：同一组里的合并成一个编辑（按字母序连在一起，位置由组里第一条决定），
+/// 不会在每条之间多出空行。
+pub fn insert_imports(db: &dyn Db, file: SourceFile, qualified_names: &[String]) -> Vec<TextEdit> {
+    let layout = import_layout(db, file);
+    let mut names: Vec<&String> = qualified_names.iter().collect();
+    names.sort_by_key(|name| (layout.group_of(name, false), name.as_str()));
+    names.dedup();
+    let mut edits: Vec<TextEdit> = Vec::new();
+    let mut start = 0;
+    while start < names.len() {
+        let group = layout.group_of(names[start], false);
+        let end = names[start..]
+            .iter()
+            .position(|name| layout.group_of(name, false) != group)
+            .map_or(names.len(), |len| start + len);
+        let mut edit = insert_import(db, file, names[start]);
+        if end - start > 1 {
+            let first = format!("import {};", names[start]);
+            let lines: Vec<String> = names[start..end]
+                .iter()
+                .map(|name| format!("import {name};"))
+                .collect();
+            edit.new_text = edit.new_text.replacen(&first, &lines.join("\n"), 1);
+        }
+        edits.push(edit);
+        start = end;
+    }
+    edits
+}
+
 /// 生成插入 `import static <qualified_member>;` 的编辑，例如 `java.util.stream.Collectors.toList`。
 pub fn insert_static_import(db: &dyn Db, file: SourceFile, qualified_member: &str) -> TextEdit {
     insert_import_line(db, file, qualified_member, true)

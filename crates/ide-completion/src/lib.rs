@@ -168,6 +168,7 @@ pub fn completions(
             prefix_dependent = true;
             if switch_scrutinee.is_none() {
                 smart::lambda_for_expected(&mut acc, &ctx);
+                smart::anonymous_for_expected(&mut acc, &ctx);
                 smart::constants_of_expected(&mut acc, &ctx);
                 smart::class_literals_of_expected(&mut acc, &ctx);
             }

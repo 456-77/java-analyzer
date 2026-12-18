@@ -286,6 +286,194 @@ fn class_qualifier(
     }
 }
 
+/// 期望类型是接口或抽象类：给出匿名类片段 `new Comparator<String>() { ... }`，每个需要实现的
+/// 抽象方法一个骨架（和 `new Foo|` 选中接口时生成的相同）。
+///
+/// 位置上不是每个接口形参都值得给一项：前缀为空时只给函数式接口（和 lambda 一起，排在它后面），
+/// 其他接口和抽象类要先写 `n` / `ne` / `new`。抽象类只在有可访问的无参构造器时给。
+/// 重载调用的实参位置按每个候选的形参类型各给一项，去重。
+pub(crate) fn anonymous_for_expected(acc: &mut Completions, ctx: &CompletionContext<'_>) {
+    if !ctx.config.snippets || !"new".starts_with(ctx.prefix.as_str()) {
+        return;
+    }
+    let mut added: Vec<Ty> = Vec::new();
+    if ctx.overload_expected_tys.is_empty() {
+        if let Some(expected) = &ctx.expected_ty {
+            add_anonymous(acc, ctx, expected, &mut added);
+        }
+        return;
+    }
+    for expected in &ctx.overload_expected_tys {
+        add_anonymous(acc, ctx, expected, &mut added);
+    }
+}
+
+/// 类型实参换成能写在 `new` 后面的样子：通配符取它的界（`? super T` → `T`，`?` → `Object`）。
+/// 实参里有不在作用域里的类型变量（被调方法自己的 `T`）、推断不出的部分、或者是原始类型时返回 `None`。
+fn anonymous_target(ctx: &CompletionContext<'_>, expected: &Ty) -> Option<Ty> {
+    let db = ctx.db;
+    let Ty::Class(class, args) = expected else {
+        return None;
+    };
+    let data = class_data(db, *class)?;
+    if args.len() != data.type_params.len() {
+        return None;
+    }
+    let mut bounded: Vec<Ty> = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        // `?` 写成声明的上界：`Handler<T extends Number>` 的 `Handler<?>` 不能是 `Handler<Object>`
+        if matches!(arg, Ty::Wildcard(hir::Wildcard::Unbounded)) {
+            let param = hir::TypeParamId {
+                owner: hir::GenericOwner::Class(*class),
+                idx: idx as u32,
+            };
+            match hir::type_param_bounds(db, param).as_slice() {
+                [] => bounded.push(Ty::object(db)),
+                [bound] if !bound.mentions_params_where(&|_| true) => bounded.push(bound.clone()),
+                _ => return None,
+            }
+        } else {
+            bounded.push(arg.wildcard_bound(db));
+        }
+    }
+    let args = bounded;
+    let ty = Ty::Class(*class, args.into());
+    let enclosing = ctx.enclosing_classes();
+    let in_scope = |param: hir::TypeParamId| match param.owner {
+        hir::GenericOwner::Class(owner) => enclosing.contains(&owner),
+        hir::GenericOwner::Method(owner) => ctx.body == Some(hir::BodyId::Method(owner)),
+    };
+    (!ty.contains_unknown() && !ty.mentions_params_where(&|param| !in_scope(param))).then_some(ty)
+}
+
+/// 接口，或有可访问无参构造器的抽象类；`final` / `sealed` / 不可见 / 缺外层实例的类型不行。
+fn can_be_anonymous_super(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
+    let db = ctx.db;
+    let Some(data) = class_data(db, class) else {
+        return false;
+    };
+    if data.flags.is_final()
+        || data.flags.contains(hir::Modifiers::SEALED)
+        || !crate::item::class_accessible(ctx, class)
+        || !ctx.can_instantiate_unqualified(class)
+    {
+        return false;
+    }
+    match data.kind {
+        ClassKind::Interface => true,
+        ClassKind::Class if data.flags.is_abstract() => {
+            let mut constructors = data.constructors().peekable();
+            // 没有声明构造器时有默认的无参构造器
+            constructors.peek().is_none()
+                || constructors.any(|(_, ctor)| {
+                    ctor.params.is_empty()
+                        && match ctor.flags.visibility() {
+                            hir::Visibility::Public | hir::Visibility::Protected => true,
+                            _ => hir::is_accessible(db, ctor.flags, class, ctx.enclosing_class),
+                        }
+                })
+        }
+        _ => false,
+    }
+}
+
+fn add_anonymous(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    expected: &Ty,
+    added: &mut Vec<Ty>,
+) {
+    let db = ctx.db;
+    let Some(class) = expected.as_class() else {
+        return;
+    };
+    if !can_be_anonymous_super(ctx, class) {
+        return;
+    }
+    let Some(target) = anonymous_target(ctx, expected) else {
+        return;
+    };
+    // 前缀为空时只给函数式接口
+    if ctx.prefix.is_empty() && hir::functional_method(db, &target).is_none() {
+        return;
+    }
+    if added.contains(&target) {
+        return;
+    }
+    let Some(data) = class_data(db, class) else {
+        return;
+    };
+    // 接口本身的名字：简单名对不上这个类时写全限定名，不在作用域里时加 import
+    let mut imports: Vec<String> = Vec::new();
+    let name = match hir::resolve_simple_type(db, &ctx.scope, &data.name) {
+        Some(hir::TypeNs::Class(found)) if found == class => data.name.to_string(),
+        Some(_) => match importable_name(db, class) {
+            Some(qualified) => qualified,
+            None => return,
+        },
+        None => {
+            let Some(qualified) = importable_name(db, class) else {
+                return;
+            };
+            if ctx.config.auto_import {
+                imports.push(qualified);
+                data.name.to_string()
+            } else {
+                qualified
+            }
+        }
+    };
+    let Some(stubs) = crate::extras::anonymous_stubs_for(ctx, &target, &name, "") else {
+        return;
+    };
+    // 骨架里写出来的类型：`Map.Entry` 这样的成员类要看最外层的类（`Map`）在不在作用域里
+    let mut written: Vec<ClassId> = Vec::new();
+    for other in stubs.classes {
+        let outermost = hir::outermost_class(db, other);
+        if outermost != class && !written.contains(&outermost) {
+            written.push(outermost);
+        }
+    }
+    for other in written {
+        let Some(other_data) = class_data(db, other) else {
+            continue;
+        };
+        match hir::resolve_simple_type(db, &ctx.scope, &other_data.name) {
+            Some(hir::TypeNs::Class(found)) if found == other => {}
+            Some(_) => return,
+            None => match importable_name(db, other) {
+                Some(qualified) if ctx.config.auto_import => {
+                    if !imports.contains(&qualified) {
+                        imports.push(qualified);
+                    }
+                }
+                _ => return,
+            },
+        }
+    }
+    let edits = ide_db::imports::insert_imports(db, ctx.file, &imports);
+    let rank = i32::try_from(added.len()).unwrap_or(i32::MAX);
+    let label = format!("new {}() {{…}}", stubs.header);
+    let text = format!(
+        "new {}() {}",
+        crate::extras::snippet_escape(&stubs.header),
+        stubs.body
+    );
+    let detail = base_db::tr!("匿名类", "Anonymous class");
+    // 排在 lambda（`LOCAL + EXPECTED_TYPE + 5`）和同类型的局部变量后面
+    let item = acc.add_snippet(
+        ctx,
+        &label,
+        &detail,
+        &text,
+        score::TYPE_IN_SCOPE + score::EXPECTED_TYPE + 5 - rank,
+    );
+    if let Some(item) = item {
+        item.additional_edits = edits;
+        added.push(target);
+    }
+}
+
 /// 期望类型是某个类时，它自己的静态常量（`TimeUnit.SECONDS`、`BigDecimal.ZERO`）
 /// 和返回该类型的静态工厂方法（`Duration.ofSeconds(…)`、`List.of(…)`）。
 pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionContext<'_>) {
