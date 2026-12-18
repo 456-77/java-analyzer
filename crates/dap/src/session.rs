@@ -35,6 +35,9 @@ pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 启动的 JVM 连回调试器的最长等待时间
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// `VirtualMachine.CapabilitiesNew` 里 `canPopFrames` 的下标
+const CAN_POP_FRAMES: usize = 10;
+
 /// 单步时跳过的类：JDK 自己的代码
 const STEP_EXCLUDES: &[&str] = &["java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*"];
 
@@ -144,6 +147,8 @@ struct ActiveStep {
     consumed: bool,
     /// 计数被求值用掉后重新安装过：起点已经不是用户发起单步的位置
     rearmed: bool,
+    /// `restartFrame` 弹出帧后重新进入方法的单步：停下时报 `restart`
+    restart: bool,
 }
 
 /// 用户发起单步的位置：栈深和栈顶帧的位置。
@@ -240,6 +245,8 @@ pub struct Session {
     pub(crate) class_files: ClassFiles,
     /// 目标 JVM 是否支持替换类（第一次用时查询）
     pub(crate) can_redefine: Option<bool>,
+    /// 目标 JVM 是否支持弹出栈帧（第一次用时查询）
+    can_pop_frames: Option<bool>,
     /// 已加载的类：`(Java 名字, 类 ID)`，按名字排序（补全类型和包用）。停下或继续运行时清空
     pub(crate) loaded_names: Option<Rc<Vec<(String, u64)>>>,
     terminated_sent: bool,
@@ -288,6 +295,7 @@ impl Session {
             class_sources: HashMap::new(),
             class_files: ClassFiles::default(),
             can_redefine: None,
+            can_pop_frames: None,
             loaded_names: None,
             terminated_sent: false,
             done: false,
@@ -383,6 +391,7 @@ impl Session {
             "source" => self.source(args),
             "exceptionInfo" => self.exception_info(args),
             "redefineClasses" => self.redefine_classes(args),
+            "restartFrame" => self.restart_frame(args),
             "terminate" => self.terminate(),
             "disconnect" => self.disconnect(args),
             other => Err(anyhow::anyhow!(tr!(
@@ -433,6 +442,7 @@ impl Session {
             "supportsDelayedStackTraceLoading": true,
             // 自定义请求 `redefineClasses`（热替换）
             "supportsRedefineClasses": true,
+            "supportsRestartFrame": true,
             "exceptionBreakpointFilters": [
                 { "filter": "caught", "label": "Caught Exceptions", "default": false },
                 { "filter": "uncaught", "label": "Uncaught Exceptions", "default": false },
@@ -677,6 +687,7 @@ impl Session {
         let conn = Connection::handshake(stream, self.events_tx.clone(), REPLY_TIMEOUT)?;
         let vm = Rc::new(Vm::new(conn)?);
         self.can_redefine = None;
+        self.can_pop_frames = None;
         match vm.version() {
             Ok(version) => tracing::info!("已连接到 {version}"),
             Err(err) => tracing::warn!("读取 JVM 版本失败: {err:#}"),
@@ -926,7 +937,7 @@ impl Session {
                                 merge(
                                     &mut stop,
                                     Stop {
-                                        reason: "step",
+                                        reason: if active.restart { "restart" } else { "step" },
                                         thread: *thread,
                                         description: None,
                                         text: None,
@@ -1036,7 +1047,7 @@ impl Session {
                         && step_suspension_readable(vm, thread)
                     {
                         stop = Some(Stop {
-                            reason: "step",
+                            reason: if step.restart { "restart" } else { "step" },
                             thread,
                             description: None,
                             text: None,
@@ -1240,10 +1251,85 @@ impl Session {
                 origin,
                 consumed: false,
                 rearmed: false,
+                restart: false,
             },
         )?;
         self.resume_all()?;
         Ok(Value::Null)
+    }
+
+    /// `restartFrame`：弹出这一帧和它上面的帧，线程回到调用它的那条指令，再单步进入，
+    /// 停在方法开头（热替换之后让正在执行的方法用上新代码）。
+    fn restart_frame(&mut self, args: &Value) -> anyhow::Result<Value> {
+        let vm = self.vm()?;
+        let frame = self.frame_arg(args)?;
+        anyhow::ensure!(
+            self.can_pop_frames()?,
+            trs!(
+                "目标 JVM 不支持弹出栈帧",
+                "The target JVM does not support popping frames"
+            )
+        );
+        // 帧 ID 在线程恢复过之后会失效：按位置重新取
+        let frames = vm.frames(frame.thread, 0, -1)?;
+        let depth = frame.depth as usize;
+        let (target, _) = *frames.get(depth).context(trs!(
+            "栈帧已经失效（程序已经继续运行）",
+            "The stack frame is no longer valid (the program has resumed)"
+        ))?;
+        anyhow::ensure!(
+            depth + 1 < frames.len(),
+            trs!(
+                "线程最底下的帧不能重新开始",
+                "The bottom frame of a thread cannot be restarted"
+            )
+        );
+        let native = |location: &Location| {
+            vm.method(location.class, location.method)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.is_native())
+        };
+        // 弹出的帧里、以及回到的调用方都不能是 native 方法
+        anyhow::ensure!(
+            !frames[..=depth + 1].iter().any(|(_, l)| native(l)),
+            trs!(
+                "native 方法的帧不能重新开始",
+                "A frame in or called from a native method cannot be restarted"
+            )
+        );
+        self.clear_step_request();
+        vm.pop_frames(frame.thread, target)?;
+        self.install_step_request(
+            &vm,
+            ActiveStep {
+                request: 0,
+                thread: frame.thread,
+                depth: StepDepth::Into,
+                skip_synthetics: self.step_filters.skip_synthetics,
+                origin: None,
+                consumed: false,
+                rearmed: false,
+                restart: true,
+            },
+        )?;
+        self.resume_all()?;
+        Ok(Value::Null)
+    }
+
+    /// 目标 JVM 是否支持 `PopFrames`（`canPopFrames`，第一次用时查询）。
+    fn can_pop_frames(&mut self) -> anyhow::Result<bool> {
+        if let Some(can) = self.can_pop_frames {
+            return Ok(can);
+        }
+        let can = self
+            .vm()?
+            .capabilities()?
+            .get(CAN_POP_FRAMES)
+            .copied()
+            .unwrap_or(false);
+        self.can_pop_frames = Some(can);
+        Ok(can)
     }
 
     fn pause(&mut self, args: &Value) -> anyhow::Result<Value> {
@@ -1321,6 +1407,16 @@ impl Session {
             .filter(|&l| l > 0)
             .map_or(total, |l| l as usize);
         let column = if self.columns_start_at1 { 1 } else { 0 };
+        let can_pop = self.can_pop_frames().unwrap_or(false);
+        let native: Vec<bool> = frames
+            .iter()
+            .map(|(_, location)| {
+                vm.method(location.class, location.method)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.is_native())
+            })
+            .collect();
         let mut result = Vec::new();
         for (depth, (frame, location)) in frames.into_iter().enumerate().skip(start).take(levels) {
             let id = self.new_handle();
@@ -1349,6 +1445,9 @@ impl Session {
                 "line": if line > 0 { self.line_to_client(line) } else { 0 },
                 "column": column,
             });
+            // 不是最底下的帧，自己和调用方都不是 native 方法
+            let can_restart = can_pop && depth + 1 < total && !native[depth] && !native[depth + 1];
+            entry["canRestart"] = json!(can_restart);
             match self.source_of_class(&vm, location.class) {
                 Some(source) => entry["source"] = source,
                 None => entry["presentationHint"] = json!("subtle"),

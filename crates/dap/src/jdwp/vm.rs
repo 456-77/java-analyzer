@@ -63,6 +63,7 @@ mod cmd {
     pub const SF_GET_VALUES: (u8, u8) = (16, 1);
     pub const SF_SET_VALUES: (u8, u8) = (16, 2);
     pub const SF_THIS_OBJECT: (u8, u8) = (16, 3);
+    pub const SF_POP_FRAMES: (u8, u8) = (16, 4);
     pub const COR_REFLECTED_TYPE: (u8, u8) = (17, 1);
 }
 
@@ -75,6 +76,7 @@ pub const CLASS_STATUS_PREPARED: i32 = 2;
 const ACC_STATIC: i32 = 0x0008;
 const ACC_BRIDGE: i32 = 0x0040;
 const ACC_VARARGS: i32 = 0x0080;
+const ACC_NATIVE: i32 = 0x0100;
 const ACC_INTERFACE: i32 = 0x0200;
 const ACC_SYNTHETIC: i32 = 0x1000;
 /// JDWP 用高 4 位表示通过 `Synthetic` 属性标记的合成成员（早于 `ACC_SYNTHETIC` 的类文件）
@@ -100,6 +102,10 @@ impl MethodInfo {
 
     pub fn is_varargs(&self) -> bool {
         self.modifiers & ACC_VARARGS != 0
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.modifiers & ACC_NATIVE != 0
     }
 
     /// 编译器生成的方法（桥接方法、访问器、lambda 方法等）
@@ -698,6 +704,13 @@ impl Vm {
         let mut w = self.writer();
         w.object(thread).frame(frame).i32(1).i32(slot).value(value);
         self.send(cmd::SF_SET_VALUES, w.finish()).map(drop)
+    }
+
+    /// 弹出 `frame` 和它上面的所有帧：线程回到调用 `frame` 的那条指令上，继续运行时重新调用。
+    pub fn pop_frames(&self, thread: u64, frame: u64) -> anyhow::Result<()> {
+        let mut w = self.writer();
+        w.object(thread).frame(frame);
+        self.send(cmd::SF_POP_FRAMES, w.finish()).map(drop)
     }
 
     pub fn this_object(&self, thread: u64, frame: u64) -> anyhow::Result<Value> {

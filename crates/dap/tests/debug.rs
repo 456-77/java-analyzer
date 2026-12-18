@@ -1997,6 +1997,65 @@ public class Loop {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `restartFrame`：弹出栈帧后停在方法开头，参数不变；线程最底下的帧不能重新开始。
+#[test]
+fn restart_frame_stops_at_the_start_of_the_method() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("restart-frame");
+    let source = dir.join("src/demo/Restart.java");
+    write(
+        &source,
+        "package demo;\n\npublic class Restart {\n    public static void main(String[] args) {\n        System.out.println(\"result \" + work(5));\n    }\n\n    static int work(int n) {\n        int a = n + 1;\n        int b = a * 2;\n        return b;\n    }\n}\n",
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    assert_eq!(client.caps["supportsRestartFrame"], json!(true));
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Restart",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 10}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let body = client.request("stackTrace", json!({"threadId": thread}));
+    let frames = body["stackFrames"].as_array().unwrap().clone();
+    assert_eq!(frames[0]["name"], json!("demo.Restart.work"));
+    assert_eq!(frames[0]["line"], json!(10));
+    assert_eq!(frames[0]["canRestart"], json!(true), "{}", frames[0]);
+    // `main` 是线程最底下的帧
+    let bottom = frames.last().unwrap();
+    assert_eq!(bottom["name"], json!("demo.Restart.main"));
+    assert_eq!(bottom["canRestart"], json!(false), "{bottom}");
+    let refused = client.response("restartFrame", json!({"frameId": bottom["id"]}));
+    assert_eq!(refused["success"], json!(false), "{refused}");
+
+    client.request("restartFrame", json!({"frameId": frames[0]["id"]}));
+    let thread = client.wait_stopped("restart");
+    let (frame, name, line, _) = client.top_frame(thread);
+    assert_eq!((name.as_str(), line), ("demo.Restart.work", 9));
+    assert_eq!(client.evaluate(frame, "n"), "5");
+
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": []}),
+    );
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_output("result 12");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 fn hot_source(body: &str, extra: &str) -> String {
     format!(
         r#"package demo;
