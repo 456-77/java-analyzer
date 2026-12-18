@@ -2,12 +2,13 @@
 //!
 //! 实现的部分：父 POM 继承、属性插值、`dependencyManagement`、BOM import、scope、
 //! exclusion、最近者优先的版本仲裁、构件 relocation、profile（`activeByDefault`，以及按 JDK 版本、
-//! 操作系统、属性、文件是否存在激活的）、`.mvn/maven.config` 里 `-D` 定义的属性、多模块 reactor。
+//! 操作系统、属性、文件是否存在激活的）、`.mvn/maven.config` 里 `-D` 定义的属性和 `-P` 激活的 profile、
+//! 多模块 reactor。
 //!
 //! 本地仓库缺的构件交给 `mvn` 下载（见 [`import`]）。
 //!
 //! 没有实现的部分（遇到时依赖会缺失，由调用方决定是否回退到 `mvn` 命令行）：
-//! 版本区间的完整语义、`-P` 激活的 profile、改变源码目录的插件。
+//! 版本区间的完整语义、`settings.xml` 里的 profile、改变源码目录的插件。
 
 use std::{
     cmp::Ordering,
@@ -519,6 +520,10 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 fn read_raw_pom(path: &Path) -> Option<RawPom> {
+    read_raw_pom_as(path, PomRole::Project)
+}
+
+fn read_raw_pom_as(path: &Path, role: PomRole) -> Option<RawPom> {
     let content = xml::read(path)?;
     let root = xml::parse(&content)?;
     if root.name != "project" {
@@ -556,21 +561,45 @@ fn read_raw_pom(path: &Path) -> Option<RawPom> {
     }
     if let Some(profiles) = root.child("profiles") {
         let dir = path.parent().unwrap_or(Path::new("."));
-        let profiles: Vec<&XmlNode> = profiles.children_named("profile").collect();
-        let triggered: Vec<&XmlNode> = profiles
-            .iter()
-            .copied()
-            .filter(|profile| {
-                profile
-                    .child("activation")
-                    .is_some_and(|activation| activation_matches(activation, dir))
+        // 和 Maven 一样，没写 `<id>` 的 profile 的 id 是 `default`
+        let profiles: Vec<(&XmlNode, String)> = profiles
+            .children_named("profile")
+            .map(|profile| {
+                let id = text(profile, "id").unwrap_or_else(|| "default".to_owned());
+                (profile, id)
             })
             .collect();
-        // `activeByDefault` 的 profile 只在同一个 POM 里没有别的 profile 被条件激活时生效
+        // `-P` 只作用于工程自己的 POM；`!id` 停用的 profile 不管激活条件和 `activeByDefault` 都不生效。
+        // 每个 profile 带上是否被 `-P` 激活
+        let profiles: Vec<(&XmlNode, bool)> = match role {
+            PomRole::Project => EXPLICIT_PROFILES.with(|explicit| {
+                let explicit = explicit.borrow();
+                profiles
+                    .iter()
+                    .filter(|(_, id)| !explicit.inactive.contains(id))
+                    .map(|(profile, id)| (*profile, explicit.active.contains(id)))
+                    .collect()
+            }),
+            PomRole::Import | PomRole::Descriptor => profiles
+                .iter()
+                .map(|(profile, _)| (*profile, false))
+                .collect(),
+        };
+        let triggered: Vec<&XmlNode> = profiles
+            .iter()
+            .filter(|(profile, explicit)| {
+                *explicit
+                    || profile
+                        .child("activation")
+                        .is_some_and(|activation| activation_matches(activation, dir))
+            })
+            .map(|(profile, _)| *profile)
+            .collect();
+        // `activeByDefault` 的 profile 只在同一个 POM 里没有别的 profile 被 `-P` 或条件激活时生效
         let active = if triggered.is_empty() {
             profiles
                 .iter()
-                .copied()
+                .map(|(profile, _)| *profile)
                 .filter(|profile| {
                     profile
                         .path(&["activation", "activeByDefault"])
@@ -619,18 +648,47 @@ thread_local! {
     /// 读某个工程的 POM 之前用 [`set_user_properties`] 设好
     static USER_PROPERTIES: std::cell::RefCell<FxHashMap<String, String>> =
         std::cell::RefCell::default();
+    /// `.mvn/maven.config` 里 `-P` 指定的 profile（见 [`maven_config_profiles`]），和
+    /// `USER_PROPERTIES` 一起设好
+    static EXPLICIT_PROFILES: std::cell::RefCell<ExplicitProfiles> =
+        std::cell::RefCell::default();
 }
 
-/// 读 `root_pom` 所在工程的 POM 之前调用：profile 激活和插值要用它的用户属性。
+/// 读 `root_pom` 所在工程的 POM 之前调用：profile 激活和插值要用它的用户属性和 `-P`。
 fn set_user_properties(root_pom: &Path) {
-    USER_PROPERTIES.with(|p| *p.borrow_mut() = maven_config_properties(root_pom));
+    let args = maven_config_args(root_pom);
+    USER_PROPERTIES.with(|p| *p.borrow_mut() = maven_config_properties(&args));
+    EXPLICIT_PROFILES.with(|p| *p.borrow_mut() = maven_config_profiles(&args));
 }
 
-/// 工程的 `.mvn/maven.config` 里 `-D` / `--define` 定义的属性，Maven 每次运行都把它们当命令行参数。
+/// 按哪种身份读 POM：决定 `.mvn/maven.config` 里的 `-D` 和 `-P` 怎么作用于它。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum PomRole {
+    /// reactor 模块和它们的父 POM：用户属性覆盖 POM 里的同名属性，`-P` 生效
+    Project,
+    /// 工程导入的 BOM 和它的父 POM：用户属性覆盖，`-P` 不生效（Maven 构建导入的 POM 时不传 profile id）
+    Import,
+    /// 依赖的描述 POM：用户属性只补上没定义的属性，`-P` 不生效
+    Descriptor,
+}
+
+/// `-P` 显式激活和停用的 profile id。
+#[derive(Clone, Default, Debug, PartialEq)]
+struct ExplicitProfiles {
+    active: FxHashSet<String>,
+    inactive: FxHashSet<String>,
+}
+
+impl ExplicitProfiles {
+    fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.inactive.is_empty()
+    }
+}
+
+/// 工程的 `.mvn/maven.config` 拆成的参数，Maven 每次运行都把它们当命令行参数。
 /// `.mvn` 和 Maven 一样从 POM 所在目录往上找。Maven 3.9 起一行一个参数，之前按空白拆分；
-/// 这里两种写法都按空白拆分。只写名字的 `-Dx` 值为 `true`。
-fn maven_config_properties(root_pom: &Path) -> FxHashMap<String, String> {
-    let mut properties = FxHashMap::default();
+/// 这里两种写法都按空白拆分。
+fn maven_config_args(root_pom: &Path) -> Vec<String> {
     let Some(config) = root_pom
         .parent()
         .into_iter()
@@ -638,29 +696,80 @@ fn maven_config_properties(root_pom: &Path) -> FxHashMap<String, String> {
         .find(|dir| dir.join(".mvn").is_dir())
         .and_then(|dir| std::fs::read_to_string(dir.join(".mvn/maven.config")).ok())
     else {
-        return properties;
+        return Vec::new();
     };
-    let mut args = config
+    config
         .lines()
         .map(str::trim)
         .filter(|line| !line.starts_with('#'))
-        .flat_map(str::split_whitespace);
-    while let Some(arg) = args.next() {
-        let define = match arg {
-            "-D" | "--define" => args.next(),
-            _ => arg
-                .strip_prefix("--define=")
-                .or_else(|| arg.strip_prefix("-D")),
-        };
-        if let Some(define) = define.filter(|d| !d.is_empty()) {
-            let (name, value) = define.split_once('=').unwrap_or((define, "true"));
-            // 和 Maven 的命令行解析一样去掉值两头的引号
-            let value = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(value);
-            properties.insert(name.to_owned(), value.to_owned());
+        .flat_map(str::split_whitespace)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `args` 里选项 `short` / `long` 的值：`-Xv`、`-X v`、`--long v`、`--long=v` 几种写法。
+fn option_values<'a>(
+    args: &'a [String],
+    short: &'a str,
+    long: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let mut args = args.iter().map(String::as_str);
+    std::iter::from_fn(move || {
+        while let Some(arg) = args.next() {
+            let value = if arg == short || arg == long {
+                args.next()
+            } else {
+                arg.strip_prefix(long)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .or_else(|| arg.strip_prefix(short))
+            };
+            if value.is_some() {
+                return value;
+            }
         }
+        None
+    })
+}
+
+/// `-P` / `--activate-profiles` 列出的 profile：逗号分隔，可以写多次；`!id` 或 `-id` 停用，
+/// `+id` 和 `id` 激活，`?` 前缀（工程里没有这个 profile 也不报错）不影响激活。
+/// 和 Maven 一样，同一个 id 以最后一次出现为准。
+fn maven_config_profiles(args: &[String]) -> ExplicitProfiles {
+    let mut profiles = ExplicitProfiles::default();
+    for list in option_values(args, "-P", "--activate-profiles") {
+        for id in list.split(',').map(str::trim) {
+            let (active, id) = match id.strip_prefix(['!', '-']) {
+                Some(id) => (false, id),
+                None => (true, id.strip_prefix('+').unwrap_or(id)),
+            };
+            let id = id.strip_prefix('?').unwrap_or(id);
+            if id.is_empty() {
+                continue;
+            }
+            let (add, remove) = if active {
+                (&mut profiles.active, &mut profiles.inactive)
+            } else {
+                (&mut profiles.inactive, &mut profiles.active)
+            };
+            remove.remove(id);
+            add.insert(id.to_owned());
+        }
+    }
+    profiles
+}
+
+/// `.mvn/maven.config` 的参数（见 [`maven_config_args`]）里 `-D` / `--define` 定义的属性。
+/// 只写名字的 `-Dx` 值为 `true`。
+fn maven_config_properties(args: &[String]) -> FxHashMap<String, String> {
+    let mut properties = FxHashMap::default();
+    for define in option_values(args, "-D", "--define").filter(|d| !d.is_empty()) {
+        let (name, value) = define.split_once('=').unwrap_or((define, "true"));
+        // 和 Maven 的命令行解析一样去掉值两头的引号
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        properties.insert(name.to_owned(), value.to_owned());
     }
     properties
 }
@@ -1076,8 +1185,8 @@ struct Resolver {
     repo: PathBuf,
     /// reactor 里的模块：坐标 → pom.xml 路径
     reactor: FxHashMap<Coord, PathBuf>,
-    /// (pom.xml 路径, 是否按依赖的描述 POM 读) → 有效 POM：两种读法的用户属性优先级不同
-    cache: FxHashMap<(PathBuf, bool), Option<Arc<Effective>>>,
+    /// (pom.xml 路径, 按什么身份读) → 有效 POM：几种读法的用户属性优先级和 `-P` 不同
+    cache: FxHashMap<(PathBuf, PomRole), Option<Arc<Effective>>>,
     messages: Vec<String>,
     missing: FxHashSet<MissingArtifact>,
     /// 遇到缺件的次数（同一个构件重复算）：判断某个模块有没有缺件用
@@ -1278,7 +1387,8 @@ impl Resolver {
         let mut version = version.to_owned();
         let mut visited = FxHashSet::default();
         while visited.insert((coord.group.clone(), coord.artifact.clone(), version.clone())) {
-            let Some(raw) = read_raw_pom(&self.pom_for(&coord, &version)) else {
+            let Some(raw) = read_raw_pom_as(&self.pom_for(&coord, &version), PomRole::Descriptor)
+            else {
                 break;
             };
             let Some(relocation) = &raw.relocation else {
@@ -1310,27 +1420,31 @@ impl Resolver {
         (coord, version)
     }
 
-    /// 工程自己的有效 POM（reactor 模块和它们的父 POM、导入的 BOM）。
+    /// 工程自己的有效 POM（reactor 模块和它们的父 POM）。
     fn effective(&mut self, pom_path: &Path, depth: u32) -> Option<Arc<Effective>> {
-        self.effective_as(pom_path, depth, false)
+        self.effective_as(pom_path, depth, PomRole::Project)
     }
 
-    /// `descriptor` 为真时按依赖的描述 POM 读：用户属性只补上没定义的属性。
     fn effective_as(
         &mut self,
         pom_path: &Path,
         depth: u32,
-        descriptor: bool,
+        role: PomRole,
     ) -> Option<Arc<Effective>> {
-        let key = (pom_path.to_path_buf(), descriptor);
+        // 没有 `-P` 时导入的 BOM 和工程自己的 POM 读出来一样，共用缓存
+        let role = match role {
+            PomRole::Import if EXPLICIT_PROFILES.with(|p| p.borrow().is_empty()) => {
+                PomRole::Project
+            }
+            role => role,
+        };
+        let key = (pom_path.to_path_buf(), role);
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
         // 先占位，遇到循环的父子关系时直接返回 None
         self.cache.insert(key.clone(), None);
-        let result = self
-            .compute_effective(pom_path, depth, descriptor)
-            .map(Arc::new);
+        let result = self.compute_effective(pom_path, depth, role).map(Arc::new);
         self.cache.insert(key, result.clone());
         result
     }
@@ -1339,12 +1453,12 @@ impl Resolver {
         &mut self,
         pom_path: &Path,
         depth: u32,
-        descriptor: bool,
+        role: PomRole,
     ) -> Option<Effective> {
         if depth > 32 {
             return None;
         }
-        let raw = read_raw_pom(pom_path)?;
+        let raw = read_raw_pom_as(pom_path, role)?;
         let dir = pom_path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
         let parent = raw.parent.as_ref().and_then(|p| {
@@ -1368,7 +1482,7 @@ impl Resolver {
                 );
                 self.repo_pom(&coord.group, &coord.artifact, &version)
             };
-            let parent = self.effective_as(&path, depth + 1, descriptor);
+            let parent = self.effective_as(&path, depth + 1, role);
             if parent.is_none() && !local_matches && !path.is_file() {
                 self.missing.insert(MissingArtifact {
                     group: p.group.clone(),
@@ -1439,7 +1553,7 @@ impl Resolver {
         // 它们在下面才写入）；依赖的描述 POM 里只补上没定义的，Maven 把它们并进系统属性（MNG-7563）
         USER_PROPERTIES.with(|user| {
             for (key, value) in user.borrow().iter() {
-                if !descriptor || !eff.properties.contains_key(key) {
+                if role != PomRole::Descriptor || !eff.properties.contains_key(key) {
                     eff.properties.insert(key.clone(), value.clone());
                 }
             }
@@ -1500,7 +1614,11 @@ impl Resolver {
             };
             let (bom_coord, version) = self.relocate(&bom.coord(), &version);
             let path = self.pom_for(&bom_coord, &version);
-            match self.effective_as(&path, depth + 1, descriptor) {
+            let bom_role = match role {
+                PomRole::Project | PomRole::Import => PomRole::Import,
+                PomRole::Descriptor => PomRole::Descriptor,
+            };
+            match self.effective_as(&path, depth + 1, bom_role) {
                 Some(imported) => {
                     for (key, managed) in &imported.managed {
                         eff.managed
@@ -1670,7 +1788,7 @@ impl Resolver {
         queue: &mut VecDeque<Pending>,
     ) {
         let pom_path = self.pom_for(coord, version);
-        let Some(dep_pom) = self.effective_as(&pom_path, 0, true) else {
+        let Some(dep_pom) = self.effective_as(&pom_path, 0, PomRole::Descriptor) else {
             return;
         };
         for (position, transitive) in dep_pom.deps.iter().enumerate() {
@@ -2435,13 +2553,21 @@ fn import_with(
     }
 
     let snapshot = sorted_missing(&missing);
-    // `mvn` 解析出的依赖取决于 `.mvn/maven.config` 的属性，改了它要重新解析
+    // `mvn` 解析出的依赖取决于 `.mvn/maven.config` 的属性和 `-P`，改了它们要重新解析
     let mut user_properties: Vec<(String, String)> =
         USER_PROPERTIES.with(|p| p.borrow().clone().into_iter().collect());
     user_properties.sort();
+    let mut profiles: Vec<(bool, String)> = EXPLICIT_PROFILES.with(|p| {
+        let p = p.borrow();
+        let active = p.active.iter().map(|id| (true, id.clone()));
+        active
+            .chain(p.inactive.iter().map(|id| (false, id.clone())))
+            .collect()
+    });
+    profiles.sort();
     let cache_key = (
         root_pom.to_path_buf(),
-        format!("{key}\n{user_properties:?}"),
+        format!("{key}\n{user_properties:?}\n{profiles:?}"),
     );
     let cached = DEPENDENCY_LIST_CACHE.lock().ok().and_then(|cache| {
         cache
@@ -4506,28 +4632,180 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `.mvn/maven.config` 里的 `-P` 和命令行一样：激活 reactor 模块和父 POM 里同 id 的 profile，
+    /// 同一个 POM 的 `activeByDefault` 随之失效；`!id` 停用的 profile 激活条件满足也不生效。
+    /// 导入的 BOM 和依赖的 POM 里同 id 的 profile 不受影响
+    #[test]
+    fn maven_config_activates_profiles() {
+        let dir = temp_dir("maven-config-profiles");
+        let repo = dir.join("repo");
+        let profile = |id: &str, activation: &str, body: &str| {
+            format!("<profile><id>{id}</id>{activation}{body}</profile>")
+        };
+        let deps = |artifact: &str, version: &str| {
+            format!(
+                "<dependencies><dependency><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                 <version>{version}</version></dependency></dependencies>"
+            )
+        };
+        for artifact in [
+            "from-module",
+            "from-parent",
+            "by-default",
+            "conditional",
+            "hidden",
+        ] {
+            install(&repo, artifact, "");
+        }
+        install_version(&repo, "managed", "1", "");
+        install_version(&repo, "managed", "2", "");
+        install_version(
+            &repo,
+            "bom",
+            "1",
+            &format!(
+                "<packaging>pom</packaging><dependencyManagement>{}</dependencyManagement>\
+                 <profiles>{}</profiles>",
+                deps("managed", "1"),
+                profile(
+                    "dev",
+                    "",
+                    &format!(
+                        "<dependencyManagement>{}</dependencyManagement>",
+                        deps("managed", "2")
+                    )
+                ),
+            ),
+        );
+        install_version(
+            &repo,
+            "lib",
+            "1",
+            &format!(
+                "<profiles>{}</profiles>",
+                profile("dev", "", &deps("hidden", "1"))
+            ),
+        );
+        write(
+            &dir.join(".mvn/maven.config"),
+            "-P dev,!cond\n--activate-profiles=-other\n",
+        );
+        write(
+            &dir.join("pom.xml"),
+            &format!(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+                 <packaging>pom</packaging><modules><module>app</module></modules>\
+                 <profiles>{}</profiles></project>",
+                profile("dev", "", &deps("from-parent", "1")),
+            ),
+        );
+        let always = "<activation><property><name>!undefined</name></property></activation>";
+        write(
+            &dir.join("app/pom.xml"),
+            &format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>bom</artifactId><version>1</version><type>pom</type>\
+                 <scope>import</scope></dependency></dependencies></dependencyManagement>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>managed</artifactId>\
+                 </dependency><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 <version>1</version></dependency></dependencies><profiles>{}{}{}{}</profiles>\
+                 </project>",
+                profile("dev", "", &deps("from-module", "1")),
+                profile(
+                    "default",
+                    "<activation><activeByDefault>true</activeByDefault></activation>",
+                    &deps("by-default", "1")
+                ),
+                profile("cond", always, &deps("conditional", "1")),
+                profile("other", always, &deps("conditional", "1")),
+            ),
+        );
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+        };
+        let import = import_with(&dir.join("app/pom.xml"), false, None, &setup).unwrap();
+        let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "g:from-parent:1",
+                "g:managed:1",
+                "g:lib:1",
+                "g:from-module:1"
+            ]
+        );
+        assert!(import.unresolved.is_empty(), "{:?}", import.unresolved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn maven_config_argument_forms() {
         let dir = temp_dir("maven-config-args");
         let pom = dir.join("a/b/pom.xml");
         write(&pom, "<project/>");
-        assert!(maven_config_properties(&pom).is_empty());
+        assert!(maven_config_args(&pom).is_empty());
         write(
             &dir.join(".mvn/maven.config"),
             "# -Dcommented=1\n  -Dx=1=2  \n--define y=\n-T 4 -Dz -Dq=\"1.0\"\n-Pdev -Dx=3\n",
         );
+        let args = maven_config_args(&pom);
         let mut properties: Vec<(String, String)> =
-            maven_config_properties(&pom).into_iter().collect();
+            maven_config_properties(&args).into_iter().collect();
         properties.sort();
         let expected = [("q", "1.0"), ("x", "3"), ("y", ""), ("z", "true")];
         assert_eq!(
             properties,
             expected.map(|(k, v)| (k.to_owned(), v.to_owned()))
         );
+        let profiles = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let p = maven_config_profiles(&args);
+            let mut active: Vec<String> = p.active.into_iter().collect();
+            let mut inactive: Vec<String> = p.inactive.into_iter().collect();
+            active.sort();
+            inactive.sort();
+            (active, inactive)
+        };
+        assert_eq!(
+            profiles(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+            (vec!["dev".to_owned()], vec![])
+        );
+        assert_eq!(
+            profiles(&[
+                "-Pa,+b",
+                "-P",
+                " !c ,",
+                "--activate-profiles",
+                "-d",
+                "--activate-profiles=e",
+                "-Dp=1",
+                "-P?f,!?g,-,!",
+                "-P!a,h",
+                "-P",
+                "!h,c"
+            ]),
+            (
+                vec![
+                    "b".to_owned(),
+                    "c".to_owned(),
+                    "e".to_owned(),
+                    "f".to_owned()
+                ],
+                vec![
+                    "a".to_owned(),
+                    "d".to_owned(),
+                    "g".to_owned(),
+                    "h".to_owned()
+                ]
+            )
+        );
         // `.mvn` 是离 POM 最近的那个
         write(&dir.join("a/.mvn/maven.config"), "-Dnear=1");
         assert_eq!(
-            maven_config_properties(&pom)
+            maven_config_properties(&maven_config_args(&pom))
                 .into_iter()
                 .collect::<Vec<_>>(),
             [("near".to_owned(), "1".to_owned())]

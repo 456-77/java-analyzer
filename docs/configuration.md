@@ -130,7 +130,8 @@ set `preview = true`.
 - **Maven** reads POMs directly, including parent POMs, properties, dependency management,
   BOMs, scopes, exclusions and reactor modules. Properties defined with `-D` in
   `.mvn/maven.config` override the project's POM properties and activate
-  `<activation><property>` profiles, as on Maven's command line; `-P` there is not read.
+  `<activation><property>` profiles, as on Maven's command line. Profiles listed with `-P`
+  there are activated (or deactivated with `!id`) in the project's POMs and their parents.
   The static importer uses the local repository
   and calls Maven when needed if `maven.useCli` allows it. Every Maven invocation logs its
   reason, command line and elapsed time. `JA_LOG=project_model=info` also shows module counts,
