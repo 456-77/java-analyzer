@@ -766,7 +766,10 @@ fn direct_supers_query(db: &dyn Db, id: ClassId) -> Arc<Vec<ClassId>> {
 
 // salsa 的追踪函数要求第一个参数是 salsa 结构体；键是普通值时借工作区单例占位，
 // 多参数的追踪函数会自动把参数驻留。
-#[salsa::tracked]
+//
+// `RESOLVING_SUPERS` 只在经过 `direct_supers` 时截断循环；salsa 验证旧结果时会直接重算这个查询，
+// 另一个线程也可能正在算循环里的另一个类，这两种情况由 salsa 的不动点迭代收敛（从空表开始）。
+#[salsa::tracked(cycle_fn = direct_supers_cycle_fn, cycle_initial = direct_supers_cycle_initial)]
 fn direct_supers_query_tracked(
     db: &dyn Db,
     _ws: base_db::Workspace,
@@ -785,6 +788,24 @@ fn direct_supers_query_tracked(
         }
     }
     Arc::new(res)
+}
+
+fn direct_supers_cycle_initial(
+    _db: &dyn Db,
+    _ws: base_db::Workspace,
+    _id: ClassId,
+) -> Arc<Vec<ClassId>> {
+    Arc::default()
+}
+
+fn direct_supers_cycle_fn(
+    _db: &dyn Db,
+    _value: &Arc<Vec<ClassId>>,
+    _count: u32,
+    _ws: base_db::Workspace,
+    _id: ClassId,
+) -> salsa::CycleRecoveryAction<Arc<Vec<ClassId>>> {
+    salsa::CycleRecoveryAction::Iterate
 }
 
 /// 直接父类型（父类在前，接口在后），已擦除类型实参。
