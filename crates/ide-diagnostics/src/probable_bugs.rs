@@ -218,7 +218,7 @@ fn check_octal(view: &View<'_>, region: TextRange, text: &str, out: &mut Vec<Dia
         let digits = text.trim_end_matches(['l', 'L']).replace('_', "");
         let octal = digits.len() > 1
             && digits.starts_with('0')
-            && digits[1..].chars().all(|c| c.is_ascii_digit());
+            && digits[1..].chars().all(|c| c.is_digit(8));
         if octal {
             out.push(Diagnostic {
                 range: token.text_range(),

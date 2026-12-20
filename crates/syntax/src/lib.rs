@@ -7,6 +7,7 @@
 pub mod algo;
 pub mod ast;
 mod build;
+mod hex_float;
 mod ptr;
 
 use std::{marker::PhantomData, sync::Arc};
@@ -19,6 +20,7 @@ pub use smol_str::SmolStr;
 
 pub use crate::{
     ast::AstNode,
+    hex_float::parse_hex_floating,
     ptr::{AstPtr, SyntaxNodePtr},
 };
 
