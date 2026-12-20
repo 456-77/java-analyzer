@@ -2409,6 +2409,7 @@ fn duplicate_case_labels(
         Default,
         Constant(hir::Constant),
         Text(String),
+        Field(hir::FieldId),
     }
     for block in node
         .descendants()
@@ -2433,16 +2434,23 @@ fn duplicate_case_labels(
                 continue;
             }
             for expr in label.exprs() {
-                let key = match hir::expr_constant(db, result, expr.syntax()) {
-                    Some(value) => Key::Constant(value),
-                    None => match &expr {
-                        ast::Expr::Literal(_) | ast::Expr::NameExpr(_) => {
-                            Key::Text(expr.syntax().text().to_string())
+                let mut keys = Vec::new();
+                match hir::expr_constant(db, result, expr.syntax()) {
+                    Some(value) => keys.push(Key::Constant(value)),
+                    None => {
+                        if matches!(expr, ast::Expr::Literal(_) | ast::Expr::NameExpr(_)) {
+                            keys.push(Key::Text(expr.syntax().text().to_string()));
                         }
-                        _ => continue,
-                    },
-                };
-                if seen.contains(&key) {
+                        // 枚举常量另外按字段比较：`case A`（静态导入）和 `case E.A` 也重复
+                        if let Some((field, _)) = enum_constant_label(db, result, expr.syntax()) {
+                            keys.push(Key::Field(field));
+                        }
+                    }
+                }
+                if keys.is_empty() {
+                    continue;
+                }
+                if keys.iter().any(|key| seen.contains(key)) {
                     let text = expr.syntax().text().to_string();
                     out.push(error(
                         expr.syntax().text_range(),
@@ -2450,7 +2458,7 @@ fn duplicate_case_labels(
                         base_db::tr!("重复的 case 标签 `{text}`", "Duplicate case label `{text}`"),
                     ));
                 } else {
-                    seen.push(key);
+                    seen.extend(keys);
                 }
             }
         }
@@ -4495,26 +4503,59 @@ fn coverage_pattern(
 /// 抽象类 / 接口是所有允许子类型的并集。无法枚举时（非 `sealed` 的接口 / 非 `final` 类、
 /// 类型变量、数组等）返回 `None`。
 fn runtime_leaves(db: &dyn Db, ty: &Ty) -> Option<Vec<Ty>> {
-    let Ty::Class(class, _) = ty else {
+    runtime_leaves_until(db, ty, |_| false)
+}
+
+/// 同 `runtime_leaves`，但走到 `stop` 的类就把它当叶子，不再往下展开
+fn runtime_leaves_until(db: &dyn Db, ty: &Ty, stop: impl Fn(ClassId) -> bool) -> Option<Vec<Ty>> {
+    if !matches!(ty, Ty::Class(..)) {
         return matches!(ty, Ty::Primitive(_)).then(|| vec![ty.clone()]);
-    };
-    let data = class_data(db, *class)?;
-    if data.kind == ClassKind::Record || data.kind == ClassKind::Enum || data.flags.is_final() {
-        return Some(vec![ty.clone()]);
     }
-    // 不是 sealed 的类型可能有任意子类，非抽象的 sealed 类自己也有实例：这两种都只能被
-    // 它的超类型的模式整个覆盖，按一个叶子算
-    let sealed = !data.permits.is_empty() || data.flags.contains(Modifiers::SEALED);
-    if !sealed || !(data.is_interface() || data.flags.is_abstract()) {
-        return Some(vec![ty.clone()]);
-    }
-    let subs = hir::permitted_subclasses(db, *class)?;
-    if subs.is_empty() {
-        return None;
-    }
+    // 显式的栈：层次可能很深。还没走完的 sealed 类型再出现是非法的循环 permits
+    // （`sealed interface J permits J`），说不准；走完的不再展开（菱形继承）。
+    // 子类型倒着压栈，叶子保持 permits 的顺序
     let mut leaves = Vec::new();
-    for sub in subs {
-        leaves.extend(runtime_leaves(db, &Ty::class(sub))?);
+    let mut open = FxHashSet::default();
+    let mut done = FxHashSet::default();
+    let mut stack = vec![(ty.clone(), false)];
+    while let Some((ty, exit)) = stack.pop() {
+        let Ty::Class(class, _) = ty else {
+            return None;
+        };
+        if exit {
+            open.remove(&class);
+            done.insert(class);
+            continue;
+        }
+        if stop(class) {
+            leaves.push(ty);
+            continue;
+        }
+        let data = class_data(db, class)?;
+        if data.kind == ClassKind::Record || data.kind == ClassKind::Enum || data.flags.is_final() {
+            leaves.push(ty);
+            continue;
+        }
+        // 不是 sealed 的类型可能有任意子类，非抽象的 sealed 类自己也有实例：这两种都只能被
+        // 它的超类型的模式整个覆盖，按一个叶子算
+        let sealed = !data.permits.is_empty() || data.flags.contains(Modifiers::SEALED);
+        if !sealed || !(data.is_interface() || data.flags.is_abstract()) {
+            leaves.push(ty);
+            continue;
+        }
+        if open.contains(&class) {
+            return None;
+        }
+        if done.contains(&class) {
+            continue;
+        }
+        let subs = hir::permitted_subclasses(db, class)?;
+        if subs.is_empty() {
+            return None;
+        }
+        open.insert(class);
+        stack.push((ty, true));
+        stack.extend(subs.iter().rev().map(|sub| (Ty::class(*sub), false)));
     }
     Some(leaves)
 }
@@ -4669,6 +4710,97 @@ fn switch_patterns_cover(
         }
     }
     Some(true)
+}
+
+/// 一个枚举的常量全都写出来时，等于写了这个枚举的类型模式，和 javac 一样。这里只沿
+/// permits 树按类判断：树上的类被标签直接写出（没有守卫的类型模式，或常量写全的枚举），
+/// 或者是 sealed 抽象类型、每个直接子类型都被覆盖，才算覆盖。`switch_patterns_cover` 按
+/// 子类型关系比叶子，比 javac 宽（树外的接口、记录解构），不拿来判断加了常量的情况。
+/// 只用来证明穷尽。下面几种 javac 可能因别的原因拒绝（这里还查不出来），不用，保留原来的结论：
+/// - 选择器的类型实参有通配符或类型变量：捕获转换之后常量可能不相容
+/// - 有守卫：常量守卫（含 final 局部变量）之后的常量标签被支配
+/// - 类型模式带类型实参：实参可能推不出来（`W<T> implements P<String>` 上的 `case W<Integer> w`）
+fn enum_constants_cover(
+    db: &dyn Db,
+    scrutinee_ty: &Ty,
+    patterns: &[Vec<CoveragePattern>],
+    enum_constants: &[(ClassId, Vec<String>)],
+) -> bool {
+    let enums: Vec<_> = enum_constants
+        .iter()
+        .filter(|(class, names)| enum_covered(db, *class, names))
+        .map(|(class, _)| *class)
+        .collect();
+    if enums.is_empty() || !has_concrete_type_args(scrutinee_ty) {
+        return false;
+    }
+    if patterns.iter().flatten().any(
+        |pattern| matches!(pattern, CoveragePattern::Type(Ty::Class(_, args)) if !args.is_empty()),
+    ) {
+        return false;
+    }
+    let named: FxHashSet<ClassId> = patterns
+        .iter()
+        .filter_map(|row| match row.as_slice() {
+            // 类型实参对不上（`P<String>` 选择器上的 `case W<Integer> w`）的不算
+            [CoveragePattern::Type(ty @ Ty::Class(class, _))]
+                if is_subtype(db, ty, scrutinee_ty) =>
+            {
+                Some(*class)
+            }
+            _ => None,
+        })
+        .chain(enums)
+        .collect();
+    runtime_leaves_until(db, scrutinee_ty, |class| named.contains(&class)).is_some_and(|leaves| {
+        leaves
+            .iter()
+            .all(|leaf| matches!(leaf, Ty::Class(class, _) if named.contains(class)))
+    })
+}
+
+/// 没有通配符和类型变量；原始类型没有实参，也算
+fn has_concrete_type_args(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class(_, args) => args.iter().all(has_concrete_type_args),
+        Ty::Array(element) => has_concrete_type_args(element),
+        Ty::Primitive(_) => true,
+        _ => false,
+    }
+}
+
+/// `case` 标签引用的枚举常量：简单名，或者限定词是类型名的限定名（`E.A`、`(E.A)`）。
+fn enum_constant_label(
+    db: &dyn Db,
+    result: &InferenceResult,
+    expr: &SyntaxNode,
+) -> Option<(hir::FieldId, String)> {
+    let expr = strip_parens(expr.clone());
+    let (name, qualified) = referenced_name(&expr)?;
+    if qualified {
+        let receiver = expr.children().find(|c| ast::Expr::can_cast(c.kind()))?;
+        let (qualifier, _) = referenced_name(&receiver)?;
+        if !matches!(
+            result.resolution(qualifier.text_range()),
+            Some(Resolution::Class(_))
+        ) {
+            return None;
+        }
+    }
+    match result.resolution(name.text_range()) {
+        Some(Resolution::Field(field)) if is_enum_constant(db, *field) => {
+            Some((*field, name.text().to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn is_enum_constant(db: &dyn Db, field: hir::FieldId) -> bool {
+    class_data(db, field.class).is_some_and(|data| {
+        data.fields
+            .get(field.idx as usize)
+            .is_some_and(|f| f.is_enum_constant())
+    })
 }
 
 /// 枚举类型的 switch 是否覆盖了所有常量（`constants` 是标签里的常量名）。
@@ -4849,6 +4981,9 @@ fn switch_exhaustiveness(
         }
 
         let mut constants: Vec<String> = Vec::new();
+        // 标签里的枚举常量按所属的枚举分组（选择器是 sealed 类型时写 `case E.A`）
+        let mut enum_constants: Vec<(ClassId, Vec<String>)> = Vec::new();
+        let mut any_guard = false;
         let mut patterns: Vec<Vec<CoveragePattern>> = Vec::new();
         let mut has_pattern = false;
         let mut certain = true;
@@ -4867,6 +5002,7 @@ fn switch_exhaustiveness(
                 has_default = true;
             }
             let guarded = label.guard().is_some();
+            any_guard |= guarded;
             for pattern in label.patterns() {
                 has_pattern = true;
                 if guarded {
@@ -4886,6 +5022,13 @@ fn switch_exhaustiveness(
                         constants.push(text);
                     }
                 }
+                // 和上面不同，这里去掉括号：`case (E.A)` 也算 E 的常量
+                if let Some((field, name)) = enum_constant_label(db, result, expr.syntax()) {
+                    match enum_constants.iter_mut().find(|(c, _)| *c == field.class) {
+                        Some((_, names)) => names.push(name),
+                        None => enum_constants.push((field.class, vec![name])),
+                    }
+                }
             }
         }
         // 普通的 switch 语句不要求穷尽
@@ -4901,12 +5044,15 @@ fn switch_exhaustiveness(
                 if boxed_or_string && !has_pattern {
                     false
                 } else {
-                    match switch_patterns_cover(
-                        db,
-                        std::slice::from_ref(scrutinee_ty),
-                        &patterns,
-                        0,
-                    ) {
+                    let mut covered =
+                        switch_patterns_cover(db, std::slice::from_ref(scrutinee_ty), &patterns, 0);
+                    if covered != Some(true)
+                        && !any_guard
+                        && enum_constants_cover(db, scrutinee_ty, &patterns, &enum_constants)
+                    {
+                        covered = Some(true);
+                    }
+                    match covered {
                         Some(covered) => covered || enum_covered(db, *class, &constants),
                         // 说不准的地方不报：枚举常量全都写出来时仍然算穷尽
                         None if enum_covered(db, *class, &constants) => true,

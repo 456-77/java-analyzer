@@ -15344,6 +15344,295 @@ class C {
         assert_eq!(found, 1, "{missing:?}");
     }
 
+    /// 选择器是 sealed 类型、子类型里有枚举时，限定名写出的枚举常量全列出也算覆盖了那个枚举
+    /// （`case E.A`）；嵌套枚举、两个枚举、一个 case 写两个常量、和记录模式混用都算。
+    /// 缺常量、只靠 guard 补上的仍然要报。
+    #[test]
+    fn exhaustive_switch_through_qualified_enum_constants() {
+        let exhaustive = check(
+            r#"
+class C {
+    sealed interface I permits E, R {}
+    enum E implements I { X, Y }
+    record R(int v) implements I {}
+    sealed interface J permits F, G {}
+    enum F implements J { X }
+    enum G implements J { Y }
+    sealed interface N { enum M implements N { A, B } }
+    sealed interface P<T> permits Q {}
+    enum Q implements P<String> { U, V }
+    int mixed(I i) {
+        return switch (i) {
+            case E.X -> 1;
+            case E.Y -> 2;
+            case R r -> r.v();
+        };
+    }
+    int twoEnums(J j) {
+        return switch (j) {
+            case F.X -> 1;
+            case G.Y -> 2;
+        };
+    }
+    int nested(N n) {
+        return switch (n) {
+            case N.M.A -> 1;
+            case N.M.B -> 2;
+        };
+    }
+    int oneCase(J j) {
+        return switch (j) {
+            case F.X, G.Y -> 1;
+        };
+    }
+    int generic(P<String> p) {
+        return switch (p) {
+            case Q.U -> 1;
+            case Q.V -> 2;
+        };
+    }
+    int withNull(I i) {
+        return switch (i) {
+            case null -> 0;
+            case E.X -> 1;
+            case E.Y -> 2;
+            case R r -> 3;
+        };
+    }
+    void statement(I i) {
+        switch (i) {
+            case E.X -> {}
+            case E.Y -> {}
+            case R r -> {}
+        }
+    }
+    int parenthesized(I i) {
+        return switch (i) {
+            case (E.X) -> 1;
+            case E.Y -> 2;
+            case R r -> 3;
+        };
+    }
+}
+"#,
+        );
+        assert!(
+            !exhaustive
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch),
+            "{exhaustive:?}"
+        );
+
+        let missing = check(
+            r#"
+class C {
+    sealed interface I permits E, R {}
+    enum E implements I { X, Y }
+    record R(int v) implements I {}
+    sealed interface J permits F, G {}
+    enum F implements J { X }
+    enum G implements J { Y }
+    int missingConstant(I i) {
+        return switch (i) {
+            case E.X -> 1;
+            case R r -> 2;
+        };
+    }
+    int missingEnum(J j) {
+        return switch (j) {
+            case F.X -> 1;
+        };
+    }
+    int guarded(I i) {
+        return switch (i) {
+            case E.X -> 1;
+            case E e when e == E.Y -> 2;
+            case R r -> 3;
+        };
+    }
+    void statement(I i) {
+        switch (i) {
+            case E.X -> {}
+            case R r -> {}
+        }
+    }
+}
+"#,
+        );
+        let found = missing
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
+            .count();
+        assert_eq!(found, 4, "{missing:?}");
+    }
+
+    /// 枚举常量的行不能盖掉已经确定的缺口：后面的叶子说不准（数组、泛型、深度上限）、
+    /// 其余的行是记录解构或者层次外的类型（标记接口）时照旧报。permits 成环不能栈溢出，
+    /// 重复的限定名常量要报重复。
+    #[test]
+    fn qualified_enum_constants_keep_known_gaps_reported() {
+        let diags = check(
+            r#"
+class C {
+    sealed interface I permits E, R, F {}
+    enum E implements I { A }
+    record R(Object[] x, Object y) implements I {}
+    enum F implements I { B }
+    int absentEnum(I i) {
+        return switch (i) {
+            case E.A -> 1;
+            case R(Object[] x, Object y) -> 2;
+        };
+    }
+    int partialArray(I i) {
+        return switch (i) {
+            case E.A -> 1;
+            case F.B -> 2;
+            case R(String[] s, Object y) -> 3;
+        };
+    }
+    int laterComponent(I i) {
+        return switch (i) {
+            case E.A -> 1;
+            case F.B -> 2;
+            case R(_, String y) -> 3;
+        };
+    }
+    sealed interface G<X> permits GE, GR {}
+    enum GE implements G<Object> { A }
+    record GR<X>(X x) implements G<X> {}
+    int generic(G<Object> g) {
+        return switch (g) {
+            case GE.A -> 1;
+            case GR(String s) -> 2;
+        };
+    }
+    sealed interface D permits DE, DR {}
+    enum DE implements D { A }
+    record DR(int a, int b, int c, int d, int e, int f, int g, int h, Object x) implements D {}
+    int deep(D d) {
+        return switch (d) {
+            case DE.A -> 1;
+            case DR(_, _, _, _, _, _, _, _, String s) -> 2;
+        };
+    }
+    int duplicate(I i) {
+        return switch (i) {
+            case E.A -> 1;
+            case E.A -> 2;
+            case F.B -> 3;
+            case R r -> 4;
+        };
+    }
+    sealed interface K permits KE, KJ {}
+    enum KE implements K { A }
+    sealed interface KJ extends K permits KS {}
+    interface M {}
+    final class KS implements KJ, M {}
+    int marker(K k) {
+        return switch (k) {
+            case KE.A -> 1;
+            case M m -> 2;
+        };
+    }
+    // 菱形继承：K 在 J 底下，`M m` 也匹配它，但 javac 只按 permits 树算覆盖
+    sealed interface Q permits QE, QJ, QM {}
+    enum QE implements Q { A }
+    sealed interface QJ extends Q permits QK {}
+    non-sealed interface QM extends Q {}
+    final class QK implements QJ, QM {}
+    int diamond(Q q) {
+        return switch (q) {
+            case QE.A -> 1;
+            case QM m -> 2;
+        };
+    }
+    // 通配符和类型变量的选择器：javac 拒绝 `Q` 的常量（捕获后不相容）
+    sealed interface V<T> permits VE, VW {}
+    enum VE implements V<String> { U }
+    static final class VW<T> implements V<T> {}
+    int wildcard(V<?> v) {
+        return switch (v) {
+            case VE.U -> 1;
+            case VW<?> w -> 2;
+        };
+    }
+    <T> int typeVariable(V<T> v) {
+        return switch (v) {
+            case VE.U -> 1;
+            case VW<T> w -> 2;
+        };
+    }
+    int wrongArgument(V<String> v) {
+        return switch (v) {
+            case VE.U -> 1;
+            case VW<Integer> w -> 2;
+        };
+    }
+    sealed interface X<T> permits XE, XW {}
+    enum XE implements X<String> { U }
+    static final class XW<T> implements X<String> {}
+    int unknownArgument(X<String> x) {
+        return switch (x) {
+            case XE.U -> 1;
+            case XW<Integer> w -> 2;
+        };
+    }
+    int localConstantGuard(I i) {
+        final boolean t = true;
+        return switch (i) {
+            case E e when t -> 1;
+            case E.A -> 2;
+            case R r -> 3;
+            case F.B -> 4;
+        };
+    }
+    // 常量守卫之后的常量标签被支配：javac 报的是支配，不是穷尽
+    int constantGuard(I i) {
+        return switch (i) {
+            case E e when true -> 1;
+            case E.A -> 2;
+            case R r -> 3;
+            case F.B -> 4;
+        };
+    }
+    int parenDuplicate(I i) {
+        return switch (i) {
+            case ((E.A)) -> 1;
+            case E.A -> 2;
+            default -> 3;
+        };
+    }
+    // 局部的同名枚举遮蔽了 C.E：`E.A` 和 `e.A` 是两个不同的常量
+    int shadowed(Object o, E e) {
+        enum E { A }
+        return switch (o) {
+            case E.A -> 1;
+            case e.A -> 2;
+            default -> 3;
+        };
+    }
+    sealed interface Z permits Z {}
+    int cycle(Z z) {
+        return switch (z) {
+            case null -> 1;
+        };
+    }
+}
+"#,
+        );
+        let found = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NonExhaustiveSwitch)
+            .count();
+        assert_eq!(found, 14, "{diags:?}");
+        let duplicates = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateCaseLabel)
+            .count();
+        assert_eq!(duplicates, 2, "{diags:?}");
+    }
+
     /// issue #318：合法的记录模式不报错：嵌套、泛型（含通配符）、`var` 组件、
     /// 匹配的类型实参、选择器的父类型，以及 switch 标签里的记录模式。
     #[test]
