@@ -2457,6 +2457,9 @@ impl InferCtx<'_> {
 
         // 带限定符的调用：有访问得到的重载时，访问不到的重载（私有的、别的包里包私有的、不能经由
         // 这个接收者访问的 protected）不参与决议（JLS 15.12.2.1）
+        // Unqualified calls get the same filter: overloads brought in by a single static import
+        // (a package-private method of another package, for example) are inaccessible here and
+        // must not win resolution while an accessible overload exists.
         let candidates = if let Some(receiver) = &receiver_ty {
             let via_super = matches!(receiver_expr, Some(ast::Expr::SuperExpr(_)));
             let accessible =
@@ -2467,7 +2470,12 @@ impl InferCtx<'_> {
                 accessible
             }
         } else {
-            candidates
+            let accessible = self.without_inaccessible(candidates.clone(), None);
+            if accessible.is_empty() {
+                candidates
+            } else {
+                accessible
+            }
         };
 
         let Some(args) = call.arg_list() else {

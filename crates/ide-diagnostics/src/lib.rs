@@ -9653,6 +9653,82 @@ class SamePackage {
         );
     }
 
+    /// An unqualified call to a static-imported method participates in overload resolution
+    /// like a qualified call (JLS 15.12.2.1): when an accessible overload exists, an
+    /// inaccessible one (a package-private method of another package) does not take part.
+    /// javac picks the public varargs overload here; the analyzer picked the package-private
+    /// fixed-arity one instead and reported `inaccessible-member` on code that compiles.
+    /// The same call with a class-name qualifier already resolved fine.
+    #[test]
+    fn static_imported_inaccessible_overload_is_skipped_when_an_accessible_one_exists() {
+        let errors = errors_in_all_files(
+            r#"
+//- /b/Use.java
+package b;
+
+import static a.Handles.drop;
+
+class Use {
+    void f(Object t, Class<?> c) {
+        Object r1 = drop(t, 0, c);
+        Object r2 = a.Handles.drop(t, 0, c);
+    }
+}
+//- /a/Handles.java
+package a;
+
+public class Handles {
+    public static Object drop(Object target, int pos, Class<?>... types) { return null; }
+    static Object drop(Object target, int pos, Class<?> type) { return null; }
+}
+"#,
+        );
+        assert_eq!(
+            errors,
+            [] as [(String, DiagnosticCode, String); 0],
+            "{errors:#?}"
+        );
+    }
+
+    /// Without an accessible overload the resolution still lands on the inaccessible
+    /// static-imported method, and the access check must keep reporting it.
+    #[test]
+    fn static_imported_inaccessible_method_is_still_reported_without_accessible_overloads() {
+        let errors = errors_in_all_files(
+            r#"
+//- /b/Use.java
+package b;
+
+import static a.Handles.drop;
+
+class Use {
+    void f(Object t, Class<?> c) {
+        Object r1 = drop(t, 0, c);
+    }
+}
+//- /a/Handles.java
+package a;
+
+public class Handles {
+    static Object drop(Object target, int pos, Class<?>... types) { return null; }
+    static Object drop(Object target, int pos, Class<?> type) { return null; }
+}
+"#,
+        );
+        let inaccessible: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(inaccessible, [("/b/Use.java", "drop")], "{errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .all(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember),
+            "{errors:#?}"
+        );
+    }
+
     /// #593：成员选择的接收者类型也必须可访问：`Factory.make()` 返回包私有的 `Hidden` 时，
     /// 选 `.h()` 和继承来的 `.toString()` 都要报；同包调用和显式强转（已另报类型不可访问）不重复。
     #[test]
