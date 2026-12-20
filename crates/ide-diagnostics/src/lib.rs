@@ -13101,6 +13101,85 @@ class Main {{
         assert_eq!(mismatches.len(), 1, "{diags:?}");
     }
 
+    /// A parameter type `Cmp<? super T>` accepts `Cmp<? super Integer>`: the argument only
+    /// bounds `T` from above, and that bound is resolved at the end of the call. While
+    /// applicability was decided the parameter was still `Cmp<? super T>`, so the fixed-arity
+    /// overload counted as inapplicable and the varargs overload was chosen. javac picks the
+    /// fixed-arity overload: `T` is the argument's bound, or the target type where it is narrower.
+    #[test]
+    fn contra_variant_parameter_is_applicable_before_its_upper_bound_resolves() {
+        let diags = without_unused(check(
+            r#"
+interface Cmp<T> { int compare(T a, T b); }
+interface Sorted<T> { }
+
+class Sets {
+    static <T> Sorted<T> of() { return null; }
+    static <T> Sorted<T> of(Cmp<? super T> comparator) { return null; }
+    static <T> Sorted<T> of(T... items) { return null; }
+}
+
+class Main {
+    Sorted<Integer> f(Cmp<? super Integer> comparator) {
+        return Sets.of(comparator);
+    }
+    void g(Cmp<? super Integer> comparator) {
+        Sorted<Integer> a = Sets.of(comparator);
+        Cmp<Object> byObject = null;
+        Sorted<String> b = Sets.of(byObject);
+        Cmp<? super Number> byNumber = null;
+        Sorted<Integer> c = Sets.of(byNumber);
+        Sorted<String> d = Sets.of("a", "b");
+    }
+}
+"#,
+        ));
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// The upper bound the argument gives still has to be met: a target type outside it is
+    /// reported, and so is another argument that does not fit under it. javac rejects all three.
+    #[test]
+    fn contra_variant_upper_bound_is_still_checked() {
+        let diags = without_unused(check(
+            r#"
+interface Cmp2<T> { int compare(T a, T b); }
+interface Ordered2<T> { }
+
+class Sets2 {
+    static <T> Ordered2<T> of(Cmp2<? super T> comparator) { return null; }
+    static <T> Ordered2<T> of(T... items) { return null; }
+    static <T> Ordered2<T> withItems(Cmp2<? super T> comparator, java.util.List<T> items) { return null; }
+}
+
+class Main2 {
+    void f(Cmp2<? super Integer> comparator) {
+        Ordered2<String> asString = Sets2.of(comparator);
+        Ordered2<CharSequence> asChars = Sets2.of(comparator);
+        Ordered2<Integer> same = Sets2.withItems(comparator, java.util.List.of(1));
+        Ordered2<Integer> mixed = Sets2.withItems(comparator, java.util.List.of("x"));
+    }
+}
+"#,
+        ));
+        let reported: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
+                (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
+                (
+                    DiagnosticCode::TypeMismatch,
+                    "Sets2.withItems(comparator, java.util.List.of(\"x\"))",
+                ),
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// #466：泛型方法引用（`List::of`）的元素类型由流的元素类型推断，`toList()` 得到
     /// `List<List<String>>` 而不是 `List<?>`。
     #[test]

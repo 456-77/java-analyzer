@@ -475,6 +475,25 @@ impl Call {
             .subst(&bindings)
     }
 
+    /// Like [`Call::param_ty`], with every type parameter that a `? super T` parameter has
+    /// bounded from above so far (see [`Inference::upper_bounds`]) set to that bound; `None`
+    /// when there are none. Applicability asks whether some type argument makes the argument
+    /// fit (`Cmp<? super T>` accepts `Cmp<? super Integer>`), and an upper bound alone always
+    /// has a solution. The call itself is left as it is: the bound stays pending for the
+    /// inference that follows, where a narrower target type still wins.
+    pub fn param_ty_upper_bounded(&self, db: &dyn Db, arg_idx: usize) -> Option<Ty> {
+        if self.inference.upper_bounds.is_empty() {
+            return None;
+        }
+        let mut inference = self.inference.clone();
+        inference.resolve_upper_bounds(db);
+        Some(
+            raw_param(self, arg_idx)
+                .subst(&self.receiver_subst)
+                .subst(&inference.bindings),
+        )
+    }
+
     /// 第 `arg_idx` 个实参对应的形参类型：只代换接收者带来的类型参数，方法自己的类型参数原样保留。
     pub fn formal_param_ty(&self, arg_idx: usize) -> Ty {
         raw_param(self, arg_idx).subst(&self.receiver_subst)
@@ -1089,6 +1108,11 @@ fn args_applicable(
                 fits(&param)
                     || (!call.inference.approximate.is_empty()
                         && fits(&call.param_ty_capturing(idx)))
+                    // A `? super T` parameter only bounds `T` from above, and that bound is
+                    // resolved after applicability: judge the argument with the bound in place
+                    || call
+                        .param_ty_upper_bounded(db, idx)
+                        .is_some_and(|param| fits(&param))
             }
             // 潜在兼容（JLS 15.12.2.1）：形参个数相同，体的形状与函数类型的返回值相符；
             // 体的结果类型已知时还要能赋给函数类型的返回类型（JLS 15.12.2.2）
