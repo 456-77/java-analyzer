@@ -13,11 +13,11 @@ ide-completion.workspace = true
 ide-db.workspace = true
 ide-diagnostics.workspace = true
 memchr.workspace = true
+rayon.workspace = true
 rustc-hash.workspace = true
 salsa.workspace = true
 smol_str.workspace = true
 syntax.workspace = true
 
 [dev-dependencies]
-rayon.workspace = true
 test-fixture.workspace = true

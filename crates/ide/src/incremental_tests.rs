@@ -1130,3 +1130,72 @@ class F{i} {{}}
     });
     assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
 }
+
+#[test]
+fn parallel_source_warmup_preserves_symbol_order_and_observes_edits() {
+    fn host() -> AnalysisHost {
+        let kind = FileKind::Workspace {
+            module: None,
+            root: SourceRootKind::Main,
+        };
+        let mut host = AnalysisHost::new();
+        let files = (0..517)
+            .map(|i| {
+                let source =
+                    format!("package p; class Warmup{i:03} {{ int value() {{ return {i}; }} }}");
+                let file =
+                    FileChange::at_path(&format!("/p/Warmup{i:03}.java"), Arc::from(source), kind);
+                (FileId(i), Some(file))
+            })
+            .collect();
+        host.apply_change(Change {
+            files,
+            ..Change::default()
+        });
+        host
+    }
+
+    let sequential = host();
+    let mut parallel = host();
+    for (host, workers) in [(&sequential, 1), (&parallel, 3)] {
+        let analysis = host.analysis();
+        analysis
+            .with_db(|db| {
+                let files = base_db::workspace(db).files(db).workspace_files();
+                super::warm_source_declarations(db, &files, workers);
+                let (_, executions) =
+                    record_executions(db, || ide_db::symbol_index::source_symbol_index(db));
+                assert_eq!(executions.count("item_tree_and_map"), 0, "{executions:?}");
+            })
+            .unwrap();
+    }
+    let query = |host: &AnalysisHost, name: &str| {
+        host.analysis()
+            .workspace_symbols(name, 600)
+            .unwrap()
+            .into_iter()
+            .map(|target| (target.name, target.file, target.focus_range))
+            .collect::<Vec<_>>()
+    };
+    let expected = query(&sequential, "Warmup");
+    assert_eq!(expected.len(), 517);
+    assert_eq!(query(&parallel, "Warmup"), expected);
+
+    parallel.apply_change(Change {
+        files: vec![(
+            FileId(516),
+            Some(FileChange::at_path(
+                "/p/Warmup516.java",
+                Arc::from("package p; class RenamedAfterWarmup {}"),
+                FileKind::Workspace {
+                    module: None,
+                    root: SourceRootKind::Main,
+                },
+            )),
+        )],
+        ..Change::default()
+    });
+    let renamed = query(&parallel, "RenamedAfterWarmup");
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].0.as_str(), "RenamedAfterWarmup");
+}

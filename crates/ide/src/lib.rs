@@ -48,7 +48,14 @@ mod structure;
 #[cfg(test)]
 mod tests;
 
-use std::{panic::AssertUnwindSafe, path::PathBuf, sync::Arc};
+use std::{
+    panic::AssertUnwindSafe,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use base_db::{
     salsa::{self, Setter},
@@ -56,6 +63,7 @@ use base_db::{
 };
 use classfile::ClassPath;
 use ide_db::RootDatabase;
+use rayon::prelude::*;
 use syntax::{TextRange, TextSize};
 
 pub use base_db::{FileId, FileKind, LineCol, LineIndex};
@@ -427,6 +435,47 @@ pub struct LibraryClassInfo {
     pub sources: Option<PathBuf>,
 }
 
+const MIN_PARALLEL_WARMUP_FILES: usize = 512;
+const MAX_WARMUP_WORKERS: usize = 4;
+const WARMUP_BATCH_FILES: usize = 32;
+
+fn source_warmup_workers(file_count: usize) -> usize {
+    // 从 Rayon 任务中调用时不嵌套并行，避免占满共享线程池。
+    if file_count < MIN_PARALLEL_WARMUP_FILES || rayon::current_thread_index().is_some() {
+        return 1;
+    }
+    // 给共享线程池的其他工作留一个空位。
+    rayon::current_num_threads()
+        .saturating_sub(1)
+        .clamp(1, MAX_WARMUP_WORKERS)
+}
+
+fn warm_source_declarations(db: &RootDatabase, files: &[(FileId, SourceFile)], workers: usize) {
+    let warm = |db: &RootDatabase, files: &[(FileId, SourceFile)]| {
+        for (_, file) in files {
+            salsa::Database::unwind_if_revision_cancelled(db);
+            hir::item_tree(db, *file);
+        }
+    };
+    if workers == 1 {
+        warm(db, files);
+        return;
+    }
+
+    // 每个线程用自己的只读句柄，共享同一份 Salsa 存储。按批领取文件，把大文件带来的
+    // 不均衡限制在一批内；这里只预热文件条目，之后仍按原顺序合并全局索引。
+    let next = AtomicUsize::new(0);
+    let snapshots: Vec<_> = (0..workers).map(|_| db.clone()).collect();
+    snapshots.into_par_iter().for_each(|snapshot| loop {
+        let start = next.fetch_add(WARMUP_BATCH_FILES, Ordering::Relaxed);
+        if start >= files.len() {
+            break;
+        }
+        let end = (start + WARMUP_BATCH_FILES).min(files.len());
+        warm(&snapshot, &files[start..end]);
+    });
+}
+
 impl Analysis {
     fn with_db<T>(&self, f: impl FnOnce(&RootDatabase) -> T) -> Cancellable<T> {
         // salsa 的取消以 panic 展开的方式传播，这里把它接住
@@ -494,10 +543,7 @@ impl Analysis {
     pub fn prime_caches(&self) -> Cancellable<(usize, usize)> {
         self.with_db(|db| {
             let files = workspace(db).files(db).workspace_files();
-            for (_, file) in &files {
-                salsa::Database::unwind_if_revision_cancelled(db);
-                hir::item_tree(db, *file);
-            }
+            warm_source_declarations(db, &files, source_warmup_workers(files.len()));
             let symbols = ide_db::symbol_index::source_symbol_index(db).len();
             ide_db::symbol_index::source_type_index(db);
             ide_db::symbol_index::binary_class_index(db);
