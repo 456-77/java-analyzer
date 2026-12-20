@@ -9461,6 +9461,34 @@ fn canonical_declaration_problem(
     None
 }
 
+/// 只看访问修饰符关键字（不展开注解实参），顺序和 `Modifiers::visibility` 一样。
+fn declared_access_rank(list: Option<ast::ModifierList>) -> u8 {
+    let has = |kind| list.as_ref().is_some_and(|list| list.has(kind));
+    visibility_rank(if has(SyntaxKind::PUBLIC_KW) {
+        Visibility::Public
+    } else if has(SyntaxKind::PROTECTED_KW) {
+        Visibility::Protected
+    } else if has(SyntaxKind::PRIVATE_KW) {
+        Visibility::Private
+    } else {
+        Visibility::Package
+    })
+}
+
+/// 记录的访问权限：声明的修饰符，接口和注解类型的成员隐式 public（和 `lower_type_decl` 一样）。
+/// 直接看语法不查类表：局部类、匿名类里的类型按二进制名查表，会和名字里带 `$` 的类撞上。
+fn record_access_rank(record: &ast::RecordDecl) -> u8 {
+    if is_interface_member(record.syntax()) {
+        return visibility_rank(Visibility::Public);
+    }
+    declared_access_rank(ast::TypeDecl::RecordDecl(record.clone()).modifier_list())
+}
+
+/// 分词器可能和 javac 翻译得不一样（`\u` 转义、编码）的文件里，注释可能藏着或多出修饰符。
+fn syntax_may_differ_from_javac(db: &dyn Db, file: SourceFile) -> bool {
+    crate::view::may_be_misdecoded(db, file) || crate::view::has_unusual_escape(db, file)
+}
+
 fn invalid_canonical_constructor_message(record: &str) -> String {
     base_db::tr!(
         "记录 `{record}` 的规范构造器不合法",
@@ -9483,7 +9511,7 @@ fn invalid_record_accessor_message(record: &str) -> String {
 /// - 字段不能和记录组件同名；
 /// - 同名、无参的方法就是访问器：必须是 public、非 static、非泛型、没有 throws 子句，
 ///   返回类型还要和组件类型完全相同；
-/// - 显式规范构造器的声明必须和组件一致；紧凑构造器不能调用 `super()`。
+/// - 显式规范构造器的声明必须和组件一致；紧凑构造器不能调用 `super()`，访问权限也不能比记录弱。
 ///
 /// 类型解析不出来时跳过。
 fn record_declaration_checks(
@@ -9563,12 +9591,14 @@ fn record_declaration_checks(
         }
     }
 
+    let record_rank = record_access_rank(&record);
     for ctor in body.children().filter_map(ast::ConstructorDecl::cast) {
         let Some(name) = ctor.name() else {
             continue;
         };
         let range = name.syntax().text_range();
-        // 紧凑构造器的 `super()`：javac 报 invalid canonical constructor。
+        // 紧凑构造器的 `super()` 或比记录弱的访问权限：javac 报 invalid canonical constructor。
+        // 名字和记录不一样的是写错的方法声明（javac 报 invalid method declaration）。
         if ctor.param_list().is_none() {
             let ctor_range = ctor.syntax().text_range();
             let has_super = ctor
@@ -9594,7 +9624,11 @@ fn record_declaration_checks(
                 })
                 .filter_map(ast::ExplicitConstructorCall::cast)
                 .any(|call| call.is_super());
-            if has_super {
+            if has_super
+                || (name.text() == record_name.as_str()
+                    && declared_access_rank(ctor.modifier_list()) < record_rank
+                    && !syntax_may_differ_from_javac(db, file))
+            {
                 out.push(error(
                     range,
                     DiagnosticCode::InvalidCanonicalConstructor,

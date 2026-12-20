@@ -4433,7 +4433,7 @@ record G(int x) { G(String s) { this(Integer.parseInt(s)); } }
 
     /// #613：显式规范构造器的声明必须和组件一致：不能有 throws 子句、类型参数、
     /// 不同的形参名、更弱的访问权限，可变参数写法也要和组件一样；紧凑构造器不能调用
-    /// `super()`。
+    /// `super()`，访问权限也不能比记录弱。
     #[test]
     fn invalid_canonical_record_constructors() {
         let diags = check(
@@ -4444,9 +4444,30 @@ record RC3(int x) { <T> RC3(int x) { this.x = x; } }
 class RCHost { public record RC6(int x) { RC6(int x) { this.x = x; } } }
 record RC7(int... xs) { RC7(int[] xs) { } }
 record RC4(int x) { RC4 { super(); } }
+public record RC8(int x) { RC8 { } }
+class RCHost2 { protected record RC9(int x) { RC9 { } } }
+record RC10(int x) { private RC10 { } }
+interface RCHost3 { record RC11(int x) { protected RC11 { } } }
+enum RCHost4 { A; public record RC12(int x) { RC12 { } } }
+class RCHost5 { void m() { record RC13(int x) { private RC13 { } } } }
+public record RC14(int x) { private RC14 { super(); } }
+class RCHost7 { void m() { interface L { record RC16(int x) { RC16 { } } } } }
+@interface RCHost8 { record RC17(int x) { RC17 { } } }
+enum RCHost9 { A { void m() { record RC18(int x) { private RC18 { } } } } }
+enum RCHost10 { A { public record RC19(int x) { RC19 { } } } }
+class RCHost11 { Object o = new Object() { public record RC20(int x) { RC20 { } } }; }
+class RCHost12$1 { record RC21(int x) {} }
+class RCHost12 { Object o = new Object() { public record RC21(int x) { RC21 { } } }; }
 record Ok1(int x) { Ok1(int x) { this.x = x; } }
 record Ok2(int x) { Ok2 { } }
 record Ok3(int... xs) { Ok3(int... xs) { this.xs = xs; } }
+public record Ok4(int x) { public Ok4 { } }
+class OkHost { protected record Ok5(int x) { protected Ok5 { } } }
+class OkHost2 { private record Ok6(int x) { private Ok6 { } } }
+interface OkHost3 { record Ok7(int x) { public Ok7 { } } }
+class OkHost4 { void m() { record Ok8(int x) { Ok8 { } } } }
+interface OkHost6 { record Ok10(int x) { record Ok11(int y) { Ok11 { } } } }
+public record Ok12(int x) { private Misnamed { } }
 "#,
         );
         let messages: Vec<_> = diags
@@ -4456,7 +4477,43 @@ record Ok3(int... xs) { Ok3(int... xs) { this.xs = xs; } }
             .collect();
         assert_eq!(
             messages,
-            ["RC1", "RC2", "RC3", "RC6", "RC7", "RC4"],
+            [
+                "RC1", "RC2", "RC3", "RC6", "RC7", "RC4", "RC8", "RC9", "RC10", "RC11", "RC12",
+                "RC13", "RC14", "RC16", "RC17", "RC18", "RC19", "RC20", "RC21"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 局部类、匿名类和枚举常量类体里的记录：类名里带 `$` 的类会和它们的二进制名撞上，
+    /// 紧凑构造器的访问权限要看记录自己的声明。javac 都接受。
+    #[test]
+    fn compact_constructor_access_ignores_binary_name_collisions() {
+        for text in [
+            "class A$1 { public record R(int x) {} }\nclass A { Object o = new Object() { record R(int x) { R { } } }; }",
+            "class C { public static class E$1 { public static class R {} } enum E { A { record R(int x) { R { } } }; } }",
+            "class D { public static class N$1R {} static class N { void f() { record R(int x) { R { } } } } }",
+        ] {
+            let diags = check(text);
+            assert!(
+                !diags
+                    .iter()
+                    .any(|(code, _)| *code == DiagnosticCode::InvalidCanonicalConstructor),
+                "{text}: {diags:?}"
+            );
+        }
+    }
+
+    /// 分词器和 javac 对 `\u` 转义理解可能不一样的文件里，紧凑构造器的访问权限不检查：
+    /// javac 把下面注释里的 `\u000a` 之后当成代码，构造器其实是 `public` 的。
+    #[test]
+    fn compact_constructor_access_skipped_when_escapes_may_differ() {
+        let diags =
+            check("public record Esc(int x) {\n    // \\u005c\\\\u000a public\n    Esc { }\n}\n");
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::InvalidCanonicalConstructor),
             "{diags:?}"
         );
     }
