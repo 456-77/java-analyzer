@@ -641,16 +641,87 @@ fn token_modifier_bits(mods: HlMods) -> u32 {
     // `HlMods` 的位布局与 TOKEN_MODIFIERS 的顺序相同
     u32::from(mods.0)
 }
+// token 按起点顺序处理；每行的前缀只需扫一遍。
+struct SemanticTokenCursor {
+    offset: TextSize,
+    line: u32,
+    character: u32,
+    next_line: Option<TextSize>,
+}
 
-pub fn semantic_tokens(doc: &Doc, mut ranges: Vec<HlRange>) -> Vec<lsp_types::SemanticToken> {
-    ranges.sort_by_key(|hl| hl.range.start());
+impl SemanticTokenCursor {
+    fn new(doc: &Doc) -> Self {
+        Self {
+            offset: TextSize::default(),
+            line: 0,
+            character: 0,
+            next_line: doc.index.line_start(1),
+        }
+    }
+
+    fn position(&mut self, doc: &Doc, offset: TextSize) -> Position {
+        if self.next_line.is_some_and(|next| offset >= next) {
+            let line_col = doc.index.line_col(offset);
+            self.line = line_col.line;
+            self.offset = offset - TextSize::from(line_col.col);
+            self.character = 0;
+            self.next_line = doc.index.line_start(self.line + 1);
+        }
+        let gap = usize::from(self.offset)..usize::from(offset);
+        if let Some(text) = doc.text.get(gap) {
+            self.character += if text.is_ascii() {
+                text.len() as u32
+            } else {
+                text.encode_utf16().count() as u32
+            };
+        } else {
+            self.character = doc.position(offset).character;
+        }
+        self.offset = offset;
+        Position {
+            line: self.line,
+            character: self.character,
+        }
+    }
+}
+
+fn use_linear_token_positions(doc: &Doc) -> bool {
+    // 短行直接换算即可；很长的行用游标，避免每个 token 都重扫行首前缀。
+    const MIN_DENSE_BYTES: usize = 4 * 1024;
+    const MIN_BYTES_PER_LINE: usize = 256;
+    matches!(doc.encoding, PositionEncoding::Utf16)
+        && doc.text.len() >= MIN_DENSE_BYTES
+        && doc.text.len() / doc.index.line_count() as usize >= MIN_BYTES_PER_LINE
+}
+
+pub fn semantic_tokens(doc: &Doc, ranges: Vec<HlRange>) -> Vec<lsp_types::SemanticToken> {
+    encode_semantic_tokens(doc, ranges, use_linear_token_positions(doc))
+}
+
+fn encode_semantic_tokens(
+    doc: &Doc,
+    mut ranges: Vec<HlRange>,
+    linear: bool,
+) -> Vec<lsp_types::SemanticToken> {
+    if !linear
+        || !ranges
+            .windows(2)
+            .all(|pair| pair[0].range.start() <= pair[1].range.start())
+    {
+        ranges.sort_by_key(|hl| hl.range.start());
+    }
+    let mut cursor = linear.then(|| SemanticTokenCursor::new(doc));
     let mut res = Vec::with_capacity(ranges.len());
     let mut prev = Position {
         line: 0,
         character: 0,
     };
     for hl in ranges {
-        let start = doc.position(hl.range.start());
+        let start = if let Some(cursor) = &mut cursor {
+            cursor.position(doc, hl.range.start())
+        } else {
+            doc.position(hl.range.start())
+        };
         let length = doc.encoded_len(hl.range);
         if length == 0 {
             continue;
@@ -778,6 +849,41 @@ mod tests {
         assert_eq!(
             assist_code_action_kind(&assist("add_import", ide::AssistKind::QuickFix)).as_str(),
             "quickfix"
+        );
+    }
+
+    #[test]
+    fn semantic_token_cursor_matches_reference_on_dense_utf16() {
+        let text: Arc<str> =
+            format!("{}a😀déjà水\r\n𝄞甲 beta\r日𐐷 é\nfin", "long ".repeat(1024)).into();
+        let doc = Doc::new(text.clone(), PositionEncoding::Utf16);
+        assert!(use_linear_token_positions(&doc));
+        assert!(!use_linear_token_positions(&Doc::new(
+            text,
+            PositionEncoding::Utf8
+        )));
+        assert!(!use_linear_token_positions(&Doc::new(
+            Arc::from("class Small {}"),
+            PositionEncoding::Utf16
+        )));
+        let ranges: Vec<_> = doc
+            .text
+            .char_indices()
+            .step_by(5)
+            .map(|(offset, ch)| {
+                let start = TextSize::from(offset as u32);
+                HlRange {
+                    range: TextRange::at(start, TextSize::from(ch.len_utf8() as u32)),
+                    tag: HlTag::Keyword,
+                    mods: HlMods::default(),
+                }
+            })
+            .collect();
+        let expected = encode_semantic_tokens(&doc, ranges.clone(), false);
+        assert_eq!(semantic_tokens(&doc, ranges.clone()), expected);
+        assert_eq!(
+            semantic_tokens(&doc, ranges.into_iter().rev().collect()),
+            expected
         );
     }
 

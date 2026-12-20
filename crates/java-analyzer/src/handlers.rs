@@ -1592,57 +1592,61 @@ pub fn code_lens_resolve(snap: Snapshot, mut lens: lsp::CodeLens) -> anyhow::Res
     } else {
         ide::CodeLensKind::References
     };
-    let count = snap.analysis.code_lens_count(position, kind)?;
+    let command = snap.config.code_lens_command();
+    // 同一次查找既给出标题中的数量，也给出点击时显示的位置。
+    let (count, locations) = if command.is_none() {
+        (snap.analysis.code_lens_count(position, kind)?, Vec::new())
+    } else if implementations {
+        let found = snap.analysis.goto_implementation(position)?;
+        let targets = found
+            .as_ref()
+            .map_or(&[][..], |found| found.info.as_slice());
+        let mut locations = Vec::with_capacity(targets.len());
+        for nav in targets {
+            if let Some(location) = proto::nav_location(&snap, nav)? {
+                locations.push(lsp::Location {
+                    uri: location.url,
+                    range: location.focus_range,
+                });
+            }
+        }
+        (targets.len(), locations)
+    } else {
+        let refs = snap
+            .analysis
+            .find_all_refs(position, false)?
+            .unwrap_or_default();
+        let mut locations = Vec::with_capacity(refs.len());
+        for item in &refs {
+            let Some(url) = snap.url(item.file_id) else {
+                continue;
+            };
+            let item_doc = snap.doc(item.file_id)?;
+            locations.push(lsp::Location {
+                uri: url,
+                range: item_doc.range(item.range),
+            });
+        }
+        (refs.len(), locations)
+    };
     let title = if implementations {
         base_db::tr!("{count} 个实现", "{count} implementation(s)")
     } else {
         base_db::tr!("{count} 处引用", "{count} reference(s)")
     };
-    // 客户端有"显示一组位置"的命令时，点击就列出这些引用 / 实现
-    let arguments = match snap.config.code_lens_command() {
-        Some(_) if count > 0 => {
-            let mut locations: Vec<lsp::Location> = Vec::new();
-            if implementations {
-                if let Some(found) = snap.analysis.goto_implementation(position)? {
-                    for nav in &found.info {
-                        if let Some(location) = proto::nav_location(&snap, nav)? {
-                            locations.push(lsp::Location {
-                                uri: location.url,
-                                range: location.focus_range,
-                            });
-                        }
-                    }
-                }
-            } else {
-                for item in snap
-                    .analysis
-                    .find_all_refs(position, false)?
-                    .unwrap_or_default()
-                {
-                    let Some(url) = snap.url(item.file_id) else {
-                        continue;
-                    };
-                    let item_doc = snap.doc(item.file_id)?;
-                    locations.push(lsp::Location {
-                        uri: url,
-                        range: item_doc.range(item.range),
-                    });
-                }
-            }
-            Some(vec![
-                serde_json::to_value(&uri)?,
-                serde_json::to_value(lens.range.start)?,
-                serde_json::to_value(&locations)?,
-            ])
-        }
-        _ => None,
+    let command = command.filter(|_| count > 0);
+    let arguments = if command.is_some() {
+        Some(vec![
+            serde_json::to_value(&uri)?,
+            serde_json::to_value(lens.range.start)?,
+            serde_json::to_value(&locations)?,
+        ])
+    } else {
+        None
     };
     lens.command = Some(lsp::Command {
         title,
-        command: match &arguments {
-            Some(_) => snap.config.code_lens_command().unwrap_or_default(),
-            None => String::new(),
-        },
+        command: command.unwrap_or_default(),
         arguments,
     });
     Ok(lens)

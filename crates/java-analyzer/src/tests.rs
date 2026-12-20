@@ -1119,6 +1119,61 @@ fn code_lens_carries_the_configured_command() {
     client.shutdown();
 }
 
+#[test]
+fn clickable_code_lens_counts_the_same_locations_it_returns() {
+    const CONTRACT: &str = "package app;\ninterface Task {\n    void run();\n}\n";
+    const WORKER: &str =
+        "package app;\nclass Worker implements Task {\n    public void run() {}\n}\n";
+    const CALLER: &str =
+        "package app;\nclass Caller {\n    void call(Task task) { task.run(); }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Task.java", CONTRACT),
+        ("src/app/Worker.java", WORKER),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    let options = json!({ "codeLens": { "command": "test.showLocations" } });
+    let mut client = Client::start_with_locale(&project.root, json!({}), options, Some("en"));
+    let task_url = project.url("src/app/Task.java");
+    client.open(&task_url, CONTRACT);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    let lenses = client.request_raw(
+        "textDocument/codeLens",
+        json!({ "textDocument": { "uri": task_url } }),
+    );
+    let method_lenses: Vec<_> = lenses
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|lens| lens["range"]["start"]["line"] == 2)
+        .collect();
+    assert_eq!(method_lenses.len(), 2, "{lenses}");
+    for lens in method_lenses {
+        let is_implementation = lens["data"]["implementations"].as_bool().unwrap();
+        let resolved = client.request_raw("codeLens/resolve", lens.clone());
+        let command = &resolved["command"];
+        let locations = command["arguments"][2].as_array().unwrap();
+        assert_eq!(command["command"], "test.showLocations", "{resolved}");
+        let (title, path) = if is_implementation {
+            ("1 implementation(s)", "src/app/Worker.java")
+        } else {
+            ("1 reference(s)", "src/app/Caller.java")
+        };
+        assert_eq!(command["title"], title, "{resolved}");
+        assert_eq!(locations.len(), 1, "{resolved}");
+        assert_eq!(
+            locations[0]["uri"],
+            project.url(path).as_str(),
+            "{resolved}"
+        );
+    }
+    client.shutdown();
+}
+
 /// 把 LSP 的文本编辑应用到（只含 ASCII 的）文本上。
 fn apply_lsp_edits(text: &str, edits: &Value) -> String {
     let offset = |pos: &Value| -> usize {
