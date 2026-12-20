@@ -289,11 +289,44 @@ fn local_repository_in(settings: &str) -> Option<String> {
 
 /// `MAVEN_OPTS` 里的 `-Dmaven.repo.local=...`。
 fn repo_local_from_opts(opts: &str) -> Option<String> {
-    opts.split_whitespace().find_map(|arg| {
-        let value = arg.strip_prefix("-Dmaven.repo.local=")?;
-        let value = value.trim_matches('"');
-        (!value.is_empty()).then(|| value.to_owned())
-    })
+    fn unquote(arg: &str) -> &str {
+        for quote in ['"', '\''] {
+            if let Some(inner) = arg
+                .strip_prefix(quote)
+                .and_then(|arg| arg.strip_suffix(quote))
+            {
+                return inner;
+            }
+        }
+        arg
+    }
+
+    // Quoting can enclose the entire JVM argument or just the property value.
+    // Keep backslashes literal so Windows drive and UNC paths are not unescaped.
+    let mut start = 0;
+    let mut quote = None;
+    for (at, ch) in opts
+        .char_indices()
+        .chain(std::iter::once((opts.len(), ' ')))
+    {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+        } else if matches!(ch, '"' | '\'') && (start == at || opts[start..at].ends_with('=')) {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            let arg = unquote(&opts[start..at]);
+            if let Some(value) = arg.strip_prefix("-Dmaven.repo.local=") {
+                let value = unquote(value);
+                if !value.is_empty() {
+                    return Some(value.to_owned());
+                }
+            }
+            start = at + ch.len_utf8();
+        }
+    }
+    None
 }
 
 /// 展开 `${user.home}`、`${maven.home}` 和 `${env.NAME}`；不认识的占位符原样保留。
@@ -391,6 +424,35 @@ mod tests {
             Some("/data/m2")
         );
         assert_eq!(repo_local_from_opts("-Xmx1g"), None);
+    }
+
+    #[test]
+    fn repo_local_from_quoted_maven_opts() {
+        for (opts, expected) in [
+            (
+                r#"-Xmx1g -Dmaven.repo.local="C:\Program Files\Maven Repo" -ea"#,
+                r"C:\Program Files\Maven Repo",
+            ),
+            (
+                r#""-Dmaven.repo.local=\\server\shared repo\m2" -ea"#,
+                r"\\server\shared repo\m2",
+            ),
+            (
+                "-Dmaven.repo.local='/data/with spaces/m2'",
+                "/data/with spaces/m2",
+            ),
+            (
+                r#"-Dmessage="ignored -Dmaven.repo.local=/wrong" -Dmaven.repo.local="" -Dmaven.repo.local="/real repo" -Dmaven.repo.local=/later"#,
+                "/real repo",
+            ),
+            ("-Dmaven.repo.local=/home/O'Neil/m2", "/home/O'Neil/m2"),
+        ] {
+            assert_eq!(repo_local_from_opts(opts).as_deref(), Some(expected));
+        }
+        assert_eq!(
+            repo_local_from_opts(r#"-Dmaven.repo.local="unterminated"#),
+            None
+        );
     }
 
     #[test]
