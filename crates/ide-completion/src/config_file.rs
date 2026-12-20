@@ -1,12 +1,12 @@
 //! Spring Boot 配置文件（`application*.properties` / `.yml`）里的补全：
-//! 键（properties 里是完整的点分键，YAML 里是当前嵌套层次下的下一段）和值（布尔、枚举、提示里的值）。
+//! 键（properties 里是完整的点分键，YAML 支持嵌套键）和值（布尔、枚举、提示里的值）。
 
 use base_db::{Db, ResourceFile};
 use ide_db::{
     fuzzy::fuzzy_score,
     spring::{self, canonical, ConfigCursor},
     spring_metadata::{self, MetadataSet, PropertyMeta, Shape},
-    SymbolKind,
+    SymbolKind, TextEdit,
 };
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
@@ -98,6 +98,7 @@ pub(crate) fn complete(
                     &typed,
                     has_separator,
                     indent,
+                    config.limit,
                 )
             } else {
                 properties_keys(db, resource, &set, range, &typed, has_separator, config)
@@ -182,7 +183,7 @@ fn finish(mut scored: Vec<(i32, CompletionItem)>, limit: usize, prefix: bool) ->
     }
 }
 
-/// YAML：外层键 `parent` 下面的下一段。
+/// YAML：外层键 `parent` 下面的下一段，以及匹配输入的更深层键。
 #[allow(clippy::too_many_arguments)]
 fn yaml_keys(
     db: &dyn Db,
@@ -193,6 +194,7 @@ fn yaml_keys(
     typed: &str,
     has_separator: bool,
     indent: usize,
+    limit: usize,
 ) -> CompletionList {
     if parent.contains('[') {
         return CompletionList::default();
@@ -203,19 +205,37 @@ fn yaml_keys(
     } else {
         parent.split('.').count()
     };
-    // 同一映射里已经写了的键
-    let siblings: rustc_hash::FxHashSet<String> = spring::yaml_keys(&resource.text)
-        .into_iter()
-        .filter(|(_, r)| !r.contains_range(range) && !range.contains_range(*r))
-        .filter_map(|(key, _)| {
-            let (head, last) = match key.rsplit_once('.') {
-                Some((head, last)) => (head.to_owned(), last.to_owned()),
-                None => (String::new(), key.clone()),
-            };
-            (canonical(&head) == parent_canonical).then(|| canonical(&last))
+    // 同一 YAML 文档里的键。不同 profile 可以重复配置同一个键。
+    let Some((doc_start, doc)) = yaml_document(&resource.text, usize::from(range.start())) else {
+        return CompletionList::default();
+    };
+    let keys = spring::yaml_keys(doc);
+    let siblings: rustc_hash::FxHashSet<String> = keys
+        .iter()
+        .filter_map(|(key, span)| {
+            let span = *span + TextSize::from(doc_start as u32);
+            if span.contains_range(range) || range.contains_range(span) {
+                return None;
+            }
+            let (head, last) = key.rsplit_once('.').unwrap_or(("", key));
+            (canonical(head) == parent_canonical).then(|| canonical(last))
         })
         .collect();
-    let unit = spring::yaml_indent_unit(&resource.text);
+    let unit = spring::yaml_indent_unit(doc);
+    let eol = if doc
+        .split_once('\n')
+        .or_else(|| resource.text.split_once('\n'))
+        .is_some_and(|(line, _)| line.ends_with('\r'))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let query = typed.to_lowercase();
+    let local = range - TextSize::from(doc_start as u32);
+    let expansion = (!has_separator && expandable_key(doc, local, typed, indent))
+        .then(|| YamlExpansion::new(doc_start, doc, &keys, unit, eol));
+    let mut expanded = FxHashMap::default();
     let child_indent = " ".repeat(indent + unit);
 
     // 段 → 完整键、是不是叶子、元数据
@@ -228,6 +248,55 @@ fn yaml_keys(
         }
         if depth > 0 && canonical(&segs[..depth].join(".")) != parent_canonical {
             continue;
+        }
+        if let Some(expansion) = &expansion {
+            for end in depth + 2..=segs.len() {
+                let path = &segs[..end];
+                if !path[depth..].iter().all(|seg| {
+                    seg.bytes().any(|b| b.is_ascii_alphanumeric())
+                        && seg
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                }) {
+                    break;
+                }
+                let leaf = end == segs.len();
+                let lookup = if query.contains('.') {
+                    let relative = path[depth..].join(".");
+                    if depth == 0 || fuzzy_score(&query, &relative).is_some() {
+                        relative
+                    } else {
+                        path.join(".")
+                    }
+                } else {
+                    path[end - 1].to_owned()
+                };
+                let Some(score) = fuzzy_score(&query, &lookup) else {
+                    continue;
+                };
+                let full = path.join(".");
+                match expanded.entry(full) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let (_, _, item_leaf, meta, file) = entry.get_mut();
+                        if !leaf {
+                            *item_leaf = false;
+                            *meta = None;
+                            *file = None;
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        if !expansion.contains(entry.key()) {
+                            entry.insert((
+                                score,
+                                lookup,
+                                leaf,
+                                candidate.meta.filter(|_| leaf),
+                                candidate.file.clone().filter(|_| leaf),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let seg = segs[depth].to_owned();
         if siblings.contains(&canonical(&seg)) {
@@ -256,7 +325,6 @@ fn yaml_keys(
             }
         }
     }
-    let query = typed.to_lowercase();
     let mut scored = Vec::new();
     for seg in order {
         let Some(score) = fuzzy_score(&query, &seg) else {
@@ -276,9 +344,9 @@ fn yaml_keys(
         {
             format!("{seg}: ")
         } else if *leaf && meta.is_some_and(|m| m.shape == Shape::List) {
-            format!("{seg}:\n{child_indent}- ")
+            format!("{seg}:{eol}{child_indent}- ")
         } else {
-            format!("{seg}:\n{child_indent}")
+            format!("{seg}:{eol}{child_indent}")
         };
         let detail = if *leaf {
             type_detail(meta, file.as_ref())
@@ -302,7 +370,249 @@ fn yaml_keys(
         );
         scored.push((score - if deprecated { 1000 } else { 0 }, item));
     }
-    finish(scored, usize::MAX, !typed.is_empty())
+    if let Some(expansion) = expansion {
+        for (full, (score, lookup, leaf, meta, file)) in expanded {
+            let path: Vec<_> = full.split('.').collect();
+            let Some((insert_text, additional_edit)) =
+                expansion.edit(&path, depth, indent, range, leaf, meta)
+            else {
+                continue;
+            };
+            let deprecated = meta.is_some_and(|m| m.deprecation.is_some());
+            let detail = if leaf {
+                type_detail(meta, file.as_ref())
+            } else {
+                set.group(&full)
+                    .and_then(|g| g.ty.as_deref())
+                    .map(spring_metadata::simplify_type)
+            };
+            let mut item = key_item(
+                full.clone(),
+                insert_text,
+                range,
+                detail,
+                meta.and_then(|m| m.default_value.as_ref())
+                    .map(|d| format!(" = {d}")),
+                deprecated,
+                meta.map(|_| CompletionResolve::ConfigKey {
+                    key: SmolStr::new(&full),
+                }),
+            );
+            item.lookup = lookup;
+            item.additional_edits.extend(additional_edit);
+            scored.push((score - 10 - if deprecated { 1000 } else { 0 }, item));
+        }
+    }
+    finish(scored, limit, !typed.is_empty())
+}
+
+/// 配置补全只编辑光标所在的文档，不跨 Spring profile 的文档分隔符。
+fn yaml_document(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let mut start = 0;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let marker = ["---", "..."].into_iter().any(|mark| {
+            line.strip_prefix(mark).is_some_and(|rest| {
+                rest.trim().is_empty()
+                    || (rest.starts_with([' ', '\t']) && rest.trim_start().starts_with('#'))
+            })
+        });
+        if marker {
+            if offset > cursor {
+                return Some((start, &text[start..offset]));
+            }
+            if cursor < offset + line.len() {
+                return None;
+            }
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    Some((start, &text[start..]))
+}
+
+/// 不把已有的值、注释、子块或列表项搬到另一个映射。
+fn expandable_key(doc: &str, range: TextRange, typed: &str, indent: usize) -> bool {
+    let start = usize::from(range.start());
+    let end = usize::from(range.end());
+    let line_start = doc[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = doc[end..].find('\n').map_or(doc.len(), |i| end + i);
+    let bare_key = |s: &str| {
+        s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    };
+    !typed.is_empty()
+        && bare_key(typed)
+        && bare_key(&doc[start..end])
+        && doc[line_start..start].bytes().all(|b| b == b' ')
+        && doc[end..line_end].trim().is_empty()
+        && next_yaml_line(&doc[line_end..]).is_none_or(|(next, content)| {
+            next < indent || (next == indent && !yaml_list_item(content))
+        })
+}
+
+fn next_yaml_line(text: &str) -> Option<(usize, &str)> {
+    text.lines().find_map(|line| {
+        let content = line.trim_start();
+        (!content.is_empty() && !content.starts_with('#'))
+            .then_some((line.len() - content.len(), content))
+    })
+}
+
+struct YamlExpansion<'a> {
+    start: usize,
+    doc: &'a str,
+    unit: usize,
+    eol: &'a str,
+    // 重复的路径含义不明确，不在其中插入子键。
+    paths: FxHashMap<String, Option<TextRange>>,
+}
+
+impl<'a> YamlExpansion<'a> {
+    fn new(
+        start: usize,
+        doc: &'a str,
+        keys: &[(String, TextRange)],
+        unit: usize,
+        eol: &'a str,
+    ) -> Self {
+        let mut paths = FxHashMap::default();
+        for (key, range) in keys {
+            paths
+                .entry(canonical(key))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(*range));
+        }
+        Self {
+            start,
+            doc,
+            unit,
+            eol,
+            paths,
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.paths.contains_key(&canonical(key))
+    }
+
+    fn edit(
+        &self,
+        path: &[&str],
+        depth: usize,
+        indent: usize,
+        range: TextRange,
+        leaf: bool,
+        meta: Option<&PropertyMeta>,
+    ) -> Option<(String, Option<TextEdit>)> {
+        let mut found = None;
+        for end in depth + 1..path.len() {
+            let Some(range) = self.paths.get(&canonical(&path[..end].join("."))) else {
+                // 现有 YAML 键也可以把几个层级写成一个点分键。
+                continue;
+            };
+            let mapping = self.mapping((*range)?)?;
+            found = Some((end, mapping));
+        }
+        if let Some((end, (at, col, unit))) = found {
+            if range.contains_inclusive(at) {
+                return None;
+            }
+            let rest = self.render(&path[end..], col, unit, leaf, meta);
+            let edit = TextEdit::insert(
+                at,
+                format!("{}{space}{rest}", self.eol, space = " ".repeat(col)),
+            );
+            Some((String::new(), Some(edit)))
+        } else {
+            Some((
+                self.render(&path[depth..], indent, self.unit, leaf, meta),
+                None,
+            ))
+        }
+    }
+
+    /// 只复用块映射头。带内联值、锚点或流式写法的键以及列表头都不改动。
+    fn mapping(&self, key: TextRange) -> Option<(TextSize, usize, usize)> {
+        let start = usize::from(key.start());
+        let end = usize::from(key.end());
+        let bol = self.doc[..start].rfind('\n').map_or(0, |i| i + 1);
+        let eol = self.doc[end..]
+            .find('\n')
+            .map_or(self.doc.len(), |i| end + i);
+        let eol = eol - usize::from(self.doc[bol..eol].ends_with('\r'));
+        let before = &self.doc[bol..start];
+        let indent = before.bytes().take_while(|&c| c == b' ').count();
+        let after = &self.doc[end..eol];
+        let after = match &before[indent..] {
+            "" => after,
+            "'" => after.strip_prefix('\'')?,
+            "\"" => after.strip_prefix('"')?,
+            _ => return None,
+        };
+        let value = after.trim_start().strip_prefix(':')?.trim_start();
+        if !value.is_empty() && !value.starts_with('#') {
+            return None;
+        }
+        let unit = match next_yaml_line(&self.doc[eol..]) {
+            // YAML 允许列表项与父键处在同一列。
+            Some((col, content)) if col >= indent && yaml_list_item(content) => return None,
+            Some((col, content)) if col > indent => {
+                // A mapping name with an empty header can introduce a scalar or
+                // flow collection on the following line, not just a block map.
+                if content.starts_with(['{', '[', '&', '*', '|', '>', '?'])
+                    || spring::yaml_keys(content).is_empty()
+                {
+                    return None;
+                }
+                col - indent
+            }
+            _ => self.unit,
+        };
+        Some((
+            TextSize::from((self.start + eol) as u32),
+            indent + unit,
+            unit,
+        ))
+    }
+
+    fn render(
+        &self,
+        path: &[&str],
+        mut indent: usize,
+        unit: usize,
+        leaf: bool,
+        meta: Option<&PropertyMeta>,
+    ) -> String {
+        let mut out = String::new();
+        for (i, segment) in path.iter().enumerate() {
+            out.push_str(segment);
+            out.push(':');
+            if i + 1 < path.len() {
+                indent += unit;
+                out.push_str(self.eol);
+                out.push_str(&" ".repeat(indent));
+            }
+        }
+        match (leaf, meta.map(|m| m.shape)) {
+            (true, None | Some(Shape::Scalar | Shape::Unknown)) => out.push(' '),
+            (true, Some(Shape::List)) => {
+                out.push_str(self.eol);
+                out.push_str(&" ".repeat(indent + unit));
+                out.push_str("- ");
+            }
+            _ => {
+                out.push_str(self.eol);
+                out.push_str(&" ".repeat(indent + unit));
+            }
+        }
+        out
+    }
+}
+
+fn yaml_list_item(text: &str) -> bool {
+    text.strip_prefix('-')
+        .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))
 }
 
 /// YAML 里外层键下面的一段。

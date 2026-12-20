@@ -1619,6 +1619,158 @@ fn spring_config_file_completion_hover_and_diagnostics() {
     client.shutdown();
 }
 
+#[test]
+fn spring_yaml_completion_inserts_and_reuses_missing_mappings() {
+    let java = r#"package app;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+@ConfigurationProperties(prefix = "spring.jpa")
+public class JpaProperties {
+    private boolean openInView;
+    private boolean showSql;
+}"#;
+    let initial = "open-in-view\n";
+    let path = "src/main/resources/application.yml";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/JpaProperties.java", java),
+        (
+            "src/org/springframework/boot/context/properties/ConfigurationProperties.java",
+            CONFIGURATION_PROPERTIES,
+        ),
+        (path, initial),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url(path);
+    client.notify_raw(
+        "textDocument/didOpen",
+        json!({ "textDocument": { "uri": url, "languageId": "yaml", "version": 1, "text": initial } }),
+    );
+    let complete = |client: &mut Client, input: &str, needle: &str| {
+        let params = json!({
+            "textDocument": { "uri": url },
+            "position": position_of(input, needle, 0, needle.len() as u32),
+        });
+        client.request_raw("textDocument/completion", params)["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let qualified = "spring.jpa.open-in-view";
+    let find = |items: &[Value]| items.iter().any(|item| item["label"] == qualified);
+    let apply = |input: &str, item: &Value| {
+        let mut edits = vec![item["textEdit"].clone()];
+        edits.extend(
+            item["additionalTextEdits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        // LSP 的主编辑和附加编辑以同一份原始文本为基准，范围不能重叠。
+        if edits.len() == 2 {
+            assert_ne!(
+                edits[0]["range"]["start"]["line"],
+                edits[1]["range"]["start"]["line"]
+            );
+        }
+        apply_lsp_edits(input, &json!(edits))
+    };
+    let mut items = Vec::new();
+    for () in polling() {
+        items = complete(&mut client, initial, "open-in-view");
+        if find(&items) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let root = item(&items, qualified);
+    assert_eq!(root["filterText"], "open-in-view", "{root}");
+    assert_eq!(
+        apply(initial, root),
+        "spring:\n  jpa:\n    open-in-view: \n"
+    );
+
+    let edit = |client: &mut Client, input: &str, version: u32| {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": url, "version": version },
+                "contentChanges": [{ "text": input }],
+            }),
+        );
+    };
+    for (i, (input, needle, expected)) in [
+        (
+            "spring.jpa.open-in\n",
+            "spring.jpa.open-in",
+            "spring:\n  jpa:\n    open-in-view: \n",
+        ),
+        (
+            "spring:\r\n    open-in-view\r\n",
+            "open-in-view",
+            "spring:\r\n    jpa:\r\n        open-in-view: \r\n",
+        ),
+        (
+            "open-in-view\nspring: # keep\n    application:\n        name: sample\n",
+            "open-in-view",
+            "\nspring: # keep\n    jpa:\n        open-in-view: \n    application:\n        name: sample\n",
+        ),
+        (
+            "spring:\r\n    jpa: # keep\r\n        show-sql: true\r\nopen-in-view\r\n",
+            "open-in-view",
+            "spring:\r\n    jpa: # keep\r\n        open-in-view: \r\n        show-sql: true\r\n\r\n",
+        ),
+        (
+            "spring.jpa:\n  show-sql: true\nopen-in-view\n",
+            "open-in-view",
+            "spring.jpa:\n  open-in-view: \n  show-sql: true\n\n",
+        ),
+        (
+            "spring:\n  jpa:\n    open-in-view: false\n--- # second profile\njpa.open-in\n",
+            "jpa.open-in",
+            "spring:\n  jpa:\n    open-in-view: false\n--- # second profile\nspring:\n  jpa:\n    open-in-view: \n",
+        ),
+    ].into_iter().enumerate() {
+        edit(&mut client, input, (i + 2) as u32);
+        let items = complete(&mut client, input, needle);
+        assert_eq!(apply(input, item(&items, qualified)), expected);
+    }
+
+    for (i, input) in [
+        "spring: {jpa: {}}\nopen-in-view\n",
+        "spring:\n- value\nopen-in-view\n",
+        "spring:\n  jpa:\n    open-in-view: false\nopen-in\n",
+        "spring:\n  jpa: disabled\nopen-in-view\n",
+        "open-in # keep\n",
+        "spring: |\n  file text\nopen-in-view\n",
+        "spring:\n  {jpa: {}}\nopen-in-view\n",
+        "spring:\n  a plain scalar\nopen-in-view\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        edit(&mut client, input, 20 + i as u32);
+        let params = json!({
+            "textDocument": { "uri": url },
+            "position": position_of(input, "open-in", if i == 2 { 1 } else { 0 }, 7),
+        });
+        let items = client.request_raw("textDocument/completion", params)["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!find(&items), "{input}: {items:?}");
+    }
+
+    let direct = "spring:\n  jpa:\n    open-in\n";
+    edit(&mut client, direct, 30);
+    let items = complete(&mut client, direct, "open-in");
+    assert_eq!(
+        apply(direct, item(&items, "open-in-view")),
+        "spring:\n  jpa:\n    open-in-view: \n"
+    );
+    client.shutdown();
+}
+
 const CONDITIONAL_ON_PROPERTY: &str = "package org.springframework.boot.autoconfigure.condition;\n\npublic @interface ConditionalOnProperty {\n    String[] value() default {};\n    String prefix() default \"\";\n    String[] name() default {};\n    String havingValue() default \"\";\n}\n";
 
 #[test]
