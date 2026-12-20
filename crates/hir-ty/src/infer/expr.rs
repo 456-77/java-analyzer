@@ -3599,8 +3599,25 @@ impl InferCtx<'_> {
                     GenericOwner::Method(call.method),
                 ),
             };
-            if let Some(target) = self.target_subst_from_expected(&ret, target_ty, owner) {
-                self.retarget_diamonds(&mut call, &arg_exprs, &mut arg_tys, &target);
+            // When the return type is itself one of the call's type variables, the target type
+            // only gives its upper bound (as in `check_target_typed_call`), not an equation. If
+            // an argument already inferred a definite type for it that satisfies the target
+            // (`Object o = first(new Adapter<>(list))` infers `T = Boolean` from the diamond),
+            // the target adds nothing: retargeting the diamond against the bare upper bound
+            // would widen its type argument up to that bound and reject the constructor argument.
+            let bound_by_args = match &ret {
+                Ty::TypeParam(param) => call.inference.bindings.get(*param).is_some_and(|bound| {
+                    !bound.contains_unknown()
+                        && !call.inference.approximate.contains(param)
+                        && !call.inference.from_raw.contains(param)
+                        && is_subtype(db, bound, target_ty)
+                }),
+                _ => false,
+            };
+            if !bound_by_args {
+                if let Some(target) = self.target_subst_from_expected(&ret, target_ty, owner) {
+                    self.retarget_diamonds(&mut call, &arg_exprs, &mut arg_tys, &target);
+                }
             }
         }
 

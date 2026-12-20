@@ -19152,4 +19152,84 @@ class Main {
         ));
         assert!(diags.is_empty(), "{diags:?}");
     }
+
+    /// A diamond constructor call is a poly expression (JLS §15.9): as an argument of a
+    /// generic method it constrains the method's type variable like any other argument
+    /// (`Adapter<Boolean> <: Iterable<T>` gives `T = Boolean`). When the call has no other
+    /// constraint on that variable (`Object o = first(new Adapter<>(list))`), the argument
+    /// decides it and nothing is reported.
+    #[test]
+    fn diamond_argument_constrains_an_otherwise_free_type_variable() {
+        let diags = without_unused(check(
+            r#"
+import java.util.List;
+
+class Adapter<E> implements java.lang.Iterable<E> {
+    private final Iterable<E> source;
+    Adapter(Iterable<E> source) { this.source = source; }
+    public java.util.Iterator<E> iterator() { return source.iterator(); }
+}
+
+class Main {
+    static <T> T first(Iterable<T> it) { return null; }
+
+    void f() {
+        List<Boolean> list = new java.util.ArrayList<>();
+        Object a = first(new Adapter<>(list));
+        Object b = first(new Adapter<>(List.of(1)));
+        Iterable<CharSequence> chars = new Adapter<>(List.of("x"));
+        Object c = first(new Adapter<>(chars));
+        Object d = first(new java.util.ArrayList<>(list));
+        Adapter<Boolean> typed = new Adapter<>(list);
+        Object e = first(typed);
+    }
+}
+"#,
+        ));
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// The diamond argument still has to fit the parameter type it is checked against:
+    /// a target type the diamond's own type does not satisfy is reported as before.
+    #[test]
+    fn diamond_argument_still_checked_against_the_call_target() {
+        let diags = without_unused(check(
+            r#"
+import java.util.List;
+
+class Adapter2<E> implements java.lang.Iterable<E> {
+    private final Iterable<E> source;
+    Adapter2(Iterable<E> source) { this.source = source; }
+    public java.util.Iterator<E> iterator() { return source.iterator(); }
+}
+
+class Main2 {
+    static <T> T first(Iterable<T> it) { return null; }
+
+    void f() {
+        List<Boolean> list = new java.util.ArrayList<>();
+        String bad = first(new Adapter2<>(list));
+        List<Boolean> notABoolean = List.of(new Adapter2<>(list));
+    }
+}
+"#,
+        ));
+        let mismatches: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                (DiagnosticCode::TypeMismatch, "first(new Adapter2<>(list))"),
+                (DiagnosticCode::TypeMismatch, "(list)"),
+                (
+                    DiagnosticCode::TypeMismatch,
+                    "List.of(new Adapter2<>(list))"
+                ),
+            ],
+            "{diags:?}"
+        );
+    }
 }
