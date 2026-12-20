@@ -12,8 +12,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     jimage::JImage,
     reader::parse_module_info,
+    summarize_class,
     zip_file::{CachedZip, Reopening},
-    ModuleDescriptor,
+    ClassSummary, ModuleDescriptor,
 };
 
 pub trait ClassContainer: Send + Sync {
@@ -40,6 +41,15 @@ pub trait ClassContainer: Send + Sync {
                 f(&name, &bytes);
             }
         }
+    }
+    /// 读取类头并按类名排序。相同类名保留容器的遍历顺序。
+    fn class_summaries(&self) -> Vec<ClassSummary> {
+        let mut summaries = Vec::new();
+        self.for_each_class(&mut |name, bytes| {
+            summaries.extend(summarize_class(name, bytes));
+        });
+        summaries.sort_by(|a, b| a.name.cmp(&b.name));
+        summaries
     }
     /// 容器里的模块声明：JDK 镜像里的各个模块、模块化 jar 的 `module-info.class`，
     /// 普通 jar 则是一个导出全部包的自动模块。
@@ -611,6 +621,10 @@ impl ClassContainer for JImageContainer {
 
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn class_summaries(&self) -> Vec<ClassSummary> {
+        self.image.class_summaries(is_indexable_class)
     }
 
     fn class_names(&self) -> Vec<String> {

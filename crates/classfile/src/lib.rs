@@ -482,20 +482,24 @@ impl ClassPath {
     }
 }
 
-/// 不经过缓存，直接读容器里每个类的类头。
-pub(crate) fn index_container(container: &dyn ClassContainer) -> Vec<ClassSummary> {
-    let mut res = Vec::new();
-    container.for_each_class(&mut |name, bytes| match parse_header(bytes) {
-        Ok(header) => res.push(ClassSummary {
+fn summarize_class(name: &str, bytes: &[u8]) -> Option<ClassSummary> {
+    match parse_header(bytes) {
+        Ok(header) => Some(ClassSummary {
             name: SmolStr::new(&header.name),
             access: header.access,
             super_name: header.super_name.as_deref().map(SmolStr::new),
             interfaces: header.interfaces.iter().map(SmolStr::new).collect(),
         }),
-        Err(err) => tracing::debug!("跳过 {name}: {err}"),
-    });
-    res.sort_by(|a, b| a.name.cmp(&b.name));
-    res
+        Err(err) => {
+            tracing::debug!("跳过 {name}: {err}");
+            None
+        }
+    }
+}
+
+/// 不经过缓存，直接读容器里每个类的类头。
+pub(crate) fn index_container(container: &dyn ClassContainer) -> Vec<ClassSummary> {
+    container.class_summaries()
 }
 
 #[cfg(test)]
@@ -503,7 +507,7 @@ mod tests {
     use super::*;
 
     /// 只有类名、父类是 `Object` 的最小 class 文件。
-    fn simple_class_bytes(name: &str) -> Vec<u8> {
+    pub(crate) fn simple_class_bytes(name: &str) -> Vec<u8> {
         fn utf8(bytes: &mut Vec<u8>, text: &str) {
             bytes.push(1);
             bytes.extend((text.len() as u16).to_be_bytes());

@@ -20,10 +20,13 @@
 //! 配置偏移 u32、是否末层 u8，按镜像字节序），解压器有 `zip`（zlib）和 `compact-cp`
 //! （常量池字符串共享）两种。
 
-use std::{fs::File, io, path::Path};
+use std::{borrow::Cow, fs::File, io, path::Path};
 
 use memmap2::Mmap;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+
+use crate::{summarize_class, ClassSummary};
 
 const MAGIC: u32 = 0xCAFE_DADA;
 const HEADER_SIZE: usize = 28;
@@ -211,14 +214,57 @@ impl JImage {
         self.read_resource(resource)
     }
 
+    pub(crate) fn class_summaries(&self, indexable: impl Fn(&str) -> bool) -> Vec<ClassSummary> {
+        // 按镜像偏移顺序访问、且不拷贝未压缩的资源。线程上限适用于单个镜像，
+        // 使用外层已有的 Rayon 线程池，不再创建线程池。
+        const MAX_CHUNKS: usize = 4;
+        const MIN_CLASSES_PER_CHUNK: usize = 1024;
+        let mut entries: Vec<_> = self
+            .classes
+            .iter()
+            .filter(|(name, _)| indexable(name))
+            .enumerate()
+            .collect();
+        entries.sort_unstable_by_key(|(_, (_, resource))| resource.offset);
+
+        let summarize = |chunk: &[(usize, (&String, &Resource))]| {
+            chunk
+                .iter()
+                .filter_map(|&(ordinal, (name, resource))| {
+                    let bytes = self.resource_bytes(resource)?;
+                    Some((ordinal, summarize_class(name, &bytes)?))
+                })
+                .collect::<Vec<_>>()
+        };
+        let chunk_size = entries
+            .len()
+            .div_ceil(MAX_CHUNKS)
+            .max(MIN_CLASSES_PER_CHUNK);
+        let mut summaries: Vec<_> =
+            if rayon::current_num_threads() > 1 && chunk_size < entries.len() {
+                entries.par_chunks(chunk_size).flat_map(summarize).collect()
+            } else {
+                summarize(&entries)
+            };
+        // 即使两个镜像条目的类文件头误用同一个类名，也维持原来的同名类优先级。
+        summaries.sort_unstable_by(|(ia, a), (ib, b)| a.name.cmp(&b.name).then_with(|| ia.cmp(ib)));
+        summaries.into_iter().map(|(_, summary)| summary).collect()
+    }
+
     fn read_resource(&self, resource: &Resource) -> Option<Vec<u8>> {
-        let start = self.data_start.checked_add(resource.offset as usize)?;
+        self.resource_bytes(resource).map(Cow::into_owned)
+    }
+
+    fn resource_bytes(&self, resource: &Resource) -> Option<Cow<'_, [u8]>> {
+        let start = self
+            .data_start
+            .checked_add(usize::try_from(resource.offset).ok()?)?;
         if resource.compressed == 0 {
-            let end = start.checked_add(resource.uncompressed as usize)?;
-            return self.mmap.get(start..end).map(<[u8]>::to_vec);
+            let end = start.checked_add(usize::try_from(resource.uncompressed).ok()?)?;
+            return self.mmap.get(start..end).map(Cow::Borrowed);
         }
         // 用 `jlink --compress` 生成的镜像才会压缩；标准 JDK 发行版不压缩。
-        let end = start.checked_add(resource.compressed as usize)?;
+        let end = start.checked_add(usize::try_from(resource.compressed).ok()?)?;
         let mut content = self.mmap.get(start..end)?.to_vec();
         // 压缩可以叠好几层，每层一个头：逐层解开，直到内容不再以压缩头开始
         while let Some(header) = self.compressed_header(&content) {
@@ -236,7 +282,7 @@ impl JImage {
                 }
             };
         }
-        Some(content)
+        Some(Cow::Owned(content))
     }
 
     fn compressed_header(&self, content: &[u8]) -> Option<CompressedHeader> {
@@ -419,6 +465,91 @@ mod tests {
     fn java_home() -> Option<PathBuf> {
         let home = PathBuf::from(std::env::var_os("JAVA_HOME")?);
         home.join("lib/modules").is_file().then_some(home)
+    }
+
+    #[test]
+    fn class_summaries_match_serial_scan() {
+        let class = crate::tests::simple_class_bytes("java/lang/Object");
+        let mut payload = class.clone();
+        let mut other = class.clone();
+        let flags = other.len() - 14;
+        other[flags + 1] |= 0x10;
+        payload.extend_from_slice(&other);
+        let compressed_offset = payload.len();
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&class, 6);
+        let mut header = [0u8; COMPRESSED_HEADER_SIZE];
+        header[..4].copy_from_slice(&COMPRESSED_MAGIC.to_le_bytes());
+        header[4..12].copy_from_slice(&(compressed.len() as u64).to_le_bytes());
+        header[12..20].copy_from_slice(&(class.len() as u64).to_le_bytes());
+        header[28] = 1;
+        payload.extend_from_slice(&header);
+        payload.extend_from_slice(&compressed);
+        let invalid_offset = payload.len();
+        payload.extend_from_slice(&[0; 8]);
+
+        let strings = b"zip\0";
+        let mut mmap = memmap2::MmapMut::map_anon(strings.len() + payload.len()).unwrap();
+        mmap[..strings.len()].copy_from_slice(strings);
+        mmap[strings.len()..].copy_from_slice(&payload);
+        let mut classes: FxHashMap<_, _> = (0..1536)
+            .map(|i| {
+                (
+                    format!("fixture/Class{i}"),
+                    Resource {
+                        offset: (i % 2 * class.len()) as u64,
+                        compressed: 0,
+                        uncompressed: class.len() as u64,
+                    },
+                )
+            })
+            .collect();
+        for (name, offset, compressed, uncompressed) in [
+            (
+                "fixture/Zipped",
+                compressed_offset,
+                header.len() + compressed.len(),
+                class.len(),
+            ),
+            ("fixture/BadHeader", invalid_offset, 0, 8),
+            ("fixture/OutOfBounds", invalid_offset, 0, 9),
+            ("fixture/package-info", 0, 0, class.len()),
+        ] {
+            classes.insert(
+                name.to_owned(),
+                Resource {
+                    offset: offset as u64,
+                    uncompressed: uncompressed as u64,
+                    compressed: compressed as u64,
+                },
+            );
+        }
+        let image = JImage {
+            mmap: mmap.make_read_only().unwrap(),
+            little_endian: true,
+            strings_start: 0,
+            data_start: strings.len(),
+            classes,
+            module_infos: Vec::new(),
+        };
+        let indexable = |name: &str| !name.ends_with("package-info");
+        assert_eq!(image.read_class("fixture/Zipped"), Some(class));
+        let mut reference: Vec<_> = image
+            .class_names()
+            .filter(|name| indexable(name))
+            .filter_map(|name| summarize_class(name, &image.read_class(name)?))
+            .collect();
+        reference.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(reference.len(), 1537);
+        assert!(reference
+            .windows(2)
+            .any(|pair| pair[0].access != pair[1].access));
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            assert_eq!(pool.install(|| image.class_summaries(indexable)), reference);
+        }
     }
 
     /// 用 `jlink --compress` 生成只含 `java.base` 的镜像：`zip`（2）和 `compact-cp`（1）
