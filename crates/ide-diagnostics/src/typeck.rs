@@ -6487,6 +6487,33 @@ pub(crate) fn lombok_involved(db: &dyn Db, class: ClassId) -> bool {
             .is_some_and(|file| hir::file_scope(db, file).imports_lombok())
 }
 
+/// Lombok 只靠类型上的这些注解生成构造器；`@Delegate`、`@Getter` 等不改变构造器。
+const LOMBOK_CONSTRUCTOR_ANNOTATIONS: &[&str] = &[
+    "NoArgsConstructor",
+    "AllArgsConstructor",
+    "RequiredArgsConstructor",
+    "Data",
+    "Value",
+    "Builder",
+    "SuperBuilder",
+    "StandardException",
+    "UtilityClass",
+    "Jacksonized",
+];
+
+/// 类型上有可能生成构造器的注解（按简单名匹配，拿不准时宁可放过）。
+fn lombok_may_add_constructors(db: &dyn Db, class: ClassId) -> bool {
+    class_header(db, class).is_some_and(|data| {
+        data.annotations.iter().any(|annotation| {
+            let path = annotation.strip_prefix('@').unwrap_or(annotation);
+            let path = path.split('(').next().unwrap_or(path);
+            path.rsplit(['.', '/', '$'])
+                .next()
+                .is_some_and(|name| LOMBOK_CONSTRUCTOR_ANNOTATIONS.contains(&name))
+        })
+    })
+}
+
 /// 继承关系成环：沿着已解析的直接父类型能从 `class` 回到它自己。
 ///
 /// 只报确定的环：解析不了的父类型不在图里，合法的菱形（两条路径到同一个祖先）也不是环。
@@ -6559,7 +6586,6 @@ fn implicit_super_calls(
     };
     if data.kind != ClassKind::Class
         || data.superclass.is_none()
-        || lombok_involved(db, class)
         || !hierarchy_is_resolved(db, class)
     {
         return;
@@ -6568,7 +6594,7 @@ fn implicit_super_calls(
         return;
     };
     // 只看源码里的父类：class 文件里内部类的构造器带着合成的外层实例形参
-    if hir::class_source_file(db, sup).is_none() || lombok_involved(db, sup) {
+    if hir::class_source_file(db, sup).is_none() {
         return;
     }
     let Some(sup_data) = class_data(db, sup) else {
@@ -6583,11 +6609,6 @@ fn implicit_super_calls(
     if has_no_arg {
         return;
     }
-    let message = base_db::tr!(
-        "`{}` 没有无参构造器，这里会隐式调用 `super()`，需要显式调用 `super(...)`",
-        "`{}` has no no-arg constructor; the implicit `super()` call here does not compile",
-        sup_data.name
-    );
     let Some(body) = decl.body() else {
         return;
     };
@@ -6598,34 +6619,123 @@ fn implicit_super_calls(
             _ => None,
         })
         .collect();
-    if ctors.is_empty() {
-        if let Some(name) = decl.name() {
-            out.push(error(
-                name.syntax().text_range(),
-                DiagnosticCode::ArgumentMismatch,
-                message,
-            ));
-        }
+    let ranges: Vec<TextRange> = if ctors.is_empty() {
+        decl.name()
+            .map(|name| name.syntax().text_range())
+            .into_iter()
+            .collect()
+    } else {
+        ctors
+            .iter()
+            .filter(|ctor| {
+                // 灵活构造器体里 `super(...)` 前面可以有别的语句，所以看所有顶层语句
+                ctor.body().is_some_and(|block| {
+                    !block.statements().any(|stmt| {
+                        matches!(&stmt, ast::Stmt::ExprStmt(it)
+                            if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
+                    })
+                })
+            })
+            .filter_map(|ctor| ctor.name())
+            .map(|name| name.syntax().text_range())
+            .collect()
+    };
+    // 注解多的类扫一遍不便宜，所以放在确定有隐式调用之后
+    if ranges.is_empty() || lombok_hides_constructors(db, class, sup, &sup_data, decl) {
         return;
     }
-    for ctor in ctors {
-        let Some(block) = ctor.body() else {
-            continue;
-        };
-        // 灵活构造器体里 `super(...)` 前面可以有别的语句，所以看所有顶层语句
-        let explicit = block.statements().any(|stmt| {
-            matches!(&stmt, ast::Stmt::ExprStmt(it)
-                if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
-        });
-        if !explicit {
-            if let Some(name) = ctor.name() {
-                out.push(error(
-                    name.syntax().text_range(),
-                    DiagnosticCode::ArgumentMismatch,
-                    message.clone(),
-                ));
-            }
+    let message = base_db::tr!(
+        "`{}` 没有无参构造器，这里会隐式调用 `super()`，需要显式调用 `super(...)`",
+        "`{}` has no no-arg constructor; the implicit `super()` call here does not compile",
+        sup_data.name
+    );
+    for range in ranges {
+        out.push(error(
+            range,
+            DiagnosticCode::ArgumentMismatch,
+            message.clone(),
+        ));
+    }
+}
+
+/// 用了 Lombok 时，父类的构造器可能不只是源码里写的那些，父类名也可能指向 Lombok 生成、
+/// 没进索引的成员类型，这时解析结果会退到别的同名类。
+fn lombok_hides_constructors(
+    db: &dyn Db,
+    class: ClassId,
+    sup: ClassId,
+    sup_data: &hir::ClassData,
+    decl: &ast::TypeDecl,
+) -> bool {
+    if !lombok_involved(db, class) && !lombok_involved(db, sup) {
+        return false;
+    }
+    lombok_may_add_constructors(db, class)
+        || lombok_may_add_constructors(db, sup)
+        || !superclass_name_is_certain(db, class, sup, sup_data, decl)
+}
+
+/// 顶层类 `class` 的 `extends` 里写的父类名确定指向顶层类 `sup`：简单名，并且由一条非静态的
+/// 单一类型 import 指向它，或者它在同一个包里、文件里没有同名的单一 import。限定名、按需
+/// import 和模块 import 遇到没进索引的生成类型时会退到别的同名类；成员类里，外层继承来的
+/// 生成成员类型（外层的 `@Builder`、`@SuperBuilder`、`@FieldNameConstants`）也会遮蔽同包的类
+/// 和单一 import。
+fn superclass_name_is_certain(
+    db: &dyn Db,
+    class: ClassId,
+    sup: ClassId,
+    sup_data: &hir::ClassData,
+    decl: &ast::TypeDecl,
+) -> bool {
+    let Some(ast::Type::ClassType(ty)) = decl
+        .extends_clause()
+        .and_then(|clause| clause.types().next())
+    else {
+        return false;
+    };
+    if ty.qualifier().is_some()
+        || hir::outer_class(db, class).is_some()
+        || hir::outer_class(db, sup).is_some()
+    {
+        return false;
+    }
+    let Some(name) = ty.name_ref() else {
+        return false;
+    };
+    let name = name.text().to_string();
+    if name != sup_data.name.as_str() {
+        return false;
+    }
+    let Some(file) = hir::class_source_file(db, class) else {
+        return false;
+    };
+    let scope = hir::file_scope(db, file);
+    let mut named = scope.imports().iter().filter(|import| {
+        !import.is_on_demand
+            && import
+                .segments
+                .last()
+                .is_some_and(|last| last.as_str() == name)
+    });
+    match (named.next(), named.next()) {
+        (None, _) => {
+            sup_data
+                .binary_name
+                .rsplit_once('/')
+                .map_or("", |(package, _)| package)
+                == scope.package()
         }
+        (Some(import), None) => {
+            !import.is_static
+                && import
+                    .segments
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/")
+                    == sup_data.binary_name.as_str()
+        }
+        _ => false,
     }
 }
 

@@ -14005,6 +14005,281 @@ class Main {
         );
     }
 
+    /// 父类所在的文件用了 Lombok，但父类型上没有会生成构造器的 Lombok 注解（\`@Delegate\`、
+    /// \`@Getter\` 都不生成构造器）：隐式 \`super()\` 照常检查。
+    #[test]
+    fn implicit_super_checked_when_lombok_cannot_add_constructors() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /app/base/DoorBase.java
+package app.base;
+import lombok.Getter;
+import lombok.experimental.Delegate;
+public class DoorBase {
+    @Delegate
+    protected Runnable task = () -> {};
+    @Getter
+    private int size;
+    public DoorBase(String material) {}
+}
+//- /app/Door.java
+package app;
+import app.base.DoorBase;
+public class Door extends DoorBase {}
+//- /app/DoorWithConstructor.java
+package app;
+import app.base.DoorBase;
+public class DoorWithConstructor extends DoorBase {
+    public DoorWithConstructor() {}
+}
+//- /app/LombokDoor.java
+package app;
+import app.base.DoorBase;
+import lombok.Getter;
+public class LombokDoor extends DoorBase {
+    @Getter
+    private int depth;
+}
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                (
+                    "/app/Door.java".to_owned(),
+                    DiagnosticCode::ArgumentMismatch,
+                    "Door".to_owned()
+                ),
+                (
+                    "/app/DoorWithConstructor.java".to_owned(),
+                    DiagnosticCode::ArgumentMismatch,
+                    "DoorWithConstructor".to_owned()
+                ),
+                (
+                    "/app/LombokDoor.java".to_owned(),
+                    DiagnosticCode::ArgumentMismatch,
+                    "LombokDoor".to_owned()
+                ),
+            ],
+            "{errors:?}"
+        );
+    }
+
+    /// 父类或子类型上有可能生成构造器的 Lombok 注解时，隐式 \`super()\` 仍然不报。
+    #[test]
+    fn implicit_super_stays_silent_when_lombok_may_add_constructors() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/Value.java
+package lombok;
+public @interface Value {}
+//- /lombok/NoArgsConstructor.java
+package lombok;
+public @interface NoArgsConstructor {}
+//- /lombok/AllArgsConstructor.java
+package lombok;
+public @interface AllArgsConstructor {}
+//- /lombok/experimental/SuperBuilder.java
+package lombok.experimental;
+public @interface SuperBuilder {}
+//- /lombok/experimental/Tolerate.java
+package lombok.experimental;
+public @interface Tolerate {}
+//- /lombok/experimental/FieldNameConstants.java
+package lombok.experimental;
+public @interface FieldNameConstants {}
+//- /app/Outer.java
+package app;
+import lombok.Builder;
+import lombok.experimental.Tolerate;
+@Builder
+public class Outer {
+    static class OuterBuilder {
+        @Tolerate
+        OuterBuilder(int size) {}
+    }
+}
+//- /app/OuterBuilderSub.java
+package app;
+class OuterBuilderSub extends Outer.OuterBuilder {}
+//- /app/Named.java
+package app;
+import lombok.experimental.FieldNameConstants;
+import lombok.experimental.Tolerate;
+@FieldNameConstants
+public class Named {
+    int x;
+    static class Fields {
+        @Tolerate
+        Fields(int size) {}
+    }
+    static class FieldsSub extends Fields {}
+}
+//- /app/Impl.java
+package app;
+import lombok.experimental.SuperBuilder;
+@SuperBuilder
+public class Impl {
+    static class ImplBuilderImpl {
+        ImplBuilderImpl(int size) {}
+    }
+    static class ImplSub extends ImplBuilderImpl {}
+}
+//- /app/shadow/Holder.java
+package app.shadow;
+public class Holder {
+    public static class IntBuilder {
+        public IntBuilder(int size) {}
+    }
+}
+//- /app/shadow/Maker.java
+package app.shadow;
+import lombok.Builder;
+public class Maker extends Holder {
+    @Builder
+    static int make() {
+        return 1;
+    }
+}
+class MadeByBuilder extends Maker.IntBuilder {}
+//- /app/statics/Source.java
+package app.statics;
+import lombok.Builder;
+class Source {
+    static int IntBuilder;
+    @Builder
+    static int make() {
+        return 1;
+    }
+}
+class IntBuilder {
+    IntBuilder(int size) {}
+}
+//- /app/statics/FromStaticImport.java
+package app.statics;
+import static app.statics.Source.IntBuilder;
+class FromStaticImport extends IntBuilder {}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /app/member/Holder.java
+package app.member;
+import lombok.Builder;
+class Holder {
+    @Builder
+    static int make() {
+        return 1;
+    }
+}
+//- /app/member/IntBuilder.java
+package app.member;
+import lombok.Getter;
+class IntBuilder {
+    @Getter
+    int x;
+    IntBuilder(int size) {}
+}
+//- /app/member/Outer.java
+package app.member;
+class Outer extends Holder {
+    static class Inner extends IntBuilder {}
+}
+//- /app/NoArgsBase.java
+package app;
+import lombok.NoArgsConstructor;
+@NoArgsConstructor
+public class NoArgsBase {
+    public NoArgsBase(String name) {}
+}
+//- /app/NoArgsSub.java
+package app;
+public class NoArgsSub extends NoArgsBase {}
+//- /app/QualifiedBase.java
+package app;
+@lombok.NoArgsConstructor
+public class QualifiedBase {
+    public QualifiedBase(String name) {}
+}
+//- /app/QualifiedSub.java
+package app;
+public class QualifiedSub extends QualifiedBase {}
+//- /app/BuilderBase.java
+package app;
+import lombok.Builder;
+@Builder
+public class BuilderBase {
+    private final String name;
+}
+//- /app/BuilderSub.java
+package app;
+public class BuilderSub extends BuilderBase {}
+//- /app/SuperBuilderBase.java
+package app;
+import lombok.experimental.SuperBuilder;
+@SuperBuilder
+public class SuperBuilderBase {
+    private final String name;
+}
+//- /app/SuperBuilderSub.java
+package app;
+import lombok.experimental.SuperBuilder;
+@SuperBuilder
+public class SuperBuilderSub extends SuperBuilderBase {
+    private final int size;
+}
+//- /app/ValueBase.java
+package app;
+import lombok.Value;
+@Value
+public class ValueBase {
+    String name;
+}
+//- /app/ValueSub.java
+package app;
+public class ValueSub extends ValueBase {}
+//- /app/DataBase.java
+package app;
+import lombok.Data;
+@Data
+public class DataBase {
+    private final String name;
+}
+//- /app/DataSub.java
+package app;
+public class DataSub extends DataBase {}
+//- /app/PlainBase.java
+package app;
+public class PlainBase {
+    public PlainBase(String name) {}
+}
+//- /app/AnnotatedSub.java
+package app;
+import lombok.AllArgsConstructor;
+@AllArgsConstructor
+public class AnnotatedSub extends PlainBase {
+    private int size;
+}
+"#,
+        );
+        let mismatches: Vec<_> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .collect();
+        assert!(mismatches.is_empty(), "{errors:?}");
+    }
+
     #[test]
     fn subclass_of_lombok_superclass_reports_unresolved_name() {
         let errors = errors_in_all_files(
