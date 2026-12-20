@@ -977,6 +977,56 @@ In the body, a read of a moved parameter becomes `charge.amount()` for a record 
 file beside the method, with the imports the parameter types need. A class gets private final
 fields, a constructor and getters. Errors come with a null edit: see `docs/limitations.md`.
 
+### `java-analyzer/extractSuperclassInfo` and `java-analyzer/extractSuperclass`
+
+Extract Superclass creates a new superclass file and updates the source class to extend it.
+Both methods are advertised in `capabilities.experimental`. These are server requests for
+editor integrations; they do not provide a dialog on their own. The information request
+takes a document and position on the source class or member, and returns null when there is
+no eligible source class.
+
+```jsonc
+// Parameters
+{ "textDocument": { "uri": "file:///w/src/app/Dog.java" }, "position": { "line": 1, "character": 13 } }
+// Result
+{
+  "className": "Dog",
+  "suggestedName": "DogBase",
+  "package": "app",
+  "members": [
+    { "id": "method:bark()", "label": "bark() : int", "kind": "method", "selected": false, "abstractable": true },
+    { "id": "method:wag()", "label": "wag() : int", "kind": "method", "selected": false, "abstractable": true }
+  ],
+  "problems": []
+}
+```
+
+Send the same position to `extractSuperclass` with the new name and the selected member IDs
+from the information request. Selected methods listed in `abstractMembers` get an abstract
+declaration in the superclass and keep their implementation in the source class. The other
+selected members move to the superclass.
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Dog.java" },
+  "position": { "line": 1, "character": 13 },
+  "name": "Animal",
+  "package": "app",                       // Optional; must match the source package.
+  "members": ["method:bark()", "method:wag()"],
+  "abstractMembers": ["method:bark()"]    // Optional subset of members, with abstractable: true.
+}
+```
+
+The edit request uses the current source and does not depend on server-side dialog state.
+It supports top-level classes, their directly declared methods and single-declarator fields,
+and creates the superclass in the same package. The server can refuse selections that would
+change member bindings, constructor calls or initialization. The response contains an LSP
+`WorkspaceEdit` and problems in the Extract Interface format.
+Clients must advertise `workspace.workspaceEdit.documentChanges` and include `create` in
+`workspace.workspaceEdit.resourceOperations`. The workspace edit creates and populates the
+new file before editing the source class. Unsupported choices return problems and a null
+edit, with no change to the workspace.
+
 ### `java-analyzer/pullUpInfo`, `java-analyzer/pullUp`, `java-analyzer/pushDownInfo` and `java-analyzer/pushDown`
 
 The pull-up and push-down refactorings use the same stateless information and edit

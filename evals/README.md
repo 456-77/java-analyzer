@@ -69,6 +69,7 @@ class Account {
 | `diag exact` | The `diag code m` directives account for every error-level diagnostic. |
 | `diag only code` | Diagnostics with this code appear only at marked positions listed by `diag code m`, at any severity. |
 | `rename m newName ; has "text" ; lacks "text"`, `rename m newName ; fails` | Check the edited text or expect rename to fail. |
+| `extract_superclass m Parent "moved()" "abstract:kept()" ; has "text"` | Extract a superclass using the dialog's member labels. An `abstract:` entry leaves the implementation in the subclass. Use `; fails` to expect rejection. |
 | `assist id m [m2] ; has "text" ; lacks "text"` | Apply a code action at `m` or over `m..m2` and check the result. |
 | `assist id m ; fails` | The code action is offered in a disabled state with a reason. |
 | `noassist id m [m2]` | The code action is absent at the position or selection. |

@@ -600,6 +600,8 @@ impl GlobalState {
                 || request.method == lsp_ext::InvertBoolean::METHOD
                 || request.method == lsp_ext::IntroduceParameterObjectInfo::METHOD
                 || request.method == lsp_ext::IntroduceParameterObject::METHOD
+                || request.method == lsp_ext::ExtractSuperclassInfo::METHOD
+                || request.method == lsp_ext::ExtractSuperclass::METHOD
                 || request.method == lsp_ext::PullUpInfo::METHOD
                 || request.method == lsp_ext::PullUp::METHOD
                 || request.method == lsp_ext::PushDownInfo::METHOD
@@ -811,6 +813,8 @@ impl GlobalState {
                 Tier::Normal,
                 handlers::introduce_parameter_object,
             )
+            .on::<lsp_ext::ExtractSuperclassInfo>(Tier::Normal, handlers::extract_superclass_info)
+            .on::<lsp_ext::ExtractSuperclass>(Tier::Normal, handlers::extract_superclass)
             .on::<lsp_ext::PullUpInfo>(Tier::Normal, handlers::pull_up_info)
             .on::<lsp_ext::PullUp>(Tier::Normal, handlers::pull_up)
             .on::<lsp_ext::PushDownInfo>(Tier::Normal, handlers::push_down_info)

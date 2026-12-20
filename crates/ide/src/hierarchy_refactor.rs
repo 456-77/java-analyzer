@@ -22,6 +22,9 @@ use syntax::{
 
 use crate::{rename::SourceChange, FilePosition, FileRange};
 
+#[path = "extract_superclass.rs"]
+pub(crate) mod extract_superclass;
+
 /// One movable member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HierarchyMemberKind {

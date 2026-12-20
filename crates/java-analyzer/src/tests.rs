@@ -127,6 +127,8 @@ impl Client {
             "java-analyzer/extractInterface",
             "java-analyzer/introduceParameterObjectInfo",
             "java-analyzer/introduceParameterObject",
+            "java-analyzer/extractSuperclassInfo",
+            "java-analyzer/extractSuperclass",
             "java-analyzer/findUsages",
             "java-analyzer/findUsagesInLibraries",
         ] {
@@ -5871,6 +5873,102 @@ fn introduce_parameter_object_info_and_edit() {
     // 不在方法声明上
     let none = client.request_raw("java-analyzer/introduceParameterObjectInfo", at(1, 15));
     assert_eq!(none, Value::Null);
+    client.shutdown();
+}
+
+#[test]
+fn extract_superclass_info_and_edit() {
+    let text = "package app;\npublic class Dog {\n    public int bark() { return 1; }\n    public int wag() { return 2; }\n}\n";
+    let project = TempProject::new(&[("src/app/Dog.java", text)]);
+    let url = project.url("src/app/Dog.java");
+    let mut client = Client::start(
+        &project.root,
+        json!({ "workspace": { "workspaceEdit": {
+            "documentChanges": true,
+            "resourceOperations": ["create"]
+        } } }),
+    );
+    client.open(&url, text);
+
+    let at = |line: u32, character: u32| {
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": line, "character": character },
+        })
+    };
+    // Edit can run before Info: the server does not persist selections or dialog state.
+    let mut params = at(1, 13);
+    params["name"] = json!("Animal");
+    params["members"] = json!(["method:wag()", "method:bark()"]);
+    params["abstractMembers"] = json!(["method:bark()"]);
+    let result = client.request_raw("java-analyzer/extractSuperclass", params.clone());
+
+    let info = client.request_raw("java-analyzer/extractSuperclassInfo", at(2, 16));
+    assert_eq!(info["className"], "Dog");
+    assert_eq!(info["suggestedName"], "DogBase");
+    assert_eq!(info["package"], "app");
+    assert_eq!(info["problems"], json!([]));
+    let members = info["members"].as_array().unwrap();
+    let bark = members
+        .iter()
+        .find(|member| member["id"] == "method:bark()")
+        .unwrap();
+    assert_eq!(bark["kind"], "method");
+    assert_eq!(bark["abstractable"], true);
+    assert_eq!(bark["selected"], true);
+    assert!(members.iter().any(|member| member["id"] == "method:wag()"));
+    assert_eq!(result["problems"], json!([]), "{result}");
+    let changes = result["edit"]["documentChanges"].as_array().unwrap();
+    let animal = project.url("src/app/Animal.java");
+    assert_eq!(changes.len(), 3, "{result}");
+    // A stale destination should make CreateFile fail before changing the subclass.
+    assert_eq!(changes[0]["kind"], "create");
+    assert_eq!(changes[0]["uri"], animal.as_str());
+    assert_eq!(changes[0]["options"]["overwrite"], false);
+    assert_eq!(changes[0]["options"]["ignoreIfExists"], false);
+    assert_eq!(changes[1]["textDocument"]["uri"], animal.as_str());
+    let parent_text = changes[1]["edits"][0]["newText"].as_str().unwrap();
+    assert!(
+        parent_text.contains("abstract class Animal"),
+        "{parent_text}"
+    );
+    assert!(
+        parent_text
+            .lines()
+            .any(|line| line.contains("abstract") && line.contains("int bark();")),
+        "{parent_text}"
+    );
+    assert!(parent_text.contains("int wag()"), "{parent_text}");
+    assert_eq!(changes[2]["textDocument"]["uri"], url.as_str());
+    let child_text = apply_lsp_edits(text, &changes[2]["edits"]);
+    assert!(
+        child_text.contains("class Dog extends Animal"),
+        "{child_text}"
+    );
+    assert!(
+        child_text.contains("int bark() { return 1; }"),
+        "{child_text}"
+    );
+    assert!(!child_text.contains("int wag()"), "{child_text}");
+    assert!(!project.path("src/app/Animal.java").exists());
+
+    let mut stale = params.clone();
+    stale["members"] = json!(["method:removed()"]);
+    stale["abstractMembers"] = json!([]);
+    let refused = client.request_raw("java-analyzer/extractSuperclass", stale);
+    assert_eq!(refused["edit"], Value::Null, "{refused}");
+    assert_eq!(refused["problems"][0]["severity"], "error", "{refused}");
+
+    let none = client.request_raw("java-analyzer/extractSuperclassInfo", at(0, 8));
+    assert_eq!(none, Value::Null);
+    client.shutdown();
+
+    // A plain changes map cannot create the superclass file.
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&url, text);
+    let refused = client.request_raw("java-analyzer/extractSuperclass", params);
+    assert_eq!(refused["edit"], Value::Null, "{refused}");
+    assert_eq!(refused["problems"][0]["severity"], "error", "{refused}");
     client.shutdown();
 }
 

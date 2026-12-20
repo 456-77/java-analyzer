@@ -645,6 +645,61 @@ pub struct IntroduceParameterObjectResult {
     pub problems: Vec<RefactorProblem>,
 }
 
+/// Stateless requests for the dialog-driven Extract Superclass refactoring.
+pub enum ExtractSuperclassInfo {}
+pub enum ExtractSuperclass {}
+
+impl lsp_types::request::Request for ExtractSuperclassInfo {
+    type Params = ExtractSuperclassInfoParams;
+    type Result = Option<ExtractSuperclassInfoResult>;
+    const METHOD: &'static str = "java-analyzer/extractSuperclassInfo";
+}
+
+impl lsp_types::request::Request for ExtractSuperclass {
+    type Params = ExtractSuperclassParams;
+    type Result = ExtractSuperclassResult;
+    const METHOD: &'static str = "java-analyzer/extractSuperclass";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractSuperclassInfoParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractSuperclassInfoResult {
+    pub class_name: String,
+    pub suggested_name: String,
+    pub package: String,
+    pub members: Vec<HierarchyMemberResult>,
+    pub problems: Vec<RefactorProblem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractSuperclassParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    pub name: String,
+    #[serde(default)]
+    pub package: Option<String>,
+    /// IDs from Info, not the displayed member names.
+    pub members: Vec<String>,
+    /// Selected methods whose implementations stay in the original class.
+    #[serde(default)]
+    pub abstract_members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractSuperclassResult {
+    pub edit: Option<WorkspaceEdit>,
+    pub problems: Vec<RefactorProblem>,
+}
+
 /// 对话框驱动的 Pull Members Up / Push Members Down。`Info` 返回类、目标成员和可去的位置；
 /// `pullUp` / `pushDown` 按当前文本重新计算，服务器不保存状态。
 pub enum PullUpInfo {}

@@ -2372,6 +2372,88 @@ fn change_signature_error(message: &str) -> lsp_ext::ChangeSignatureResult {
     }
 }
 
+/// Returns the class and member choices for the Extract Superclass dialog.
+pub fn extract_superclass_info(
+    snap: Snapshot,
+    params: lsp_ext::ExtractSuperclassInfoParams,
+) -> anyhow::Result<Option<lsp_ext::ExtractSuperclassInfoResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    Ok(snap
+        .analysis
+        .extract_superclass_info(position)?
+        .map(|info| lsp_ext::ExtractSuperclassInfoResult {
+            class_name: info.class_name,
+            suggested_name: info.suggested_name,
+            package: info.package,
+            members: info.members.into_iter().map(hierarchy_member).collect(),
+            problems: info.problems.into_iter().map(extract_problem).collect(),
+        }))
+}
+
+/// Computes a workspace edit against the current source, without requiring an earlier Info call.
+pub fn extract_superclass(
+    snap: Snapshot,
+    params: lsp_ext::ExtractSuperclassParams,
+) -> anyhow::Result<lsp_ext::ExtractSuperclassResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    if !snap.config.create_file_ops {
+        return Ok(lsp_ext::ExtractSuperclassResult {
+            edit: None,
+            problems: vec![lsp_ext::RefactorProblem {
+                severity: lsp_ext::RefactorSeverity::Error,
+                message: base_db::trs!(
+                    "客户端不支持在编辑里新建文件（需要 documentChanges 和 create 操作）",
+                    "The client cannot create files in a workspace edit (requires `documentChanges` and the `create` resource operation)"
+                )
+                .to_owned(),
+                location: None,
+            }],
+        });
+    }
+    match snap.analysis.extract_superclass_edit(
+        position,
+        &params.name,
+        params.package.as_deref(),
+        &params.members,
+        &params.abstract_members,
+    )? {
+        Ok(change) => Ok(lsp_ext::ExtractSuperclassResult {
+            edit: Some(proto::workspace_edit_with_required_create(&snap, &change)?),
+            problems: Vec::new(),
+        }),
+        Err(problems) => Ok(lsp_ext::ExtractSuperclassResult {
+            edit: None,
+            problems: problems.into_iter().map(extract_problem).collect(),
+        }),
+    }
+}
+
+fn hierarchy_member(member: ide::HierarchyMember) -> lsp_ext::HierarchyMemberResult {
+    lsp_ext::HierarchyMemberResult {
+        id: member.id,
+        label: member.label,
+        kind: match member.kind {
+            ide::HierarchyMemberKind::Field => lsp_ext::HierarchyMemberKind::Field,
+            ide::HierarchyMemberKind::Method => lsp_ext::HierarchyMemberKind::Method,
+            ide::HierarchyMemberKind::Type => lsp_ext::HierarchyMemberKind::Type,
+        },
+        selected: member.selected,
+        abstractable: member.abstractable,
+    }
+}
+
 /// `java-analyzer/pullUpInfo` / `pushDownInfo`：对话框需要的类、成员和目标。
 fn hierarchy_info(
     snap: Snapshot,
@@ -2402,21 +2484,7 @@ fn hierarchy_info(
                 interface: target.interface,
             })
             .collect(),
-        members: info
-            .members
-            .into_iter()
-            .map(|member| lsp_ext::HierarchyMemberResult {
-                id: member.id,
-                label: member.label,
-                kind: match member.kind {
-                    ide::HierarchyMemberKind::Field => lsp_ext::HierarchyMemberKind::Field,
-                    ide::HierarchyMemberKind::Method => lsp_ext::HierarchyMemberKind::Method,
-                    ide::HierarchyMemberKind::Type => lsp_ext::HierarchyMemberKind::Type,
-                },
-                selected: member.selected,
-                abstractable: member.abstractable,
-            })
-            .collect(),
+        members: info.members.into_iter().map(hierarchy_member).collect(),
     }))
 }
 

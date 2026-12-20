@@ -410,6 +410,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::InvertBoolean as lsp::request::Request>::METHOD,
                 <lsp_ext::IntroduceParameterObjectInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::IntroduceParameterObject as lsp::request::Request>::METHOD,
+                <lsp_ext::ExtractSuperclassInfo as lsp::request::Request>::METHOD,
+                <lsp_ext::ExtractSuperclass as lsp::request::Request>::METHOD,
                 <lsp_ext::PullUpInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::PullUp as lsp::request::Request>::METHOD,
                 <lsp_ext::PushDownInfo as lsp::request::Request>::METHOD,

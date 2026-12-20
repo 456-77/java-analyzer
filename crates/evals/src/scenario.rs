@@ -62,6 +62,8 @@
 //! //? diag only 代码             这个代码的诊断（任何级别）只出现在 `diag 代码 m` 列出的位置
 //! //? rename m 新名字 ; has "文本" ; lacks "文本"     重命名后的全部文本满足这些条件
 //! //? rename m 新名字 ; fails    重命名应当被拒绝
+//! //? extract_superclass m 基类名 "成员标签" "abstract:成员标签" ; has "文本"
+//!                                提取父类：移动成员，或只把抽象声明放进父类
 //! //? assist 标识 m [m2] ; has "文本" ; lacks "文本"  在 m（或 m..m2 选区）应用代码操作
 //! //? assist 标识 m ; fails      这里提供该代码操作，但它被拒绝（不可用，附带原因）
 //! //? noassist 标识 m [m2]       这里不应当提供该代码操作
@@ -302,6 +304,13 @@ pub enum Expectation {
     Rename {
         at: String,
         new_name: String,
+        checks: Vec<TextCheck>,
+        fails: bool,
+    },
+    ExtractSuperclass {
+        at: String,
+        name: String,
+        members: Vec<String>,
         checks: Vec<TextCheck>,
         fails: bool,
     },
@@ -699,6 +708,22 @@ fn parse_expectation(line: &str) -> Result<Option<Expectation>, String> {
             Expectation::Rename {
                 at: word(arg(1))?,
                 new_name: word(arg(2))?,
+                checks,
+                fails,
+            }
+        }
+        Some("extract_superclass") => {
+            let (checks, fails) = text_checks(rest)?;
+            let at = word(arg(1))?;
+            let name = word(arg(2))?;
+            let members = head[3..]
+                .iter()
+                .map(|token| string(Some(token)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Expectation::ExtractSuperclass {
+                at,
+                name,
+                members,
                 checks,
                 fails,
             }

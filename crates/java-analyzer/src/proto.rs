@@ -233,6 +233,23 @@ pub fn workspace_edit(
     snap: &Snapshot,
     change: &ide::SourceChange,
 ) -> anyhow::Result<lsp_types::WorkspaceEdit> {
+    workspace_edit_impl(snap, change, false)
+}
+
+/// A refactoring that would leave the original source invalid without the new file.
+/// Do not silently omit creation, and require it before changing any existing files.
+pub fn workspace_edit_with_required_create(
+    snap: &Snapshot,
+    change: &ide::SourceChange,
+) -> anyhow::Result<lsp_types::WorkspaceEdit> {
+    workspace_edit_impl(snap, change, true)
+}
+
+fn workspace_edit_impl(
+    snap: &Snapshot,
+    change: &ide::SourceChange,
+    require_create: bool,
+) -> anyhow::Result<lsp_types::WorkspaceEdit> {
     let mut per_file: Vec<(Url, Vec<lsp_types::TextEdit>)> = Vec::new();
     for (file_id, edits) in &change.edits {
         let Some(url) = snap.url(*file_id) else {
@@ -267,6 +284,12 @@ pub fn workspace_edit(
         .collect();
     let use_renames = !renames.is_empty() && snap.config.rename_file_ops;
     let use_creates = !creates.is_empty() && snap.config.create_file_ops;
+    if require_create && (!use_creates || creates.len() != change.file_creates.len()) {
+        anyhow::bail!(base_db::trs!(
+            "无法为重构新建文件",
+            "Cannot create the new file required by the refactoring"
+        ));
+    }
     if !use_renames && !use_creates {
         return Ok(lsp_types::WorkspaceEdit {
             changes: Some(per_file.into_iter().collect()),
@@ -274,25 +297,26 @@ pub fn workspace_edit(
             change_annotations: None,
         });
     }
-    let mut operations: Vec<lsp_types::DocumentChangeOperation> = per_file
-        .into_iter()
-        .map(|(uri, edits)| {
-            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
-                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
-                    uri,
-                    version: None,
-                },
-                edits: edits.into_iter().map(lsp_types::OneOf::Left).collect(),
-            })
+    let mut existing_file_edits = per_file.into_iter().map(|(uri, edits)| {
+        lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+            text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                uri,
+                version: None,
+            },
+            edits: edits.into_iter().map(lsp_types::OneOf::Left).collect(),
         })
-        .collect();
+    });
+    let mut operations = Vec::new();
+    if !require_create {
+        operations.extend(existing_file_edits.by_ref());
+    }
     for (uri, text) in creates.into_iter().filter(|_| use_creates) {
         operations.push(lsp_types::DocumentChangeOperation::Op(
             lsp_types::ResourceOp::Create(lsp_types::CreateFile {
                 uri: uri.clone(),
                 options: Some(lsp_types::CreateFileOptions {
                     overwrite: Some(false),
-                    ignore_if_exists: Some(true),
+                    ignore_if_exists: Some(!require_create),
                 }),
                 annotation_id: None,
             }),
@@ -310,6 +334,7 @@ pub fn workspace_edit(
             },
         ));
     }
+    operations.extend(existing_file_edits);
     operations.extend(
         renames
             .into_iter()

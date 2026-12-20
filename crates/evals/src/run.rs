@@ -1337,6 +1337,61 @@ impl Checker<'_> {
                     (Ok(change), false) => self.check_text(&self.apply(&change), checks),
                 }
             }
+            Expectation::ExtractSuperclass {
+                at,
+                name,
+                members,
+                checks,
+                fails,
+            } => {
+                let position = self.position(at)?;
+                let info = self
+                    .analysis
+                    .extract_superclass_info(position)
+                    .map_err(|_| CANCELLED)?;
+                let Some(info) = info else {
+                    return if *fails {
+                        Ok(())
+                    } else {
+                        Err("这里不支持提取父类".to_owned())
+                    };
+                };
+                let mut ids = Vec::new();
+                let mut abstract_ids = Vec::new();
+                for spec in members {
+                    let (label, is_abstract) = spec
+                        .strip_prefix("abstract:")
+                        .map_or((spec.as_str(), false), |label| (label, true));
+                    let mut matches = info.members.iter().filter(|m| m.label == label);
+                    let Some(member) = matches.next() else {
+                        return Err(format!("没有找到成员 `{label}`"));
+                    };
+                    if matches.next().is_some() {
+                        return Err(format!("成员 `{label}` 不唯一"));
+                    }
+                    ids.push(member.id.clone());
+                    if is_abstract {
+                        abstract_ids.push(member.id.clone());
+                    }
+                }
+                let result = self
+                    .analysis
+                    .extract_superclass_edit(position, name, None, &ids, &abstract_ids)
+                    .map_err(|_| CANCELLED)?;
+                match (result, fails) {
+                    (Err(_), true) => Ok(()),
+                    (Ok(_), true) => Err("提取父类应当被拒绝，但成功了".to_owned()),
+                    (Err(problems), false) => Err(format!(
+                        "提取父类被拒绝: {}",
+                        problems
+                            .iter()
+                            .map(|p| p.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )),
+                    (Ok(change), false) => self.check_text(&self.apply(&change), checks),
+                }
+            }
             Expectation::Assist {
                 id,
                 from,

@@ -99,6 +99,7 @@ pub use crate::{
     event_markers::{EventMarker, EventMarkerDirection, EventMarkerTarget},
     formatting::{BlankLineOptions, BraceStyle, FormatOptions, SpacingOptions},
     hierarchy::CallItem,
+    hierarchy_refactor::extract_superclass::ExtractSuperclassInfo,
     hierarchy_refactor::{
         HierarchyChoice, HierarchyEdit, HierarchyInfo, HierarchyMember, HierarchyMemberKind,
         HierarchyTarget, HierarchyWarning,
@@ -933,6 +934,35 @@ impl Analysis {
         members: &[String],
     ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
         self.with_db(|db| assists::extract_interface_edit(db, position, name, package, members))
+    }
+
+    /// Get the candidates for the Extract Superclass dialog.
+    pub fn extract_superclass_info(
+        &self,
+        position: FilePosition,
+    ) -> Cancellable<Option<ExtractSuperclassInfo>> {
+        self.with_db(|db| hierarchy_refactor::extract_superclass::info(db, position))
+    }
+
+    /// Recompute the Extract Superclass edit from the current snapshot.
+    pub fn extract_superclass_edit(
+        &self,
+        position: FilePosition,
+        name: &str,
+        package: Option<&str>,
+        members: &[String],
+        abstract_members: &[String],
+    ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
+        self.with_db(|db| {
+            hierarchy_refactor::extract_superclass::edit(
+                db,
+                position,
+                name,
+                package,
+                members,
+                abstract_members,
+            )
+        })
     }
 
     /// Invert Boolean 对话框的数据：光标处的布尔符号、建议的新名字和不能改写的用法。
