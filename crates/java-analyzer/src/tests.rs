@@ -8306,3 +8306,123 @@ fn module_names_navigate_to_library_and_jdk_module_info() {
     }
     client.shutdown();
 }
+
+#[test]
+fn catch_finally_code_actions_preserve_dispatch_and_compile_with_javac() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let source = r#"
+package app;
+class CatchCase {
+    static class Base extends Exception {}
+    static class A extends Base {}
+    static class B extends Base {}
+    static String handle(Base e) { return "base"; }
+    static String handle(A e) { return "wrong"; }
+    static void fail() throws A, B { throw new A(); }
+    static String split() { try { fail(); return "none"; } catch (A | B e) { return handle(e); } }
+    private static void propagate() throws A, B { try { fail(); } catch (A | B propagated) { throw propagated; } }
+    private static void local() throws A { throw new A(); }
+    public static void main(String[] args) {
+        System.out.println(split());
+        try { propagate(); } catch (Base ex) { System.out.println(ex.getClass().getSimpleName()); }
+    }
+}
+"#;
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/CatchCase.java", source),
+    ]);
+    let path = project.path("src/app/CatchCase.java");
+    let output_dir = project.path("compiled");
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let compile_run = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let javac = java_home
+            .join("bin")
+            .join(if cfg!(windows) { "javac.exe" } else { "javac" });
+        let output = std::process::Command::new(&javac)
+            .arg("-d")
+            .arg(&output_dir)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "javac: {}\n{text}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let java = java_home
+            .join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" });
+        let output = std::process::Command::new(java)
+            .arg("-cp")
+            .arg(&output_dir)
+            .arg("app.CatchCase")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "java: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let baseline = compile_run(source);
+    assert!(
+        baseline.contains("base") && baseline.contains("A"),
+        "{baseline}"
+    );
+
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "textDocument": { "codeAction": { "resolveSupport": { "properties": ["edit"] } } }
+        }),
+    );
+    let url = project.url("src/app/CatchCase.java");
+    client.open(&url, source);
+    let actions = wait_for_code_action(&mut client, &url, source, "A | B e", "Replace multi-catch");
+    let selected = actions
+        .iter()
+        .find(|action| action["title"] == "Replace multi-catch with separate catch blocks")
+        .unwrap()
+        .clone();
+    assert_eq!(selected["kind"], "refactor.rewrite");
+    let resolved = client.request_raw("codeAction/resolve", selected);
+    let rewritten = apply_lsp_edits(source, &resolved["edit"]["changes"][url.as_str()]);
+    let options = wait_for_code_action(
+        &mut client,
+        &url,
+        source,
+        "A | B propagated",
+        "Replace rethrow-only catch clause with throws",
+    );
+    let propagation = options
+        .iter()
+        .find(|action| action["title"] == "Replace rethrow-only catch clause with throws")
+        .unwrap()
+        .clone();
+    let propagation = client.request_raw("codeAction/resolve", propagation);
+    let propagated = apply_lsp_edits(source, &propagation["edit"]["changes"][url.as_str()]);
+    let options = wait_for_code_action(
+        &mut client,
+        &url,
+        source,
+        "A { throw new A(); }",
+        "Handle A with catch",
+    );
+    let local = options
+        .iter()
+        .find(|action| action["title"] == "Handle A with catch (wrap checked exception)")
+        .unwrap()
+        .clone();
+    let local = client.request_raw("codeAction/resolve", local);
+    let handled = apply_lsp_edits(source, &local["edit"]["changes"][url.as_str()]);
+    client.shutdown();
+    assert!(rewritten.contains("final Base e = caught;"), "{rewritten}");
+    assert_eq!(compile_run(&rewritten), baseline);
+    assert_eq!(compile_run(&propagated), baseline);
+    assert_eq!(compile_run(&handled), baseline);
+}

@@ -6051,3 +6051,212 @@ fn assist_import_static_member_ranks_the_same_package_first() {
         found[0].1
     );
 }
+
+#[test]
+fn catch_finally_adds_only_reachable_catches_in_proper_order() {
+    let source = r#"
+class A extends Exception {}
+class B extends A {}
+class Main {
+    static void g() throws A {}
+    void f() throws A {
+        try { g(); } catch (B$0 e) {} finally {}
+    }
+}
+"#;
+    let text = assist(&fixture(source), "add_catch_clause").expect("reachable broader catch");
+    assert!(text.contains("catch (B e) {} catch (A "), "{text}");
+    assert!(text.contains("throw e1;"), "{text}");
+    assert!(text.contains("} finally {}"), "{text}");
+    let covered = fixture(
+        r#"
+class A extends Exception {}
+class Main {
+    static void g() throws A {}
+    void f() { try { g(); } catch (Exception$0 e) {} }
+}
+"#,
+    );
+    assert!(assist(&covered, "add_catch_clause").is_none());
+    let text = assist(&covered, "add_finally_block").unwrap();
+    assert!(text.contains("catch (Exception e) {} finally {"), "{text}");
+}
+
+#[test]
+fn catch_finally_splits_multi_catch_with_the_original_lub() {
+    let source = r#"
+class Base extends Exception {}
+class A extends Base {}
+class B extends Base {}
+class Main {
+    static void take(A e) {}
+    static void take(Base e) {}
+    static void g() throws A, B {}
+    void f() {
+        try { g(); } catch (A$0 | B e) { take(e); }
+    }
+}
+"#;
+    let text = assist(&fixture(source), "split_multi_catch").unwrap();
+    assert!(text.contains("catch (A caught)"), "{text}");
+    assert!(text.contains("catch (B caught)"), "{text}");
+    assert_eq!(text.matches("final Base e = caught;").count(), 2, "{text}");
+    assert_eq!(text.matches("take(e);").count(), 2, "{text}");
+}
+
+#[test]
+fn catch_finally_splits_pure_rethrow_but_not_intersection_or_related_types() {
+    let source = r#"
+class A extends Exception {}
+class B extends Exception {}
+class Main {
+    static void g() throws A, B {}
+    void f() throws A, B { try { g(); } catch (A$0 | B e) { throw e; } }
+}
+"#;
+    let text = assist(&fixture(source), "split_multi_catch").unwrap();
+    assert!(
+        text.contains("catch (A e) { throw e; } catch (B e) { throw e; }"),
+        "{text}"
+    );
+    assert!(assist(&fixture(
+        "class A extends Exception {} class B extends A {} class Main { void f() { try {} catch (A$0 | B e) {} } }"
+    ), "split_multi_catch").is_none());
+    assert!(assist(
+        &fixture(
+            r#"
+interface Marker {}
+class A extends Exception implements Marker {}
+class B extends Exception implements Marker {}
+class Main {
+    static void g() throws A, B {}
+    void f() { try { g(); } catch (A$0 | B e) { e.printStackTrace(); } }
+}
+"#
+        ),
+        "split_multi_catch"
+    )
+    .is_none());
+}
+
+#[test]
+fn catch_finally_moves_only_safe_rethrow_to_throws() {
+    let text = assist(
+        &fixture(
+            r#"
+class A extends Exception {}
+class Main {
+    static void g() throws A {}
+    private void f() {
+        try { int local = 0; g(); } catch (A$0 e) { throw e; }
+        int local = 1;
+    }
+}
+"#,
+        ),
+        "catch_to_throws",
+    )
+    .unwrap();
+    assert!(text.contains("private void f() throws A"), "{text}");
+    assert!(text.contains("{ int local = 0; g(); }"), "{text}");
+    assert!(!text.contains("catch (A e)"), "{text}");
+    for source in [
+        "class A extends Exception {} class Main { void g() throws A {} private void f() { try { g(); } catch (A$0 e) { e.printStackTrace(); } } }",
+        "class A extends Exception {} class Main { void g() throws A {} private void f() { try { g(); } catch (A$0 e) { throw e; } catch (Exception ex) {} } }",
+        "class A extends Exception {} class Main { void g() throws A {} private void f() { Runnable r = () -> { try { g(); } catch (A$0 e) { throw e; } }; } }",
+        "class A extends Exception {} class Main { void g() throws A {} { try { g(); } catch (A$0 e) { throw e; } } }",
+        "class A extends Exception {} class Main { void g() throws A {} private void f() { try { g(); } /* keep */ catch (A$0 e) { throw e; } } }",
+        "class A extends Exception {} class Main { void g() throws A {} private void f() { try { g(); } catch (A$0 e) { throw e; } } void caller() { f(); } }",
+    ] {
+        assert!(
+            assist(&fixture(source), "catch_to_throws").is_none(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn catch_finally_moves_private_unused_throws_to_explicit_wrapper() {
+    let source = r#"
+class A extends Exception {}
+class Main {
+    static void g() throws A {}
+    private int f() throws A$0 { g(); return 42; }
+}
+"#;
+    let text = assist(&fixture(source), "throws_to_catch").unwrap();
+    assert!(
+        text.contains("try { g(); return 42; } catch (A e)"),
+        "{text}"
+    );
+    assert!(text.contains("throw new RuntimeException(e);"), "{text}");
+    assert!(!text.contains("int f() throws"), "{text}");
+}
+
+#[test]
+fn catch_finally_combines_only_equal_safe_adjacent_handlers() {
+    let src = r#"
+class A extends Exception {}
+class B extends Exception {}
+class Main {
+    static void both() throws A, B {}
+    void f() { try { both(); } catch (A$0 e) {} catch (B e) {} }
+}
+"#;
+    let result = assist(&fixture(src), "combine_catch_blocks").unwrap();
+    assert!(result.contains("catch (A | B e) {}"), "{result}");
+    assert!(!result.contains("catch (B e)"), "{result}");
+    let unsafe_src = src
+        .replace("A$0 e) {}", "A$0 e) { e.printStackTrace(); }")
+        .replace("B e) {}", "B e) { e.printStackTrace(); }");
+    assert!(assist(&fixture(&unsafe_src), "combine_catch_blocks").is_none());
+}
+
+#[test]
+fn catch_finally_splits_selected_alternative_and_adds_empty_finally() {
+    let source = r#"
+class A extends Exception {}
+class B extends Exception {}
+class C extends Exception {}
+class Main { void fail() throws A, B, C {}
+    void f() { try { fail(); } catch (A | B$0 | C e) {} }
+}
+"#;
+    let text = assist(&fixture(source), "split_catch_alternative").unwrap();
+    assert!(text.contains("catch (B e) {} catch (A | C e) {}"), "{text}");
+    let text = assist(
+        &fixture("class Main { void f() { tr$0y {} finally {} } }"),
+        "add_catch_clause",
+    )
+    .unwrap();
+    assert!(text.contains("catch (RuntimeException e)"), "{text}");
+    assert!(text.contains("throw e;"), "{text}");
+}
+
+#[test]
+fn catch_finally_fixes_unhandled_call_inside_existing_try() {
+    let source = r#"
+class A extends Exception {}
+class Main { static void fail() throws A {}
+    void work() { try { f$0ail(); } finally {} }
+}
+"#;
+    let text = assist(&fixture(source), "add_catch_clause").unwrap();
+    assert!(text.contains("catch (A e)"), "{text}");
+    assert!(text.contains("throw new RuntimeException(e);"), "{text}");
+    assert!(text.contains("} finally {}"), "{text}");
+}
+
+#[test]
+fn catch_finally_moves_selected_rethrow_alternative_only() {
+    let source = r#"
+class A extends Exception {}
+class B extends Exception {}
+class Main { void fail() throws A, B {}
+    private void work() throws B { try { fail(); } catch (A$0 | B e) { throw e; } }
+}
+"#;
+    let moved = assist(&fixture(source), "catch_alternative_to_throws").unwrap();
+    assert!(moved.contains("throws B, A"), "{moved}");
+    assert!(moved.contains("catch (B e) { throw e; }"), "{moved}");
+}

@@ -24,6 +24,7 @@ use crate::{rename::SourceChange, FileId, FileRange};
 mod builder;
 mod create_members;
 mod encapsulate;
+mod exceptions;
 mod extract_interface;
 mod fields;
 mod fixes;
@@ -1539,6 +1540,7 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
         refactor::pull_up_method,
         refactor::anonymous_to_lambda,
         replace_var_with_type,
+        exceptions::catch_finally,
         intentions::add_braces,
         intentions::split_declaration,
         intentions::join_declaration,
