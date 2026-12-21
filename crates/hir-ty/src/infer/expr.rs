@@ -80,6 +80,7 @@ struct MethodRefChoice<'a> {
 /// 两个候选同样适用、谁也不比谁更具体时（形参都确定）给出 `ambiguous`。
 fn method_ref_target<'a>(
     db: &dyn base_db::Db,
+    platform: hir_def::Platform,
     candidates: &'a [MethodCandidate],
     fn_params: Option<&[Ty]>,
     takes_receiver: &dyn Fn(&MethodCandidate) -> bool,
@@ -107,7 +108,7 @@ fn method_ref_target<'a>(
     let shaped: Vec<(&MethodCandidate, Vec<Ty>)> = candidates
         .iter()
         .filter_map(|c| {
-            let formals = c.param_tys(db);
+            let formals = c.param_tys(db, platform);
             (formals.len() + usize::from(takes_receiver(c)) == params.len()).then_some((c, formals))
         })
         .collect();
@@ -115,9 +116,9 @@ fn method_ref_target<'a>(
     let strict = |from: &Ty, to: &Ty| match (from, to) {
         (Ty::Primitive(a), Ty::Primitive(b)) => a == b || primitive_widens(*a, *b),
         (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
-        _ => is_subtype(db, from, to),
+        _ => is_subtype(db, platform, from, to),
     };
-    let loose = |from: &Ty, to: &Ty| crate::subtype::is_assignable(db, from, to);
+    let loose = |from: &Ty, to: &Ty| crate::subtype::is_assignable(db, platform, from, to);
     // 第一个形参当接收者时它必须是接收者类型的子类型（JLS 15.13.1，不装箱）：
     // `Integer::toString` 当作 `IntFunction` 时没有第二次搜索
     let receiver_fits = |first: &Ty, receiver: &Ty| {
@@ -171,7 +172,7 @@ fn method_ref_target<'a>(
             .filter_map(|entry| {
                 let (candidate, formals) = entry;
                 let actuals = &params[params.len() - formals.len()..];
-                infer_method_ref_formals(db, candidate, formals, actuals, &variable_arity)
+                infer_method_ref_formals(db, platform, candidate, formals, actuals, &variable_arity)
                     .map(|formals| (entry, formals))
             })
             .collect();
@@ -192,6 +193,7 @@ fn method_ref_target<'a>(
     if applicable.is_empty() {
         if let Some(chosen) = variable_arity_target(
             db,
+            platform,
             candidates,
             params,
             receiver,
@@ -305,6 +307,7 @@ fn method_ref_target<'a>(
 /// 一样推断）。推不出来的保持原样；没有要推断的、或者推出的绑定违反上界时返回 `None`。
 fn infer_method_ref_formals(
     db: &dyn base_db::Db,
+    platform: hir_def::Platform,
     candidate: &MethodCandidate,
     formals: &[Ty],
     actuals: &[Ty],
@@ -325,7 +328,7 @@ fn infer_method_ref_formals(
     }
     let mut inference = Inference::new(owners);
     for (formal, actual) in formals.iter().zip(actuals) {
-        inference.unify(db, formal, actual);
+        inference.unify(db, platform, formal, actual);
     }
     let bindings = &inference.bindings;
     // 由通配符实参近似出来的绑定不拿来判断违反上界
@@ -335,7 +338,7 @@ fn infer_method_ref_formals(
                 let bound = bound.subst(&candidate.subst).subst(bindings);
                 bound.contains_unknown()
                     || mentions_type_param(&bound)
-                    || is_subtype(db, binding, &bound)
+                    || is_subtype(db, platform, binding, &bound)
             })
     });
     within_bounds.then(|| formals.iter().map(|f| f.subst(bindings)).collect())
@@ -366,6 +369,7 @@ struct VariableArity<'a> {
 #[allow(clippy::too_many_arguments)]
 fn variable_arity_target<'a>(
     db: &dyn base_db::Db,
+    platform: hir_def::Platform,
     candidates: &'a [MethodCandidate],
     params: &[Ty],
     receiver: Option<&Ty>,
@@ -391,7 +395,7 @@ fn variable_arity_target<'a>(
         .map(|(c, _)| c)
         .filter_map(|c| {
             let n = params.len().checked_sub(usize::from(takes_receiver(c)))?;
-            let mut formals = c.param_tys(db);
+            let mut formals = c.param_tys(db, platform);
             let Some(Ty::Array(element)) = formals.pop() else {
                 return None;
             };
@@ -435,7 +439,7 @@ fn variable_arity_target<'a>(
             return None;
         };
         if method_sig(db, candidate.id).n_type_params > 0
-            && !explicit_type_args_within_bounds(db, candidate, explicit)
+            && !explicit_type_args_within_bounds(db, platform, candidate, explicit)
         {
             return None;
         }
@@ -461,14 +465,23 @@ fn variable_arity_target<'a>(
 }
 
 /// 类型是原始类型或经过原始类型，类型变量、交集和通配符看它们的上界。
-fn involves_raw_bound(db: &dyn base_db::Db, ty: &Ty, depth: u8) -> bool {
+fn involves_raw_bound(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+    depth: u8,
+) -> bool {
     match ty {
         _ if depth > 8 => false,
         Ty::TypeParam(param) => crate::lower::type_param_bounds(db, *param)
             .iter()
-            .any(|bound| involves_raw_bound(db, bound, depth + 1)),
-        Ty::Intersection(parts) => parts.iter().any(|p| involves_raw_bound(db, p, depth + 1)),
-        Ty::Wildcard(_) => involves_raw_bound(db, &ty.upper_bound(db), depth + 1),
+            .any(|bound| involves_raw_bound(db, platform, bound, depth + 1)),
+        Ty::Intersection(parts) => parts
+            .iter()
+            .any(|p| involves_raw_bound(db, platform, p, depth + 1)),
+        Ty::Wildcard(_) => {
+            involves_raw_bound(db, platform, &ty.upper_bound(db, platform), depth + 1)
+        }
         _ => crate::subtype::involves_raw(db, ty),
     }
 }
@@ -634,6 +647,7 @@ enum Bound {
 /// 推出的、方法 `owner` 的类型参数的约束。拿不准的部分直接跳过。
 fn collect_constraints(
     db: &dyn base_db::Db,
+    platform: hir_def::Platform,
     owner: GenericOwner,
     formal: &Ty,
     actual: &Ty,
@@ -646,7 +660,7 @@ fn collect_constraints(
                 return;
             }
             let actual = if kind == Bound::Lower {
-                actual.boxed(db)
+                actual.boxed(db, platform)
             } else {
                 actual.clone()
             };
@@ -657,7 +671,9 @@ fn collect_constraints(
         }
         Ty::Class(class, formal_args) if !formal_args.is_empty() => {
             let lifted = match kind {
-                Bound::Lower => crate::subtype::find_super(db, &actual.boxed(db), *class),
+                Bound::Lower => {
+                    crate::subtype::find_super(db, platform, &actual.boxed(db, platform), *class)
+                }
                 Bound::Eq if actual.as_class() == Some(*class) => Some(actual.clone()),
                 _ => None,
             };
@@ -674,30 +690,72 @@ fn collect_constraints(
                     (
                         Ty::Wildcard(Wildcard::Extends(bound)),
                         Ty::Wildcard(Wildcard::Extends(actual_bound)),
-                    ) => collect_constraints(db, owner, bound, actual_bound, Bound::Lower, out),
+                    ) => collect_constraints(
+                        db,
+                        platform,
+                        owner,
+                        bound,
+                        actual_bound,
+                        Bound::Lower,
+                        out,
+                    ),
                     (
                         Ty::Wildcard(Wildcard::Super(bound)),
                         Ty::Wildcard(Wildcard::Super(actual_bound)),
-                    ) => collect_constraints(db, owner, bound, actual_bound, Bound::Upper, out),
+                    ) => collect_constraints(
+                        db,
+                        platform,
+                        owner,
+                        bound,
+                        actual_bound,
+                        Bound::Upper,
+                        out,
+                    ),
                     (Ty::Wildcard(_), Ty::Wildcard(_)) => {}
-                    (Ty::Wildcard(Wildcard::Extends(bound)), actual_arg) => {
-                        collect_constraints(db, owner, bound, actual_arg, Bound::Lower, out)
-                    }
-                    (Ty::Wildcard(Wildcard::Super(bound)), actual_arg) => {
-                        collect_constraints(db, owner, bound, actual_arg, Bound::Upper, out)
-                    }
+                    (Ty::Wildcard(Wildcard::Extends(bound)), actual_arg) => collect_constraints(
+                        db,
+                        platform,
+                        owner,
+                        bound,
+                        actual_arg,
+                        Bound::Lower,
+                        out,
+                    ),
+                    (Ty::Wildcard(Wildcard::Super(bound)), actual_arg) => collect_constraints(
+                        db,
+                        platform,
+                        owner,
+                        bound,
+                        actual_arg,
+                        Bound::Upper,
+                        out,
+                    ),
                     // 实参是通配符：捕获出来的是新的类型变量，不和别的约束比较
                     (_, Ty::Wildcard(_)) => {}
-                    (formal_arg, actual_arg) => {
-                        collect_constraints(db, owner, formal_arg, actual_arg, Bound::Eq, out)
-                    }
+                    (formal_arg, actual_arg) => collect_constraints(
+                        db,
+                        platform,
+                        owner,
+                        formal_arg,
+                        actual_arg,
+                        Bound::Eq,
+                        out,
+                    ),
                 }
             }
         }
         Ty::Array(formal_element) => {
             if let Ty::Array(actual_element) = actual {
                 if !actual_element.is_primitive() {
-                    collect_constraints(db, owner, formal_element, actual_element, kind, out);
+                    collect_constraints(
+                        db,
+                        platform,
+                        owner,
+                        formal_element,
+                        actual_element,
+                        kind,
+                        out,
+                    );
                 }
             }
         }
@@ -756,7 +814,12 @@ fn lambda_shape_fits(lambda: &ast::LambdaExpr, returns_value: bool) -> Option<bo
 
 /// 显式写出的 lambda 形参类型能否用作函数类型形参 `formal`：不是通配符时两者必须相同
 /// （不装箱、不拓宽）；通配符按包含关系（JLS §4.5.1）比较。判断不了时返回 `None`。
-fn lambda_param_fits(db: &dyn base_db::Db, declared: &Ty, formal: &Ty) -> Option<bool> {
+fn lambda_param_fits(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    declared: &Ty,
+    formal: &Ty,
+) -> Option<bool> {
     if declared.contains_unknown() || formal.contains_unknown() {
         return None;
     }
@@ -767,12 +830,15 @@ fn lambda_param_fits(db: &dyn base_db::Db, declared: &Ty, formal: &Ty) -> Option
         Ty::Wildcard(crate::ty::Wildcard::Unbounded) => Some(true),
         Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => (!mentions_type_param(bound)
             && !bound.contains_unknown())
-        .then(|| is_subtype(db, declared, bound)),
+        .then(|| is_subtype(db, platform, declared, bound)),
         Ty::Wildcard(crate::ty::Wildcard::Super(bound)) => (!mentions_type_param(bound)
             && !bound.contains_unknown())
-        .then(|| is_subtype(db, bound, declared)),
+        .then(|| is_subtype(db, platform, bound, declared)),
         _ if mentions_type_param(formal) => None,
-        _ => Some(is_subtype(db, declared, formal) && is_subtype(db, formal, declared)),
+        _ => Some(
+            is_subtype(db, platform, declared, formal)
+                && is_subtype(db, platform, formal, declared),
+        ),
     }
 }
 
@@ -963,7 +1029,9 @@ impl InferCtx<'_> {
                     return None;
                 }
                 if member_type(db, site, name) == Some(inner) {
-                    if let Some(args) = crate::lower::outer_args_via(db, inner, &site_ty) {
+                    if let Some(args) =
+                        crate::lower::outer_args_via(db, self.platform, inner, &site_ty)
+                    {
                         return Some(args);
                     }
                 }
@@ -1016,7 +1084,7 @@ impl InferCtx<'_> {
                             }) {
                                 outer_args.to_vec()
                             } else {
-                                crate::lower::outer_args_via(db, inner, receiver)
+                                crate::lower::outer_args_via(db, self.platform, inner, receiver)
                                     .unwrap_or_default()
                             };
                         Some(self.member_class_ty(inner, class_ty, &outer_args))
@@ -1063,7 +1131,7 @@ impl InferCtx<'_> {
                         // `Sub.Inner<>`、`GenSub<Integer>.Inner<>`：外层实参来自限定符的类型
                         Some(qualifier) => {
                             let site_ty = self.lower_ty(&ast::Type::ClassType(qualifier));
-                            crate::lower::outer_args_via(db, *inner, &site_ty)
+                            crate::lower::outer_args_via(db, self.platform, *inner, &site_ty)
                         }
                         // `new Inner<>()`：外层实参来自 this 链上继承到它的那一层
                         None => self.inherited_inner_outer_args(*inner, name.text().as_str()),
@@ -1168,11 +1236,11 @@ impl InferCtx<'_> {
         }
         // `void.class` 的类型是 `Class<Void>`：类字面量里 `void` 也要装箱
         let element = if inner == Ty::Void {
-            Ty::well_known(db, "java/lang/Void")
+            Ty::well_known(db, self.platform, "java/lang/Void")
         } else {
-            inner.boxed(db)
+            inner.boxed(db, self.platform)
         };
-        match lookup_class(db, "java/lang/Class") {
+        match lookup_class(db, self.platform, "java/lang/Class") {
             Some(class) => Ty::class_with_args(class, vec![element]),
             None => Ty::Unknown,
         }
@@ -1191,7 +1259,9 @@ impl InferCtx<'_> {
                     Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
                     Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
                     Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
-                    Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
+                    Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => {
+                        Ty::string(db, self.platform)
+                    }
                     Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
                     Some(SyntaxKind::NULL_KW) => Ty::Null,
                     _ => Ty::Unknown,
@@ -1555,7 +1625,7 @@ impl InferCtx<'_> {
         let mut boxed = results
             .iter()
             .filter(|r| r.ty != Ty::Null)
-            .map(|r| r.ty.boxed(self.db));
+            .map(|r| r.ty.boxed(self.db, self.platform));
         let first = boxed.next()?;
         boxed.all(|ty| ty == first).then_some(first)
     }
@@ -1579,7 +1649,7 @@ impl InferCtx<'_> {
             .filter(|r| !matches!(r.ty, Ty::Unknown | Ty::Null))
             .map(|r| {
                 if has_null {
-                    r.ty.boxed(self.db)
+                    r.ty.boxed(self.db, self.platform)
                 } else {
                     r.ty.clone()
                 }
@@ -1822,11 +1892,23 @@ impl InferCtx<'_> {
             .into_iter()
             .filter_map(|import| {
                 let class = if import.is_on_demand {
-                    resolve_qualified_class_from(self.db, self.scope.file, &import.segments)
+                    resolve_qualified_class_from(
+                        self.db,
+                        self.platform,
+                        self.scope.file,
+                        &import.segments,
+                    )
                 } else {
                     let (last, prefix) = import.segments.split_last()?;
                     (last == name)
-                        .then(|| resolve_qualified_class_from(self.db, self.scope.file, prefix))
+                        .then(|| {
+                            resolve_qualified_class_from(
+                                self.db,
+                                self.platform,
+                                self.scope.file,
+                                prefix,
+                            )
+                        })
                         .flatten()
                 }?;
                 Some((class, import.is_on_demand))
@@ -1838,7 +1920,7 @@ impl InferCtx<'_> {
     /// 自己声明的私有字段，在别的顶层类里也看不到。
     fn visible_field(&self, receiver: &Ty, name: &str) -> InheritedField {
         let db = self.db;
-        match crate::members::inherited_field(db, receiver, name) {
+        match crate::members::inherited_field(db, self.platform, receiver, name) {
             InheritedField::Ambiguous => InheritedField::Ambiguous,
             InheritedField::None => InheritedField::None,
             InheritedField::One(field) => {
@@ -1973,7 +2055,7 @@ impl InferCtx<'_> {
             }
             // 类型变量作限定符（`T.valueOf(..)`）：静态成员在它的擦除（第一个上界）里找
             Some(TypeNs::TypeParam(param)) => {
-                if let Ty::Class(class, _) = Ty::TypeParam(param).erasure(db) {
+                if let Ty::Class(class, _) = Ty::TypeParam(param).erasure(db, self.platform) {
                     self.result
                         .resolutions
                         .insert(range, Resolution::TypeParam(param));
@@ -2044,7 +2126,7 @@ impl InferCtx<'_> {
                     }
                     return Value::Ty(Ty::Unknown);
                 }
-                if let Some(field) = lookup_field(db, &ty, &name) {
+                if let Some(field) = lookup_field(db, self.platform, &ty, &name) {
                     self.result
                         .resolutions
                         .insert(range, Resolution::Field(field.id));
@@ -2076,7 +2158,7 @@ impl InferCtx<'_> {
                 let ty = Ty::class(class);
                 // 字段和成员类型同名时字段优先；但字段在这里不可访问的话，
                 // 名字指的是同名的成员类型（javac 的行为）
-                let field = lookup_field(db, &ty, &name).filter(|field| {
+                let field = lookup_field(db, self.platform, &ty, &name).filter(|field| {
                     member_type(db, class, &name).is_none()
                         || crate::lower::field_flags(db, field.id).is_none_or(|flags| {
                             crate::members::is_accessible(
@@ -2209,7 +2291,7 @@ impl InferCtx<'_> {
         if !self.type_param_in_scope(param) {
             return false;
         }
-        let object = Ty::object(self.db);
+        let object = Ty::object(self.db, self.platform);
         let class_certain = |ty: &Ty| match ty {
             Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
             _ => false,
@@ -2284,7 +2366,8 @@ impl InferCtx<'_> {
             } else {
                 &import.segments[..import.segments.len().saturating_sub(1)]
             };
-            resolve_qualified_class_from(self.db, self.scope.file, class_path).is_some()
+            resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
+                .is_some()
         })
     }
 
@@ -2354,15 +2437,24 @@ impl InferCtx<'_> {
     fn unqualified_methods(&self, name: &str) -> Vec<MethodCandidate> {
         let db = self.db;
         for frame in self.frames.iter().rev() {
-            let found = self.without_inaccessible_private(lookup_methods(db, &frame.this_ty, name));
+            let found = self.without_inaccessible_private(lookup_methods(
+                db,
+                self.platform,
+                &frame.this_ty,
+                name,
+            ));
             if !found.is_empty() {
                 return found;
             }
         }
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
-            let found =
-                self.without_inaccessible_private(lookup_methods(db, &this_ty(db, class), name));
+            let found = self.without_inaccessible_private(lookup_methods(
+                db,
+                self.platform,
+                &this_ty(db, class),
+                name,
+            ));
             if !found.is_empty() {
                 return found;
             }
@@ -2374,7 +2466,7 @@ impl InferCtx<'_> {
         for on_demand in [false, true] {
             let mut found: Vec<MethodCandidate> = Vec::new();
             for (class, _) in imported.iter().filter(|(_, kind)| *kind == on_demand) {
-                for candidate in lookup_methods(db, &Ty::class(*class), name) {
+                for candidate in lookup_methods(db, self.platform, &Ty::class(*class), name) {
                     if method_flags(self, candidate.id).is_static()
                         && !found.iter().any(|c| c.id == candidate.id)
                     {
@@ -2425,10 +2517,10 @@ impl InferCtx<'_> {
         // (候选, 用于诊断的接收者类型)
         let receiver_is_type = matches!(receiver, Some(Value::Type(_)));
         let (candidates, receiver_ty) = match receiver {
-            Some(Value::Ty(ty)) => (lookup_methods(db, &ty, &name), Some(ty)),
+            Some(Value::Ty(ty)) => (lookup_methods(db, self.platform, &ty, &name), Some(ty)),
             Some(Value::Type(class)) => {
                 let ty = Ty::class(class);
-                (lookup_methods(db, &ty, &name), Some(ty))
+                (lookup_methods(db, self.platform, &ty, &name), Some(ty))
             }
             Some(Value::Package(_)) => {
                 if let Some(args) = call.arg_list() {
@@ -2588,12 +2680,12 @@ impl InferCtx<'_> {
                     && resolved.method.class.binary_name(db) == "java/lang/Object";
                 if get_class {
                     let receiver = receiver_ty.clone().unwrap_or_else(|| self.this_ty());
-                    let erased = receiver.erasure(db);
+                    let erased = receiver.erasure(db, self.platform);
                     let reference = matches!(erased, Ty::Class(..) | Ty::Array(_));
                     if let (true, false, Some(class)) = (
                         reference,
                         erased.contains_unknown(),
-                        lookup_class(db, "java/lang/Class"),
+                        lookup_class(db, self.platform, "java/lang/Class"),
                     ) {
                         return Ty::class_with_args(
                             class,
@@ -2606,7 +2698,7 @@ impl InferCtx<'_> {
                 // 返回类型是代换进来的 `? extends X`（`List<? extends Number>` 上的 `get`）：
                 // 捕获出来的类型变量用作值时就是它的上界。`? super X` 保留成捕获变量：
                 // 上界是 Object，下界是 X，能赋给 Object、不能赋给 X
-                let ty = match resolved.return_ty(db, expected) {
+                let ty = match resolved.return_ty(db, self.platform, expected) {
                     Ty::Wildcard(Wildcard::Extends(bound)) => (*bound).clone(),
                     Ty::Wildcard(Wildcard::Super(lower)) => {
                         self.capture_lower_bound(&resolved, (*lower).clone())
@@ -2629,7 +2721,7 @@ impl InferCtx<'_> {
                             continue;
                         }
                         let param = resolved.param_ty(idx);
-                        let arg_ty = resolved.finish_ty(db, &param, None);
+                        let arg_ty = resolved.finish_ty(db, self.platform, &param, None);
                         if !arg_ty.contains_unknown() && !arg_ty.type_args().is_empty() {
                             self.result.expr_types.insert(range, arg_ty);
                         }
@@ -2645,6 +2737,7 @@ impl InferCtx<'_> {
                         let constraining = constraining_args(call.arg_list());
                         let standalone = match resolved.finish_standalone(
                             db,
+                            self.platform,
                             &resolved.sig.ret,
                             &constraining,
                         ) {
@@ -2652,7 +2745,8 @@ impl InferCtx<'_> {
                             ty => ty,
                         };
                         if receiver && standalone.contains_unknown() {
-                            if let Some(by_bounds) = resolved.return_ty_by_bounds(db) {
+                            if let Some(by_bounds) = resolved.return_ty_by_bounds(db, self.platform)
+                            {
                                 return by_bounds;
                             }
                         }
@@ -2684,8 +2778,8 @@ impl InferCtx<'_> {
             }
         }
         let upper = match parts.len() {
-            0 => Ty::object(db),
-            1 => parts.pop().unwrap_or_else(|| Ty::object(db)),
+            0 => Ty::object(db, self.platform),
+            1 => parts.pop().unwrap_or_else(|| Ty::object(db, self.platform)),
             _ => Ty::Intersection(parts.into()),
         };
         Ty::Wildcard(Wildcard::Capture {
@@ -2774,7 +2868,9 @@ impl InferCtx<'_> {
             }
             let lifted = match ret {
                 Ty::Class(class, _) if *class == *expected_class => ret.clone(),
-                Ty::Class(..) => crate::subtype::find_super_keeping_raw(db, ret, *expected_class)?,
+                Ty::Class(..) => {
+                    crate::subtype::find_super_keeping_raw(db, self.platform, ret, *expected_class)?
+                }
                 _ => return None,
             };
             for (arg, expected_arg) in lifted.type_args().iter().zip(expected_args.iter()) {
@@ -2850,7 +2946,9 @@ impl InferCtx<'_> {
             }
             let lifted = match &ret {
                 Ty::Class(class, _) if class == expected_class => Some(ret.clone()),
-                Ty::Class(..) => crate::subtype::find_super_keeping_raw(db, &ret, *expected_class),
+                Ty::Class(..) => {
+                    crate::subtype::find_super_keeping_raw(db, self.platform, &ret, *expected_class)
+                }
                 _ => None,
             };
             let Some(lifted) = lifted else {
@@ -2921,7 +3019,7 @@ impl InferCtx<'_> {
             let simple_mismatch = matches!(formal, Ty::TypeParam(_))
                 && self.is_simple_ty(&actual)
                 && self.is_simple_ty(&required)
-                && !crate::subtype::is_assignable(db, &actual, &required);
+                && !crate::subtype::is_assignable(db, self.platform, &actual, &required);
             // 参数化类型的实参（`List<List<String>> x = List.of(ints);`）或形参
             // （`Optional<List<String>> o = maybe.map(wrap);`）：实参的类型要完全确定，
             // 形参类型里按接收者代换的部分也要可靠
@@ -2941,7 +3039,7 @@ impl InferCtx<'_> {
             let found = match formal {
                 Ty::TypeParam(param) => {
                     let mut with_actual = Subst::empty();
-                    with_actual.insert(param, actual.boxed(db));
+                    with_actual.insert(param, actual.boxed(db, self.platform));
                     ret.subst(&with_actual)
                 }
                 _ => ret.clone(),
@@ -3083,7 +3181,7 @@ impl InferCtx<'_> {
             |class: ClassId| class_header(db, class).is_some_and(|data| data.is_interface());
         let (a_iface, b_iface) = (is_interface(*a_class), is_interface(*b_class));
         if !a_iface && !b_iface {
-            return !is_subtype(db, a, b) && !is_subtype(db, b, a);
+            return !is_subtype(db, self.platform, a, b) && !is_subtype(db, self.platform, b, a);
         }
         let (class_ty, iface_ty) = if a_iface { (b, a) } else { (a, b) };
         let Ty::Class(class, _) = class_ty else {
@@ -3091,7 +3189,7 @@ impl InferCtx<'_> {
         };
         let is_final =
             class_header(db, *class).is_some_and(|data| data.flags.contains(Modifiers::FINAL));
-        is_final && !is_subtype(db, class_ty, iface_ty)
+        is_final && !is_subtype(db, self.platform, class_ty, iface_ty)
     }
 
     /// `outer.new Inner(..)` 里 `Inner` 的类型：自己的类型实参在前，外层类型的实参在后面
@@ -3126,7 +3224,7 @@ impl InferCtx<'_> {
                 owner: GenericOwner::Class(inner),
                 idx: idx as u32,
             };
-            args.push(Ty::TypeParam(id).erasure(self.db));
+            args.push(Ty::TypeParam(id).erasure(self.db, self.platform));
         }
         args.extend(outer_args.iter().cloned());
         Ty::Class(inner, args.into())
@@ -3197,7 +3295,7 @@ impl InferCtx<'_> {
         } else {
             class_ty.clone()
         };
-        let subst = Subst::for_receiver(db, &generic);
+        let subst = Subst::for_receiver(db, self.platform, &generic);
         let candidates = if is_interface {
             Vec::new()
         } else {
@@ -3297,9 +3395,9 @@ impl InferCtx<'_> {
                 }
                 let ty = if standalone && expected.is_none() {
                     let constraining = constraining_args(Some(args.clone()));
-                    resolved.finish_standalone(db, &generic, &constraining)
+                    resolved.finish_standalone(db, self.platform, &generic, &constraining)
                 } else {
-                    resolved.finish_ty(db, &generic, expected)
+                    resolved.finish_ty(db, self.platform, &generic, expected)
                 };
                 self.record_constructor_subst(
                     args,
@@ -3349,7 +3447,7 @@ impl InferCtx<'_> {
         else {
             return;
         };
-        candidate.subst = Subst::for_receiver(self.db, ty);
+        candidate.subst = Subst::for_receiver(self.db, self.platform, ty);
         candidate.subst.extend(bindings);
     }
 
@@ -3399,10 +3497,26 @@ impl InferCtx<'_> {
         // 否则按全部候选决议，结果和以前一样。下面判断"选择是否确定"仍看全部候选。
         let mut resolved = accessible_ctors
             .and_then(|accessible| {
-                resolve_call(db, &accessible, &args, explicit_type_args, extra_owners)
+                resolve_call(
+                    db,
+                    self.platform,
+                    &accessible,
+                    &args,
+                    explicit_type_args,
+                    extra_owners,
+                )
             })
             .filter(|call| call.applicable && call.ambiguous.is_none())
-            .or_else(|| resolve_call(db, &candidates, &args, explicit_type_args, extra_owners));
+            .or_else(|| {
+                resolve_call(
+                    db,
+                    self.platform,
+                    &candidates,
+                    &args,
+                    explicit_type_args,
+                    extra_owners,
+                )
+            });
 
         // 形参类型完全确定的非泛型调用：嵌套的泛型调用 / 菱形构造也是多态表达式，按形参类型
         // 重新推断一遍（`take(List.of(new Box<>(1)))`），否则会用不带目标类型推出来的结果
@@ -3436,7 +3550,7 @@ impl InferCtx<'_> {
                         Arg::Ty(first)
                             if !first.contains_unknown()
                                 && !crate::subtype::involves_raw(db, first)
-                                && is_subtype(db, first, &formal)
+                                && is_subtype(db, self.platform, first, &formal)
                     ) {
                         continue;
                     }
@@ -3457,8 +3571,14 @@ impl InferCtx<'_> {
                 }
                 if changed {
                     args = refined;
-                    resolved =
-                        resolve_call(db, &candidates, &args, explicit_type_args, extra_owners);
+                    resolved = resolve_call(
+                        db,
+                        self.platform,
+                        &candidates,
+                        &args,
+                        explicit_type_args,
+                        extra_owners,
+                    );
                 }
             }
         }
@@ -3492,8 +3612,10 @@ impl InferCtx<'_> {
                     let ast::Expr::LambdaExpr(lambda) = arg else {
                         return true;
                     };
-                    let Some(functional) =
-                        sig.params.get(idx).and_then(|p| functional_method(db, p))
+                    let Some(functional) = sig
+                        .params
+                        .get(idx)
+                        .and_then(|p| functional_method(db, self.platform, p))
                     else {
                         return false;
                     };
@@ -3571,7 +3693,12 @@ impl InferCtx<'_> {
             .map(|idx| {
                 candidates.iter().any(|candidate| {
                     Some(candidate.id) != chosen_id
-                        && functional_method(db, &candidate_param_ty(db, candidate, idx)).is_some()
+                        && functional_method(
+                            db,
+                            self.platform,
+                            &candidate_param_ty(db, candidate, idx),
+                        )
+                        .is_some()
                 })
             })
             .collect();
@@ -3636,7 +3763,7 @@ impl InferCtx<'_> {
                     !bound.contains_unknown()
                         && !call.inference.approximate.contains(param)
                         && !call.inference.from_raw.contains(param)
-                        && is_subtype(db, bound, target_ty)
+                        && is_subtype(db, self.platform, bound, target_ty)
                 }),
                 _ => false,
             };
@@ -3661,7 +3788,13 @@ impl InferCtx<'_> {
         for (idx, arg) in arg_exprs.iter().enumerate() {
             // 结果类型只是某个类型参数的下界（`set(Person::getName, 2)` 的 `V`）
             let lower_bounded = if functional[idx] {
-                call.lower_bounded_return(db, idx, &functional, !explicit_type_args.is_empty())
+                call.lower_bounded_return(
+                    db,
+                    self.platform,
+                    idx,
+                    &functional,
+                    !explicit_type_args.is_empty(),
+                )
             } else {
                 None
             };
@@ -3717,7 +3850,7 @@ impl InferCtx<'_> {
                                     // 不能拿来绑定这次调用的类型参数
                                     for (input, param) in inputs.iter().zip(chosen_params.iter()) {
                                         if !mentions_type_param(param) {
-                                            call.inference.unify(db, input, param);
+                                            call.inference.unify(db, self.platform, input, param);
                                         }
                                     }
                                 }
@@ -3732,9 +3865,11 @@ impl InferCtx<'_> {
                 // 函数体的结果类型反过来约束方法的类型参数（`map(x -> x.length())` 推出 R）
                 if !matches!(produced_ty, Ty::Void | Ty::Unknown) {
                     if let Some(param) = lower_bounded {
-                        call.inference.add_lower_bound(db, param, &produced_ty);
+                        call.inference
+                            .add_lower_bound(db, self.platform, param, &produced_ty);
                     } else if let Some((_, functional_ret)) = self.functional_sig(&target) {
-                        call.inference.unify(db, &functional_ret, &produced_ty);
+                        call.inference
+                            .unify(db, self.platform, &functional_ret, &produced_ty);
                     }
                 }
                 if functional[idx] && explicit_type_args.is_empty() {
@@ -3743,7 +3878,7 @@ impl InferCtx<'_> {
                 if lower_bounded.is_some() {
                     target = call.param_ty(idx);
                 }
-                let arg_ty = call.finish_ty(db, &target, None);
+                let arg_ty = call.finish_ty(db, self.platform, &target, None);
                 self.record_arg_ty(arg, arg_ty);
             }
         }
@@ -3784,19 +3919,20 @@ impl InferCtx<'_> {
                         call.inference.bindings.set(param, produced);
                     }
                     Some((_, functional_ret)) => {
-                        call.inference.unify(db, &functional_ret, &produced)
+                        call.inference
+                            .unify(db, self.platform, &functional_ret, &produced)
                     }
                     None => {}
                 }
                 let target = call.param_ty(idx);
-                let arg_ty = call.finish_ty(db, &target, None);
+                let arg_ty = call.finish_ty(db, self.platform, &target, None);
                 self.result
                     .expr_types
                     .insert(arg.syntax().text_range(), arg_ty);
             }
         }
         // 目标类型、lambda 的结果都没定下来的类型参数，按 `? super T` 的上界取
-        call.inference.resolve_upper_bounds(db);
+        call.inference.resolve_upper_bounds(db, self.platform);
         // lambda 的返回值等可能在选定方法之后才确定类型参数，抛出类型按最终的代换更新
         if call.applicable && call.ambiguous.is_none() {
             if let Some(info) = self.result.calls.get_mut(&arg_list.syntax().text_range()) {
@@ -3881,10 +4017,13 @@ impl InferCtx<'_> {
     #[inline(never)]
     fn bound_thrown_by_functional_arg(&self, call: &mut Call, idx: usize, arg: &ast::Expr) {
         let db = self.db;
-        let Some(functional) = functional_method(db, &call.formal_param_ty(idx)) else {
+        let Some(functional) = functional_method(db, self.platform, &call.formal_param_ty(idx))
+        else {
             return;
         };
-        let subst = functional.subst.map_types(|ty| ty.wildcard_bound(db));
+        let subst = functional
+            .subst
+            .map_types(|ty| ty.wildcard_bound(db, self.platform));
         let params: Vec<TypeParamId> = method_sig(db, functional.id)
             .throws
             .iter()
@@ -3918,7 +4057,7 @@ impl InferCtx<'_> {
                     Some(Resolution::Method(method)) => {
                         let unchecked: Vec<Ty> = ["java/lang/RuntimeException", "java/lang/Error"]
                             .into_iter()
-                            .filter_map(|name| lookup_class(db, name))
+                            .filter_map(|name| lookup_class(db, self.platform, name))
                             .map(Ty::class)
                             .collect();
                         let throws = &method_sig(db, *method).throws;
@@ -3933,7 +4072,9 @@ impl InferCtx<'_> {
                                 throws
                                     .iter()
                                     .filter(|ty| {
-                                        !unchecked.iter().any(|sup| is_subtype(db, ty, sup))
+                                        !unchecked
+                                            .iter()
+                                            .any(|sup| is_subtype(db, self.platform, ty, sup))
                                     })
                                     .cloned()
                                     .collect()
@@ -3961,7 +4102,7 @@ impl InferCtx<'_> {
             match &thrown {
                 Some(thrown) => {
                     for ty in thrown {
-                        call.inference.add_lower_bound(db, param, ty);
+                        call.inference.add_lower_bound(db, self.platform, param, ty);
                     }
                 }
                 None => {
@@ -4006,7 +4147,7 @@ impl InferCtx<'_> {
             if let Some(bound) = call.inference.bindings.get(param) {
                 // 绑定成函数式接口（或还说不准的类型）才能接收 lambda；具体又不是函数式
                 // 接口时 javac 同样推断失败（`Object o = id(() -> {})`）
-                if functional_method(db, bound).is_some()
+                if functional_method(db, self.platform, bound).is_some()
                     || matches!(bound, Ty::Intersection(_))
                     || bound.contains_unknown()
                     || mentions_type_param(bound)
@@ -4036,9 +4177,9 @@ impl InferCtx<'_> {
                 // 上界不是函数式接口时 javac 仍然报错（`List<? extends Number> = List.of(() -> {})`）。
                 let ret = call.sig.ret.subst(&call.receiver_subst);
                 let mut probe = call.inference.clone();
-                probe.unify_with_expected(db, &ret, expected);
+                probe.unify_with_expected(db, self.platform, &ret, expected);
                 if probe.bindings.get(param).is_some_and(|bound| {
-                    functional_method(db, bound).is_some()
+                    functional_method(db, self.platform, bound).is_some()
                         || bound.contains_unknown()
                         || mentions_type_param(bound)
                 }) {
@@ -4055,7 +4196,7 @@ impl InferCtx<'_> {
                 bound.contains_unknown()
                     || matches!(bound, Ty::Intersection(_))
                     || mentions_type_param(bound)
-                    || functional_method(db, bound).is_some()
+                    || functional_method(db, self.platform, bound).is_some()
             }) {
                 continue;
             }
@@ -4118,7 +4259,7 @@ impl InferCtx<'_> {
             if with_lambda && self.retarget_depth >= MAX_LAMBDA_RETARGET_DEPTH {
                 continue;
             }
-            let target = call.finish_ty(db, &call.param_ty(idx), None);
+            let target = call.finish_ty(db, self.platform, &call.param_ty(idx), None);
             if target.is_unknown() {
                 continue;
             }
@@ -4128,7 +4269,7 @@ impl InferCtx<'_> {
             self.retarget_depth -= u32::from(with_lambda);
             self.result.diagnostics.truncate(n_diagnostics);
             if !refined.is_unknown() {
-                call.refine_arg(db, idx, &refined);
+                call.refine_arg(db, self.platform, idx, &refined);
                 arg_tys[idx] = Some(refined);
             }
         }
@@ -4166,7 +4307,7 @@ impl InferCtx<'_> {
             }
             // 目标类型下的实参检查会报出真正 incompatible 的菱形（负例）；
             // 这里只在结果吻合时更新类型，不吻合的交给目标类型检查去报错。
-            if !crate::subtype::is_assignable(db, &refined, &formal) {
+            if !crate::subtype::is_assignable(db, self.platform, &refined, &formal) {
                 continue;
             }
             self.record_arg_ty(arg, refined.clone());
@@ -4205,12 +4346,12 @@ impl InferCtx<'_> {
         let mut probe = Inference::new(owners.clone());
         if owners.iter().any(|owner| formal.mentions_params_of(*owner)) {
             let ret = call.sig.ret.subst(&call.receiver_subst);
-            probe.unify_with_expected(db, &ret, expected?);
+            probe.unify_with_expected(db, self.platform, &ret, expected?);
         }
         let target = formal.subst(&probe.bindings);
         if target.contains_unknown()
             || owners.iter().any(|owner| target.mentions_params_of(*owner))
-            || is_subtype(db, first, &target)
+            || is_subtype(db, self.platform, first, &target)
             || !self.poly_call_adapts(arg, first, &target, 0)
         {
             return None;
@@ -4235,7 +4376,7 @@ impl InferCtx<'_> {
     /// 目标那一位（装箱之后是子类型，或者本身又是能这样调整的泛型调用）。拿不准时返回 `false`。
     fn poly_call_adapts(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> bool {
         let db = self.db;
-        if is_subtype(db, &ty.boxed(db), target) {
+        if is_subtype(db, self.platform, &ty.boxed(db, self.platform), target) {
             return true;
         }
         if depth >= MAX_POLY_ADAPT_DEPTH {
@@ -4258,8 +4399,8 @@ impl InferCtx<'_> {
             return false;
         };
         let (Some(Ty::Class(_, actual)), Some(Ty::Class(_, formal))) = (
-            crate::subtype::find_super(db, ty, *target_class),
-            crate::subtype::find_super(db, &sig.ret, *target_class),
+            crate::subtype::find_super(db, self.platform, ty, *target_class),
+            crate::subtype::find_super(db, self.platform, &sig.ret, *target_class),
         ) else {
             return false;
         };
@@ -4271,7 +4412,7 @@ impl InferCtx<'_> {
         for ((actual, formal), wanted) in actual.iter().zip(formal.iter()).zip(target_args.iter()) {
             let wanted = match wanted {
                 Ty::Wildcard(Wildcard::Extends(bound)) => {
-                    if is_subtype(db, actual, bound) {
+                    if is_subtype(db, self.platform, actual, bound) {
                         continue;
                     }
                     &**bound
@@ -4289,7 +4430,8 @@ impl InferCtx<'_> {
             }
             let param = *param;
             let within_bounds = type_param_bounds(db, param).iter().all(|bound| {
-                !bound.mentions_params_where(&|_| true) && is_subtype(db, wanted, bound)
+                !bound.mentions_params_where(&|_| true)
+                    && is_subtype(db, self.platform, wanted, bound)
             });
             if !within_bounds {
                 return false;
@@ -4366,7 +4508,7 @@ impl InferCtx<'_> {
                     .subst(&probe.bindings);
                 // `?`、`? extends X` 只给出上界，形参类型应当由别的实参确定
                 // （`Collector<T, ?, R>` 里的 `?` 不能把累加器类型定成 `Object`）
-                probe.unify_with_expected(db, &ret, &lower_bounds_only(expected));
+                probe.unify_with_expected(db, self.platform, &ret, &lower_bounds_only(expected));
                 for param in inputs {
                     let Some(ty) = probe
                         .bindings
@@ -4414,7 +4556,7 @@ impl InferCtx<'_> {
                     }
                     for (formal, declared) in params.iter().zip(declared) {
                         if let Some(declared) = declared.filter(|t| !t.contains_unknown()) {
-                            call.inference.unify(db, formal, &declared);
+                            call.inference.unify(db, self.platform, formal, &declared);
                         }
                     }
                 }
@@ -4454,7 +4596,12 @@ impl InferCtx<'_> {
                     .iter()
                     .any(|owner| bound.mentions_params_of(*owner))
                 && !crate::subtype::involves_raw(db, &bound)
-                && is_subtype(db, &bound.erasure(db), &raw.erasure(db));
+                && is_subtype(
+                    db,
+                    self.platform,
+                    &bound.erasure(db, self.platform),
+                    &raw.erasure(db, self.platform),
+                );
             usable.then_some(bound)
         })
     }
@@ -4494,7 +4641,7 @@ impl InferCtx<'_> {
             return None;
         }
         let name = method_ref.name_ref()?.text();
-        let candidates = lookup_methods(db, &receiver, &name);
+        let candidates = lookup_methods(db, self.platform, &receiver, &name);
         let [candidate] = candidates.as_slice() else {
             return None;
         };
@@ -4556,7 +4703,7 @@ impl InferCtx<'_> {
         let generic = this_ty(db, *class);
         let mut inference = crate::method_resolution::Inference::new(vec![class_owner]);
         if let Some(wanted) = &wanted {
-            inference.unify_with_expected(db, &generic, wanted);
+            inference.unify_with_expected(db, self.platform, &generic, wanted);
         }
         // 函数类型的形参也约束类的类型参数：`apply(Box::new, "x")` 里 `Function<String, B>`
         // 收 `Box(T v)` 得出 `T := String`。返回类型还是没定的 `B` 时，只看它推不出来
@@ -4570,7 +4717,7 @@ impl InferCtx<'_> {
                 if inputs.len() == params.len() {
                     for (param, input) in params.iter().zip(&inputs) {
                         if !input.contains_unknown() && !mentions_type_param(input) {
-                            inference.unify(db, param, input);
+                            inference.unify(db, self.platform, param, input);
                         }
                     }
                 }
@@ -4620,7 +4767,7 @@ impl InferCtx<'_> {
             .collect();
         let violates_bounds = sigs.iter().all(|(candidate, sig)| {
             (!sig.varargs && sig.params.len() != args.len())
-                || certainly_violates_bounds(db, candidate, &bound_args)
+                || certainly_violates_bounds(db, self.platform, candidate, &bound_args)
         });
         if violates_bounds {
             return true;
@@ -4854,7 +5001,7 @@ impl InferCtx<'_> {
                     && !arg.contains_unknown()
                     && self.capture_upper_is_certain(upper)
                 {
-                    return !crate::subtype::is_assignable(db, arg, param);
+                    return !crate::subtype::is_assignable(db, self.platform, arg, param);
                 }
                 return false;
             }
@@ -4870,7 +5017,7 @@ impl InferCtx<'_> {
                 Ty::Class(class, _) if self.hierarchy_is_reliable(*class) => Ty::class(*class),
                 _ => return false,
             };
-            !crate::subtype::is_assignable(db, &arg, &param)
+            !crate::subtype::is_assignable(db, self.platform, &arg, &param)
         };
         (0..args.len()).any(|idx| match &args[idx] {
             Arg::Lambda {
@@ -4918,7 +5065,7 @@ impl InferCtx<'_> {
         if !self.hierarchy_is_reliable(class) {
             return false;
         }
-        let Some(method) = functional_method(db, formal) else {
+        let Some(method) = functional_method(db, self.platform, formal) else {
             // 不是函数式接口：lambda 不能转换给它
             return true;
         };
@@ -4930,7 +5077,9 @@ impl InferCtx<'_> {
         if sig.params.len() != arity {
             return true;
         }
-        let subst = method.subst.map_types(|ty| ty.wildcard_bound(db));
+        let subst = method
+            .subst
+            .map_types(|ty| ty.wildcard_bound(db, self.platform));
         let expected = sig.ret.subst(&subst);
         if expected == Ty::Void {
             return !void_compatible;
@@ -4940,7 +5089,7 @@ impl InferCtx<'_> {
         }
         match ret {
             Some(ret) if !expected.contains_unknown() && !mentions_type_param(&expected) => {
-                !crate::subtype::is_assignable(db, ret, &expected)
+                !crate::subtype::is_assignable(db, self.platform, ret, &expected)
             }
             _ => false,
         }
@@ -5008,7 +5157,15 @@ impl InferCtx<'_> {
             if formal.contains_unknown() || formal.mentions_params_where(&|p| p.owner != owner) {
                 continue;
             }
-            collect_constraints(db, owner, &formal, arg, Bound::Lower, &mut constraints);
+            collect_constraints(
+                db,
+                self.platform,
+                owner,
+                &formal,
+                arg,
+                Bound::Lower,
+                &mut constraints,
+            );
         }
         if constraints.is_empty() {
             return false;
@@ -5244,7 +5401,8 @@ impl InferCtx<'_> {
                     // 数组参与的引用类型比较（`Integer == int[]`）：按 JLS 15.21.3 的可转换性判断
                     (Ty::Array(..), _) | (_, Ty::Array(..)) => self.eq_ref_comparable(lhs, rhs),
                     _ if is_concrete_class(lhs) && is_concrete_class(rhs) => {
-                        is_subtype(db, lhs, rhs) || is_subtype(db, rhs, lhs)
+                        is_subtype(db, self.platform, lhs, rhs)
+                            || is_subtype(db, self.platform, rhs, lhs)
                     }
                     _ => true,
                 }
@@ -5268,7 +5426,7 @@ impl InferCtx<'_> {
             // 数组和类/接口：复用 is_subtype，它对数组 -> Object / Cloneable /
             // Serializable 返回 true，其它类/接口都不行；反方向永远不成立
             (Ty::Array(..), Ty::Class(..)) | (Ty::Class(..), Ty::Array(..)) => {
-                is_subtype(db, a, b) || is_subtype(db, b, a)
+                is_subtype(db, self.platform, a, b) || is_subtype(db, self.platform, b, a)
             }
             _ => true,
         }
@@ -5344,7 +5502,7 @@ impl InferCtx<'_> {
             let result = self.binary_result(Some(binary), lhs, rhs);
             if !result.is_unknown()
                 && !result.contains_unknown()
-                && !crate::subtype::is_assignable(db, &result, lhs)
+                && !crate::subtype::is_assignable(db, self.platform, &result, lhs)
             {
                 self.diagnostic(
                     expr.rhs()
@@ -5443,7 +5601,9 @@ impl InferCtx<'_> {
         let Ty::Class(param_class, param_args) = param else {
             return true;
         };
-        let Some(Ty::Class(_, lifted)) = crate::subtype::find_super(db, arg, *param_class) else {
+        let Some(Ty::Class(_, lifted)) =
+            crate::subtype::find_super(db, self.platform, arg, *param_class)
+        else {
             return true;
         };
         lifted.len() == param_args.len()
@@ -5457,7 +5617,7 @@ impl InferCtx<'_> {
                     && !bound.contains_unknown()
                     && !mentions_type_param(a)
                     && !mentions_type_param(bound)
-                    && !is_subtype(db, a, bound)
+                    && !is_subtype(db, self.platform, a, bound)
             })
     }
 
@@ -5651,8 +5811,9 @@ impl InferCtx<'_> {
             return false;
         }
         // 成员类型用的代换先做捕获转换：通配符实参不再原样代换，声明上界已经并进捕获变量
-        let captured = crate::ty::Subst::capture_receiver(self.db, receiver);
-        let Some(found) = crate::subtype::find_super_keeping_raw(self.db, &captured, declaring)
+        let captured = crate::ty::Subst::capture_receiver(self.db, self.platform, receiver);
+        let Some(found) =
+            crate::subtype::find_super_keeping_raw(self.db, self.platform, &captured, declaring)
         else {
             return false;
         };
@@ -5705,7 +5866,13 @@ impl InferCtx<'_> {
             return true;
         }
         for frame in self.frames.iter().rev() {
-            if crate::subtype::find_super_keeping_raw(self.db, &frame.this_ty, declaring).is_some()
+            if crate::subtype::find_super_keeping_raw(
+                self.db,
+                self.platform,
+                &frame.this_ty,
+                declaring,
+            )
+            .is_some()
             {
                 return !frame.anonymous && self.member_subst_certain(&frame.this_ty, declaring);
             }
@@ -5713,7 +5880,9 @@ impl InferCtx<'_> {
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
             let this = this_ty(self.db, class);
-            if crate::subtype::find_super_keeping_raw(self.db, &this, declaring).is_some() {
+            if crate::subtype::find_super_keeping_raw(self.db, self.platform, &this, declaring)
+                .is_some()
+            {
                 return self.member_subst_certain(&this, declaring);
             }
             outer = self.outer_class(class);
@@ -5824,9 +5993,9 @@ impl InferCtx<'_> {
         let Some(data) = class_header(db, *current) else {
             return Ty::Unknown;
         };
-        let subst = Subst::for_class(db, *current, args);
+        let subst = Subst::for_class(db, self.platform, *current, args);
         if data.superclass.is_none() {
-            return Ty::object(db);
+            return Ty::object(db, self.platform);
         }
         let is_superclass = |ty: &Ty| {
             ty.as_class()
@@ -5875,7 +6044,7 @@ impl InferCtx<'_> {
             // default 方法误报成 UnresolvedMethod（#648）。
             if matches!(self.this_ty(), Ty::Class(current, _) if current == class) {
                 let super_ty = self.qualified_super_ty(class);
-                if super_ty == Ty::object(db) || super_ty == Ty::Unknown {
+                if super_ty == Ty::object(db, self.platform) || super_ty == Ty::Unknown {
                     return Some(false);
                 }
             }
@@ -5964,7 +6133,9 @@ impl InferCtx<'_> {
         let Ty::Class(sup_class, sup_args) = sup else {
             return false;
         };
-        let Some(Ty::Class(_, projected)) = crate::subtype::find_super(db, sub, *sup_class) else {
+        let Some(Ty::Class(_, projected)) =
+            crate::subtype::find_super(db, self.platform, sub, *sup_class)
+        else {
             return false;
         };
         fn concrete(ty: &Ty) -> bool {
@@ -5977,7 +6148,9 @@ impl InferCtx<'_> {
         }
         projected.len() == sup_args.len()
             && projected.iter().zip(sup_args.iter()).any(|(x, y)| {
-                concrete(x) && concrete(y) && !(is_subtype(db, x, y) && is_subtype(db, y, x))
+                concrete(x)
+                    && concrete(y)
+                    && !(is_subtype(db, self.platform, x, y) && is_subtype(db, self.platform, y, x))
             })
     }
 
@@ -6017,7 +6190,7 @@ impl InferCtx<'_> {
             let Some(data) = class_header(db, sub) else {
                 return false;
             };
-            if is_subtype(db, &Ty::class(sub), &Ty::class(target)) {
+            if is_subtype(db, self.platform, &Ty::class(sub), &Ty::class(target)) {
                 return false;
             }
             if data.is_interface() {
@@ -6065,14 +6238,24 @@ impl InferCtx<'_> {
             (Ty::Primitive(_), Ty::Array(_)) | (Ty::Array(_), Ty::Primitive(_)) => true,
             // 装箱后拓宽：`(Object) 1`、`(Number) 1`
             (Ty::Primitive(_), Ty::Class(..)) => match self.reliable_class(to) {
-                Some(class) => !is_subtype(db, &from.boxed(db), &Ty::class(class)),
+                Some(class) => !is_subtype(
+                    db,
+                    self.platform,
+                    &from.boxed(db, self.platform),
+                    &Ty::class(class),
+                ),
                 None => false,
             },
             // 拆箱后拓宽（`(long) integer`），或者先收窄到包装类再拆箱（`(int) object`）
             (Ty::Class(..), Ty::Primitive(target)) => match self.reliable_class(from) {
                 Some(class) => match from.unboxed(db) {
                     Some(unboxed) => !crate::subtype::primitive_widens(unboxed, *target),
-                    None => !is_subtype(db, &to.boxed(db), &Ty::class(class)),
+                    None => !is_subtype(
+                        db,
+                        self.platform,
+                        &to.boxed(db, self.platform),
+                        &Ty::class(class),
+                    ),
                 },
                 None => false,
             },
@@ -6119,8 +6302,8 @@ impl InferCtx<'_> {
                     return false;
                 }
                 let (raw_a, raw_b) = (Ty::class(*a), Ty::class(*b));
-                let a_below_b = is_subtype(db, &raw_a, &raw_b);
-                if a_below_b || is_subtype(db, &raw_b, &raw_a) {
+                let a_below_b = is_subtype(db, self.platform, &raw_a, &raw_b);
+                if a_below_b || is_subtype(db, self.platform, &raw_b, &raw_a) {
                     // 原始类型相关时类型实参仍可能确定不兼容（`List<Integer>` 和
                     // `ArrayList<String>`）。两边都没有类型变量、继承链上也没有原始类型
                     // （那只是未经检查的转换）时才下结论。
@@ -6162,7 +6345,7 @@ impl InferCtx<'_> {
     fn type_param_bounds_or_object(&self, param: hir_def::TypeParamId) -> Vec<Ty> {
         let bounds = crate::lower::type_param_bounds(self.db, param);
         if bounds.is_empty() {
-            vec![Ty::object(self.db)]
+            vec![Ty::object(self.db, self.platform)]
         } else {
             bounds.to_vec()
         }
@@ -6269,7 +6452,7 @@ impl InferCtx<'_> {
     fn check_instanceof_reifiable(&mut self, range: TextRange, from: &Ty, tested: &Ty) {
         if self.suppress_unresolved
             || self.is_reifiable(tested)
-            || is_subtype(self.db, from, tested)
+            || is_subtype(self.db, self.platform, from, tested)
             || self.cast_is_impossible(from, tested)
             || !self.cast_needs_unchecked(from, tested)
         {
@@ -6301,7 +6484,9 @@ impl InferCtx<'_> {
         if from_args.is_empty() {
             return true;
         }
-        let Some(lifted) = crate::subtype::find_super_keeping_raw(db, to, *from_class) else {
+        let Some(lifted) =
+            crate::subtype::find_super_keeping_raw(db, self.platform, to, *from_class)
+        else {
             return true;
         };
         let lifted_args = lifted.type_args();
@@ -6311,34 +6496,39 @@ impl InferCtx<'_> {
         // 一对类型实参可以安全比较：具体的类 / 数组 / 基本类型互相是对方的子类型，或者
         // 是同一个当前作用域里的类型变量（`List<T>` 到 `ArrayList<T>`）。不同的类型变量
         // 不能互换。
-        fn same_argument(db: &dyn Db, target: &Ty, source: &Ty) -> bool {
+        fn same_argument(
+            db: &dyn Db,
+            platform: hir_def::Platform,
+            target: &Ty,
+            source: &Ty,
+        ) -> bool {
             match (target, source) {
                 (Ty::TypeParam(a), Ty::TypeParam(b)) => a == b,
-                (Ty::Array(a), Ty::Array(b)) => same_argument(db, a, b),
+                (Ty::Array(a), Ty::Array(b)) => same_argument(db, platform, a, b),
                 (Ty::Class(_, target_args), Ty::Class(_, source_args))
                     if target_args.len() == source_args.len() =>
                 {
                     target_args
                         .iter()
                         .zip(source_args.iter())
-                        .all(|(target, source)| same_argument(db, target, source))
-                        && is_subtype(db, target, source)
-                        && is_subtype(db, source, target)
+                        .all(|(target, source)| same_argument(db, platform, target, source))
+                        && is_subtype(db, platform, target, source)
+                        && is_subtype(db, platform, source, target)
                 }
                 _ => {
                     let concrete =
                         |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_));
                     concrete(target)
                         && concrete(source)
-                        && is_subtype(db, target, source)
-                        && is_subtype(db, source, target)
+                        && is_subtype(db, platform, target, source)
+                        && is_subtype(db, platform, source, target)
                 }
             }
         }
         !lifted_args
             .iter()
             .zip(from_args.iter())
-            .all(|(target, source)| same_argument(db, target, source))
+            .all(|(target, source)| same_argument(db, self.platform, target, source))
     }
 
     /// 可具体化的类型（JLS §4.7）：运行时能完整检查的类型。类型未知时按可具体化处理。
@@ -6408,21 +6598,21 @@ impl InferCtx<'_> {
         }
         let unchecked = match from {
             // 类型变量：上界已经能证明是目标的子类型时是检查过的（`T extends Box<String>`）
-            Ty::TypeParam(_) => !is_subtype(db, from, to),
+            Ty::TypeParam(_) => !is_subtype(db, self.platform, from, to),
             Ty::Class(from_class, from_args) => {
                 if !self.hierarchy_is_reliable(*from_class) {
                     return;
                 }
-                if is_subtype(db, from, to) {
+                if is_subtype(db, self.platform, from, to) {
                     // 继承链上经过原始类型时，类型实参是擦除后的，运行时检查不了
                     crate::subtype::involves_raw(db, from)
                 } else if from_class.binary_name(db) == "java/lang/Object" {
                     true
-                } else if is_subtype(db, to, from) {
+                } else if is_subtype(db, self.platform, to, from) {
                     // 向下转换：把目标类型投影到源类型的类上，比较投影后的类型实参。
                     // 源类型的实参是通配符、或者和目标实参不同时是未经检查的
                     let Some(Ty::Class(_, projected)) =
-                        crate::subtype::find_super_keeping_raw(db, to, *from_class)
+                        crate::subtype::find_super_keeping_raw(db, self.platform, to, *from_class)
                     else {
                         return;
                     };
@@ -6432,7 +6622,7 @@ impl InferCtx<'_> {
                     !from_args
                         .iter()
                         .zip(projected.iter())
-                        .all(|(source, target)| cast_arg_checked(db, source, target))
+                        .all(|(source, target)| cast_arg_checked(db, self.platform, source, target))
                 } else {
                     // 两个类不相干但转换可能（接口和类）：目标带具体类型实参，检查不了
                     true
@@ -6479,8 +6669,10 @@ impl InferCtx<'_> {
     /// 函数式接口类型的抽象方法签名：(形参类型, 返回类型)。通配符实参取其界。
     fn functional_sig(&self, target: &Ty) -> Option<(Vec<Ty>, Ty)> {
         let db = self.db;
-        let method = functional_method(db, target)?;
-        let subst = method.subst.map_types(|ty| ty.wildcard_bound(db));
+        let method = functional_method(db, self.platform, target)?;
+        let subst = method
+            .subst
+            .map_types(|ty| ty.wildcard_bound(db, self.platform));
         let sig = method_sig(db, method.id);
         Some((
             sig.params.iter().map(|p| p.subst(&subst)).collect(),
@@ -6521,10 +6713,10 @@ impl InferCtx<'_> {
         else {
             return;
         };
-        let Some(method) = functional_method(db, target) else {
+        let Some(method) = functional_method(db, self.platform, target) else {
             // 唯一抽象方法是泛型方法：不是合法的函数式接口描述符
             if !target.contains_unknown() {
-                if let Some(generic) = generic_functional_method(db, target) {
+                if let Some(generic) = generic_functional_method(db, self.platform, target) {
                     let name = crate::lower::method_data(db, generic.id)
                         .map(|m| m.name.to_string())
                         .unwrap_or_default();
@@ -6591,7 +6783,7 @@ impl InferCtx<'_> {
                 if param.is_varargs() {
                     declared = Ty::array(declared);
                 }
-                let Some(fits) = lambda_param_fits(db, &declared, formal) else {
+                let Some(fits) = lambda_param_fits(db, self.platform, &declared, formal) else {
                     continue;
                 };
                 if !fits {
@@ -6801,7 +6993,7 @@ impl InferCtx<'_> {
             }
             constructors(db, *class, &Subst::empty())
         } else {
-            lookup_methods(db, &receiver, &method_ref.name_ref()?.text())
+            lookup_methods(db, self.platform, &receiver, &method_ref.name_ref()?.text())
         };
         let mut out = Vec::new();
         for candidate in &candidates {
@@ -6816,13 +7008,13 @@ impl InferCtx<'_> {
             if first_is_receiver {
                 params.push(receiver.clone());
             }
-            params.extend(candidate.param_tys(db));
+            params.extend(candidate.param_tys(db, self.platform));
             let ret = if constructor {
                 receiver.clone()
             } else if raw_receiver && sig.ret.mentions_params_of(GenericOwner::Class(*class)) {
                 Ty::Unknown
             } else {
-                candidate.ret_ty(db)
+                candidate.ret_ty(db, self.platform)
             };
             out.push((params, ret, sig.varargs, first_is_receiver));
         }
@@ -7039,7 +7231,7 @@ impl InferCtx<'_> {
             || !simple_target
             || foreign_nested
             || local(&receiver)
-            || crate::subtype::all_super_tys(db, &receiver)
+            || crate::subtype::all_super_tys(db, self.platform, &receiver)
                 .iter()
                 .any(local)
         {
@@ -7047,7 +7239,7 @@ impl InferCtx<'_> {
         }
         // 多版本 jar 换掉的类（另加的重载、泛型与否、函数类型的形参）这里只看得到基础版本
         let versioned = || {
-            crate::subtype::all_super_tys(db, &receiver)
+            crate::subtype::all_super_tys(db, self.platform, &receiver)
                 .into_iter()
                 .chain(target.cloned())
                 .any(|ty| matches!(ty, Ty::Class(c, _) if hir_def::has_versioned_copy(db, c)))
@@ -7077,7 +7269,7 @@ impl InferCtx<'_> {
             return;
         };
         let name = name_ref.text();
-        let candidates = lookup_methods(db, &receiver, &name);
+        let candidates = lookup_methods(db, self.platform, &receiver, &name);
         // 继承来的方法要看可见性、能否继承和覆盖关系，这里只认接收者类自己声明的
         if candidates.is_empty() || candidates.iter().any(|c| c.id.class != *class) {
             return;
@@ -7158,7 +7350,7 @@ impl InferCtx<'_> {
                 .last()
                 .is_some_and(|root| root.text().to_string().chars().any(ignorable))
                 || std::iter::once(receiver.clone())
-                    .chain(crate::subtype::all_super_tys(db, &receiver))
+                    .chain(crate::subtype::all_super_tys(db, self.platform, &receiver))
                     .any(|ty| match ty {
                         Ty::Class(c, _) => class_header(db, c).is_none_or(|d| {
                             d.methods.iter().any(|m| {
@@ -7258,9 +7450,14 @@ impl InferCtx<'_> {
                 if target_certain {
                     if let Some((params, fn_ret)) = &functional {
                         let index_ok = params.len() == 1
-                            && crate::subtype::is_assignable(db, &params[0], &Ty::INT);
+                            && crate::subtype::is_assignable(
+                                db,
+                                self.platform,
+                                &params[0],
+                                &Ty::INT,
+                            );
                         let result_ok = *fn_ret == Ty::Void
-                            || crate::subtype::is_assignable(db, &receiver, fn_ret);
+                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret);
                         if !index_ok {
                             self.diagnostic(
                                 range,
@@ -7339,7 +7536,7 @@ impl InferCtx<'_> {
                 let subst = if args.is_empty() {
                     Subst::empty()
                 } else {
-                    Subst::for_receiver(db, &receiver)
+                    Subst::for_receiver(db, self.platform, &receiver)
                 };
                 let candidates = constructors(db, *class, &subst);
                 // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
@@ -7361,6 +7558,7 @@ impl InferCtx<'_> {
                 };
                 let choice = method_ref_target(
                     db,
+                    self.platform,
                     &candidates,
                     fn_params.as_deref(),
                     &|_| false,
@@ -7391,7 +7589,7 @@ impl InferCtx<'_> {
                         );
                     } else if let Some((_, fn_ret)) = &functional {
                         let result_ok = *fn_ret == Ty::Void
-                            || crate::subtype::is_assignable(db, &receiver, fn_ret);
+                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret);
                         if !result_ok {
                             self.diagnostic(
                                 range,
@@ -7422,13 +7620,15 @@ impl InferCtx<'_> {
                     .as_ref()
                     .and_then(|params| params.first().cloned())
                     .filter(|first| !first.contains_unknown())
-                    .and_then(|first| crate::subtype::find_super_keeping_raw(db, &first, *class))
+                    .and_then(|first| {
+                        crate::subtype::find_super_keeping_raw(db, self.platform, &first, *class)
+                    })
                     .filter(|lifted| !lifted.type_args().is_empty())
                     .unwrap_or(receiver)
             }
             _ => receiver,
         };
-        let candidates = lookup_methods(db, &receiver, &name_ref.text());
+        let candidates = lookup_methods(db, self.platform, &receiver, &name_ref.text());
         if candidates.is_empty() {
             // 和调用一样，接收者的成员确定完整时才报找不到；同一个方法引用可能推断不止一遍
             let range = name_ref.syntax().text_range();
@@ -7510,7 +7710,7 @@ impl InferCtx<'_> {
         let takes_receiver =
             |candidate: &MethodCandidate| is_type && !method_flags(self, candidate.id).is_static();
         let raw_receiver = candidates.iter().any(|c| !is_type || takes_receiver(c))
-            && involves_raw_bound(db, &receiver, 0);
+            && involves_raw_bound(db, self.platform, &receiver, 0);
         let hides_varargs = candidates.iter().any(|c| {
             let sig = method_sig(db, c.id);
             !sig.varargs
@@ -7518,17 +7718,20 @@ impl InferCtx<'_> {
                 && crate::lower::class_supertypes(db, c.id.class)
                     .iter()
                     .any(|sup| {
-                        lookup_methods(db, sup, &name_ref.text()).iter().any(|m| {
-                            let hidden = method_sig(db, m.id);
-                            hidden.varargs
-                                && hidden.params.len() == sig.params.len()
-                                && !candidates.iter().any(|x| x.id == m.id)
-                        })
+                        lookup_methods(db, self.platform, sup, &name_ref.text())
+                            .iter()
+                            .any(|m| {
+                                let hidden = method_sig(db, m.id);
+                                hidden.varargs
+                                    && hidden.params.len() == sig.params.len()
+                                    && !candidates.iter().any(|x| x.id == m.id)
+                            })
                     })
         });
         let uncertain_members = raw_receiver || hides_varargs;
         let choice = method_ref_target(
             db,
+            self.platform,
             &candidates,
             fn_params.as_deref(),
             &takes_receiver,
@@ -7589,7 +7792,7 @@ impl InferCtx<'_> {
                 // 或者写出的类型实参让它不适用）：javac 报 invalid method reference。
                 let inapplicable = if explicit_type_args.is_empty() {
                     choice.inapplicable
-                } else if !involves_raw_bound(db, &receiver, 0)
+                } else if !involves_raw_bound(db, self.platform, &receiver, 0)
                     && method_sig(db, candidate.id).n_type_params as usize
                         == explicit_type_args.len()
                 {
@@ -7612,7 +7815,7 @@ impl InferCtx<'_> {
                     && !self.target_uncertain
                     && !self.in_inferred_argument(method_ref.syntax())
                     && !self.method_ref_already_reported(method_ref)
-                    && !method_ref_types_versioned(db, &receiver, target)
+                    && !method_ref_types_versioned(db, self.platform, &receiver, target)
                 {
                     self.diagnostic(
                         method_ref.syntax().text_range(),
@@ -7629,14 +7832,14 @@ impl InferCtx<'_> {
                     ps.iter()
                         .any(|p| p.contains_unknown() || mentions_type_param(p))
                 }) && {
-                    let first_ret = candidate.ret_ty(db);
+                    let first_ret = candidate.ret_ty(db, self.platform);
                     candidates.iter().any(|other| {
                         let arity_ok = fn_params.as_deref().is_none_or(|ps| {
                             method_sig(db, other.id).params.len()
                                 + usize::from(takes_receiver(other))
                                 == ps.len()
                         });
-                        arity_ok && other.ret_ty(db) != first_ret
+                        arity_ok && other.ret_ty(db, self.platform) != first_ret
                     })
                 };
                 self.result.resolutions.insert(
@@ -7694,17 +7897,17 @@ impl InferCtx<'_> {
                             }
                             for (idx, actual) in method_params.iter().enumerate() {
                                 if let Some(formal) = formals(expanded, idx) {
-                                    inference.unify(db, &formal, actual);
+                                    inference.unify(db, self.platform, &formal, actual);
                                 }
                             }
                         }
-                        inference.incorporate_bounds(db, &candidate.subst);
+                        inference.incorporate_bounds(db, self.platform, &candidate.subst);
                         let ret = sig.ret.subst(&candidate.subst);
-                        inference.unify(db, &ret, &fn_ret);
+                        inference.unify(db, self.platform, &ret, &fn_ret);
                     }
                     sig.ret.subst(&candidate.subst).subst(&inference.bindings)
                 } else {
-                    candidate.ret_ty(db)
+                    candidate.ret_ty(db, self.platform)
                 };
                 let ret = ret.erase_params_of(GenericOwner::Method(candidate.id));
                 if let Some(target) = target {
@@ -7758,7 +7961,7 @@ impl InferCtx<'_> {
             let Some(actual) = params.first() else {
                 return false;
             };
-            if !crate::subtype::is_assignable(self.db, actual, receiver) {
+            if !crate::subtype::is_assignable(self.db, self.platform, actual, receiver) {
                 return false;
             }
             first = 1;
@@ -7782,14 +7985,13 @@ impl InferCtx<'_> {
                 } else {
                     element.clone()
                 };
-                crate::subtype::is_assignable(self.db, &args[idx], &formal)
+                crate::subtype::is_assignable(self.db, self.platform, &args[idx], &formal)
             })
         } else {
             declared.len() == args.len()
-                && declared
-                    .iter()
-                    .zip(args)
-                    .all(|(formal, actual)| crate::subtype::is_assignable(self.db, actual, formal))
+                && declared.iter().zip(args).all(|(formal, actual)| {
+                    crate::subtype::is_assignable(self.db, self.platform, actual, formal)
+                })
         }
     }
 
@@ -7874,13 +8076,13 @@ impl InferCtx<'_> {
     /// 方法引用的返回类型确定不能赋给目标返回类型（已经确认过两边都不含未知类型）。
     fn method_ref_return_mismatch(&self, produced: &Ty, expected: &Ty) -> bool {
         use crate::subtype::{is_assignable, primitive_widens};
-        if is_assignable(self.db, produced, expected) {
+        if is_assignable(self.db, self.platform, produced, expected) {
             return false;
         }
         match (produced, expected) {
             // 装箱之后按子类型判断（`int` 给 `Integer` 是合法的，上面已经放行）
             (Ty::Primitive(_), _) => {
-                self.certainly_incompatible(&produced.boxed(self.db), expected)
+                self.certainly_incompatible(&produced.boxed(self.db, self.platform), expected)
             }
             // 拆箱之后拓宽不了：`long` 给 `int` 不行
             (Ty::Class(..), Ty::Primitive(target)) => {
@@ -7994,7 +8196,9 @@ impl InferCtx<'_> {
         use SyntaxKind::*;
         match op {
             Some(EQ_EQ | NEQ | LT | GT | LT_EQ | GT_EQ | AMP_AMP | PIPE_PIPE) => Ty::BOOLEAN,
-            Some(PLUS) if self.is_string(lhs) || self.is_string(rhs) => Ty::string(self.db),
+            Some(PLUS) if self.is_string(lhs) || self.is_string(rhs) => {
+                Ty::string(self.db, self.platform)
+            }
             Some(AMP | PIPE | CARET) => {
                 let is_bool = |ty: &Ty| ty.unboxed(self.db) == Some(PrimitiveType::Boolean);
                 if is_bool(lhs) && is_bool(rhs) {
@@ -8029,7 +8233,7 @@ impl InferCtx<'_> {
             // 另一个分支是 `null` 时结果就是那个推不出来的类型，不能当作 `null` 往下用
             (Ty::Unknown, Ty::Null) | (Ty::Null, Ty::Unknown) => Ty::Unknown,
             (Ty::Unknown, other) | (other, Ty::Unknown) => other.clone(),
-            (Ty::Null, other) | (other, Ty::Null) => other.boxed(db),
+            (Ty::Null, other) | (other, Ty::Null) => other.boxed(db, self.platform),
             _ => {
                 // 数值条件表达式（JLS §15.25）：两边都能拆箱成数值时，拆箱后类型相同取
                 // 这个类型（`byte` 和 `Byte` 得到 `byte`），否则二元数值提升
@@ -8048,7 +8252,7 @@ impl InferCtx<'_> {
                     }
                 }
                 // 其余是引用条件表达式：结果是两个类型的最小上界（JLS §4.10.4）
-                let (a, b) = (a.boxed(db), b.boxed(db));
+                let (a, b) = (a.boxed(db, self.platform), b.boxed(db, self.platform));
                 self.merge_reference_types(&a, &b)
             }
         }
@@ -8061,12 +8265,12 @@ impl InferCtx<'_> {
         if a == b {
             return a.clone();
         }
-        if is_subtype(db, a, b) {
+        if is_subtype(db, self.platform, a, b) {
             b.clone()
-        } else if is_subtype(db, b, a) {
+        } else if is_subtype(db, self.platform, b, a) {
             a.clone()
         } else {
-            lub(db, &[a.clone(), b.clone()])
+            lub(db, self.platform, &[a.clone(), b.clone()])
         }
     }
 }
@@ -8100,21 +8304,26 @@ fn has_object_arg(db: &dyn base_db::Db, ty: &Ty) -> bool {
 
 /// 向下转换里源类型的类型实参能否证明目标类型实参：完全相同，或者源类型是能把目标
 /// 类型实参包含进去的通配符。源类型是 `? extends X` / `? super X` 而目标更具体时不行。
-fn cast_arg_checked(db: &dyn base_db::Db, source: &Ty, target: &Ty) -> bool {
+fn cast_arg_checked(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    source: &Ty,
+    target: &Ty,
+) -> bool {
     if source == target {
         return true;
     }
     match (source, target) {
         (Ty::Wildcard(Wildcard::Extends(a)), Ty::Wildcard(Wildcard::Extends(b))) => {
-            is_subtype(db, a, b)
+            is_subtype(db, platform, a, b)
         }
         (Ty::Wildcard(Wildcard::Super(a)), Ty::Wildcard(Wildcard::Super(b))) => {
-            is_subtype(db, b, a)
+            is_subtype(db, platform, b, a)
         }
         (Ty::Wildcard(_), _) => false,
         (_, Ty::Wildcard(Wildcard::Unbounded)) => true,
-        (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, source, bound),
-        (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, bound, source),
+        (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, platform, source, bound),
+        (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, platform, bound, source),
         _ => false,
     }
 }
@@ -8151,8 +8360,13 @@ fn is_local_class(db: &dyn base_db::Db, class: hir_def::ClassId) -> bool {
 
 /// 接收者的父类型或目标函数类型里有被多版本 jar 换掉的类：这里只看得到基础版本，
 /// 候选不全，不对方法引用的适用性下结论。
-fn method_ref_types_versioned(db: &dyn base_db::Db, receiver: &Ty, target: Option<&Ty>) -> bool {
-    crate::subtype::all_super_tys(db, receiver)
+fn method_ref_types_versioned(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    target: Option<&Ty>,
+) -> bool {
+    crate::subtype::all_super_tys(db, platform, receiver)
         .into_iter()
         .chain(target.cloned())
         .any(|ty| matches!(ty, Ty::Class(c, _) if hir_def::has_versioned_copy(db, c)))

@@ -74,11 +74,13 @@ fn class_name(db: &dyn Db, ty: Option<&Ty>) -> Option<String> {
     }
 }
 
-fn is_subtype_of(db: &dyn Db, ty: Option<&Ty>, binary_name: &str) -> bool {
-    let (Some(ty @ Ty::Class(..)), Some(target)) = (ty, hir::lookup_class(db, binary_name)) else {
+fn is_subtype_of(db: &dyn Db, platform: hir::Platform, ty: Option<&Ty>, binary_name: &str) -> bool {
+    let (Some(ty @ Ty::Class(..)), Some(target)) =
+        (ty, hir::lookup_class(db, platform, binary_name))
+    else {
         return false;
     };
-    hir::is_subtype(db, ty, &Ty::class(target))
+    hir::is_subtype(db, platform, ty, &Ty::class(target))
 }
 
 /// 从 `.name(...)` 的点号到调用末尾。
@@ -124,17 +126,18 @@ fn fix(
 
 pub(crate) fn check(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     call: &ast::MethodCall,
     out: &mut Vec<RedundancyFix>,
 ) -> Option<()> {
     match name(call).as_str() {
         "isPresent" | "isEmpty" => any_match(db, result, call, out),
-        "forEach" => stream_for_each(db, result, call, out),
+        "forEach" => stream_for_each(db, platform, result, call, out),
         "stream" => arrays_stream(db, result, call, out),
         "map" => identity_map(db, result, call, out),
         "sort" => collections_sort(db, result, call, out),
-        "indexOf" => index_of(db, result, call, out),
+        "indexOf" => index_of(db, platform, result, call, out),
         "valueOf" => string_value_of(db, result, call, out),
         _ => None,
     }
@@ -188,6 +191,7 @@ fn any_match(
 /// `coll.stream().forEach(f)` → `coll.forEach(f)`
 fn stream_for_each(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     call: &ast::MethodCall,
     out: &mut Vec<RedundancyFix>,
@@ -202,6 +206,7 @@ fn stream_for_each(
     let collection = stream.receiver()?;
     if !is_subtype_of(
         db,
+        platform,
         result.type_of(collection.syntax().text_range()),
         "java/util/Collection",
     ) {
@@ -369,6 +374,7 @@ fn int_literal(expr: &ast::Expr) -> Option<i64> {
 /// `s.indexOf(x) != -1` → `s.contains(x)`
 fn index_of(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     call: &ast::MethodCall,
     out: &mut Vec<RedundancyFix>,
@@ -381,7 +387,7 @@ fn index_of(
             class_name(db, result.type_of(arg.syntax().text_range())).as_deref()
                 == Some("java/lang/String")
         }
-        _ => is_subtype_of(db, receiver_ty, "java/util/List"),
+        _ => is_subtype_of(db, platform, receiver_ty, "java/util/List"),
     };
     if !ok {
         return None;

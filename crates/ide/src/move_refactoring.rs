@@ -560,7 +560,12 @@ fn is_source_destination(db: &dyn Db, class: ClassId) -> bool {
     })
 }
 
-fn class_by_qualified_name(db: &dyn Db, sema: &Semantics<'_>, name: &str) -> Option<ClassId> {
+fn class_by_qualified_name(
+    db: &dyn Db,
+    platform: hir::Platform,
+    sema: &Semantics<'_>,
+    name: &str,
+) -> Option<ClassId> {
     let parts: Vec<&str> = name.split('.').filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
         return None;
@@ -575,7 +580,7 @@ fn class_by_qualified_name(db: &dyn Db, sema: &Semantics<'_>, name: &str) -> Opt
         } else {
             format!("{package}/{class}")
         };
-        if let Some(found) = sema.class_by_binary_name(&binary) {
+        if let Some(found) = sema.class_by_binary_name(platform, &binary) {
             if class_data(db, found).is_some_and(|data| data.is_source) {
                 return Some(found);
             }
@@ -1302,6 +1307,7 @@ fn check_refs_can_access_target(
     target: ClassId,
     skip_decl: Option<(crate::FileId, TextRange)>,
 ) -> Result<(), Vec<String>> {
+    let platform = hir::Platform::of_class(db, target);
     let sema = Semantics::new(db);
     let refs = ide_db::search::find_references(db, def);
     let mut roots: FxHashMap<crate::FileId, SyntaxNode> = FxHashMap::default();
@@ -1310,7 +1316,7 @@ fn check_refs_can_access_target(
     let mut parts: Vec<&str> = binary.split('$').collect();
     while parts.len() > 1 {
         parts.pop();
-        if let Some(class) = sema.class_by_binary_name(&parts.join("$")) {
+        if let Some(class) = sema.class_by_binary_name(platform, &parts.join("$")) {
             chain.push(class);
         }
     }
@@ -1381,28 +1387,31 @@ fn is_class_receiver(
 // Static member -> class
 // ---------------------------------------------------------------------------
 
-fn erased_params(db: &dyn Db, params: &[Ty]) -> Vec<Ty> {
-    params.iter().map(|ty| ty.erasure(db)).collect()
+fn erased_params(db: &dyn Db, platform: hir::Platform, params: &[Ty]) -> Vec<Ty> {
+    params.iter().map(|ty| ty.erasure(db, platform)).collect()
 }
 
 /// Two parameter lists with the same erasure, compared the way override checks compare
 /// signatures (two copies of one class are the same type).
-fn same_erased_params(db: &dyn Db, a: &[Ty], b: &[Ty]) -> bool {
+fn same_erased_params(db: &dyn Db, platform: hir::Platform, a: &[Ty], b: &[Ty]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|(x, y)| ide_db::overrides::same_ty(db, x, y))
+            .all(|(x, y)| ide_db::overrides::same_ty(db, platform, x, y))
 }
 
 fn declares_erased(db: &dyn Db, class: ClassId, name: &str, erased: &[Ty]) -> bool {
+    let platform = hir::Platform::of_class(db, class);
     class_data(db, class).is_some_and(|data| {
         data.methods.iter().enumerate().any(|(idx, candidate)| {
             !candidate.is_constructor
                 && candidate.name.as_str() == name
                 && same_erased_params(
                     db,
+                    platform,
                     &erased_params(
                         db,
+                        platform,
                         &method_sig(
                             db,
                             hir::MethodId {
@@ -1420,8 +1429,13 @@ fn declares_erased(db: &dyn Db, class: ClassId, name: &str, erased: &[Ty]) -> bo
 
 /// The parameter lists of the methods named `name` that `class` has, with the type arguments
 /// it gives its supertypes applied: the ones it declares and the ones it inherits.
-fn visible_method_params(db: &dyn Db, class: ClassId, name: &str) -> Vec<Vec<Ty>> {
-    hir::lookup_methods(db, &hir::this_ty(db, class), name)
+fn visible_method_params(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    name: &str,
+) -> Vec<Vec<Ty>> {
+    hir::lookup_methods(db, platform, &hir::this_ty(db, class), name)
         .iter()
         .filter(|candidate| {
             let owner = candidate.id.class;
@@ -1433,7 +1447,7 @@ fn visible_method_params(db: &dyn Db, class: ClassId, name: &str) -> Vec<Vec<Ty>
                     definition_flags(db, &Definition::Method(candidate.id)),
                 )
         })
-        .map(|candidate| erased_params(db, &candidate.param_tys(db)))
+        .map(|candidate| erased_params(db, platform, &candidate.param_tys(db, platform)))
         .collect()
 }
 
@@ -1453,7 +1467,8 @@ fn inherited_member(db: &dyn Db, class: ClassId, owner: ClassId, flags: Modifier
 }
 
 fn target_has_static_method(db: &dyn Db, target: ClassId, method: hir::MethodId) -> bool {
-    let source_params = erased_params(db, &method_sig(db, method).params);
+    let platform = hir::Platform::of_class(db, method.class);
+    let source_params = erased_params(db, platform, &method_sig(db, method).params);
     let Some(data) = class_data(db, method.class) else {
         return false;
     };
@@ -1471,8 +1486,10 @@ fn target_has_static_method(db: &dyn Db, target: ClassId, method: hir::MethodId)
                         && candidate.name == source_method.name
                         && same_erased_params(
                             db,
+                            platform,
                             &erased_params(
                                 db,
+                                hir::Platform::of_class(db, *sup),
                                 &method_sig(
                                     db,
                                     hir::MethodId {
@@ -1694,6 +1711,7 @@ fn rewrite_static_refs(
 
 fn static_member_edit(
     db: &dyn Db,
+    platform: hir::Platform,
     movable: &Movable,
     destination: &str,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -1731,12 +1749,13 @@ fn static_member_edit(
         }
     };
     let sema = Semantics::new(db);
-    let target_class = class_by_qualified_name(db, &sema, destination).ok_or_else(|| {
-        fail(base_db::trs!(
-            "目标类没有源文件",
-            "The destination class has no source file"
-        ))
-    })?;
+    let target_class =
+        class_by_qualified_name(db, platform, &sema, destination).ok_or_else(|| {
+            fail(base_db::trs!(
+                "目标类没有源文件",
+                "The destination class has no source file"
+            ))
+        })?;
     if target_class == source.class {
         return Err(fail(base_db::trs!(
             "目标类就是成员所在的类",
@@ -2280,6 +2299,7 @@ fn rewrite_type_refs(
 
 fn type_to_class_edit(
     db: &dyn Db,
+    platform: hir::Platform,
     movable: &Movable,
     destination: &str,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -2287,12 +2307,13 @@ fn type_to_class_edit(
         return Err(fail(base_db::trs!("不是类型", "Not a type")));
     };
     let sema = Semantics::new(db);
-    let target_class = class_by_qualified_name(db, &sema, destination).ok_or_else(|| {
-        fail(base_db::trs!(
-            "目标类没有源文件",
-            "The destination class has no source file"
-        ))
-    })?;
+    let target_class =
+        class_by_qualified_name(db, platform, &sema, destination).ok_or_else(|| {
+            fail(base_db::trs!(
+                "目标类没有源文件",
+                "The destination class has no source file"
+            ))
+        })?;
     if target_class == at.class
         || is_descendant_of(db, target_class, at.class)
         || at.container == Some(target_class)
@@ -2663,6 +2684,7 @@ fn type_to_new_file_edit(
     let Movable::Type(at) = movable else {
         return Err(fail(base_db::trs!("不是类型", "Not a type")));
     };
+    let platform = hir::Platform::of_class(db, at.class);
     if !is_java_identifier(name) {
         return Err(fail(base_db::tr!(
             "`{}` 不是合法的 Java 标识符",
@@ -2710,9 +2732,10 @@ fn type_to_new_file_edit(
         } else {
             format!("{}/{candidate}", package.replace('.', "/"))
         };
-        sema.class_by_binary_name(&binary).is_some_and(|class| {
-            class != at.class && class_data(db, class).is_some_and(|data| data.is_source)
-        })
+        sema.class_by_binary_name(platform, &binary)
+            .is_some_and(|class| {
+                class != at.class && class_data(db, class).is_some_and(|data| data.is_source)
+            })
     };
     let file_exists = hir::source_class_index(db)
         .iter_all()
@@ -2827,6 +2850,7 @@ fn nested_type_has_member(
     name_ref: &ast::NameRef,
     found: &Definition,
 ) -> bool {
+    let platform = hir::Platform::of_file(db, file);
     let Some(owner) = found.container_class() else {
         return false;
     };
@@ -2845,10 +2869,10 @@ fn nested_type_has_member(
     let receiver = hir::this_ty(db, nested);
     let name = name_ref.text().to_string();
     match found {
-        Definition::Method(_) => hir::lookup_methods(db, &receiver, &name)
+        Definition::Method(_) => hir::lookup_methods(db, platform, &receiver, &name)
             .iter()
             .any(|candidate| accessible(db, &Definition::Method(candidate.id), nested)),
-        Definition::Field(_) => hir::lookup_field(db, &receiver, &name).is_some(),
+        Definition::Field(_) => hir::lookup_field(db, platform, &receiver, &name).is_some(),
         _ => false,
     }
 }
@@ -3078,6 +3102,8 @@ fn instance_method_edit(
         )));
     };
     let method = *method;
+    // 被移动的方法和来源类那一侧按它自己的声明查
+    let platform = hir::Platform::of_class(db, method.class);
     let source_data = class_data(db, source.class)
         .ok_or_else(|| fail(base_db::trs!("找不到这个类", "The class was not found")))?;
     let method_data = source_data
@@ -3256,6 +3282,8 @@ fn instance_method_edit(
         ))
     })?;
     let target_interface = target_data.is_interface();
+    // 目标类那一侧的成员按目标类自己的平台查
+    let target_platform = hir::Platform::of_class(db, target_class);
 
     // Overriding/overridden methods dispatch through the source hierarchy; moving them
     // would change which implementation runs.
@@ -3276,7 +3304,7 @@ fn instance_method_edit(
                 "Cannot tell whether the method overrides an inherited one, so it cannot be moved"
             )));
         }
-        let params = erased_params(db, &method_sig(db, method).params);
+        let params = erased_params(db, platform, &method_sig(db, method).params);
         let overrides = crate::navigation::all_subclasses(db, source.class)
             .iter()
             .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
@@ -3484,7 +3512,7 @@ fn instance_method_edit(
         // The target's fields, the inherited ones included: `b.a` in the body becomes a
         // bare `a` there, which a parameter named `a` would capture.
         taken.extend(
-            hir::all_fields(db, &hir::this_ty(db, target_class))
+            hir::all_fields(db, target_platform, &hir::this_ty(db, target_class))
                 .iter()
                 .filter_map(|field| declared_field_name(db, field.id)),
         );
@@ -3509,7 +3537,7 @@ fn instance_method_edit(
 
     // Resulting signature must not collide in the target.
     {
-        let mut params = erased_params(db, &method_sig(db, method).params);
+        let mut params = erased_params(db, platform, &method_sig(db, method).params);
         if let Some(index) = dest_index {
             params.remove(index);
             if origin_used {
@@ -3521,9 +3549,9 @@ fn instance_method_edit(
         // A method the target has (its own, or one it inherits: the moved method would
         // override it, or fail to), or one a target subclass declares (it would override the
         // moved method). Either way, dispatch at the rewritten call sites would change.
-        let clash = visible_method_params(db, target_class, &method_data.name)
+        let clash = visible_method_params(db, target_platform, target_class, &method_data.name)
             .iter()
-            .any(|seen| same_erased_params(db, seen, &params))
+            .any(|seen| same_erased_params(db, platform, seen, &params))
             || crate::navigation::all_subclasses(db, target_class)
                 .iter()
                 .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
@@ -4233,10 +4261,18 @@ pub(crate) fn move_edit(
         "package" => package_edit(db, &movable, &choice.id),
         "newFile" => type_to_new_file_edit(db, &movable, &choice.name),
         "class" => match &movable {
-            Movable::Type(_) => type_to_class_edit(db, &movable, &choice.id),
-            Movable::StaticMethod { .. } | Movable::StaticField { .. } => {
-                static_member_edit(db, &movable, &choice.id)
-            }
+            Movable::Type(_) => type_to_class_edit(
+                db,
+                crate::platform_at(db, position.file_id),
+                &movable,
+                &choice.id,
+            ),
+            Movable::StaticMethod { .. } | Movable::StaticField { .. } => static_member_edit(
+                db,
+                crate::platform_at(db, position.file_id),
+                &movable,
+                &choice.id,
+            ),
             Movable::InstanceMethod { .. } => Err(fail(base_db::trs!(
                 "实例方法只能移到字段或形参",
                 "An instance method can only move to a field or parameter"

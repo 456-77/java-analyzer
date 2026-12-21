@@ -294,9 +294,9 @@ pub fn doc_scope_node(token: &SyntaxToken) -> Option<SyntaxNode> {
 
 /// 文档里引用方法时形参类型的写法：擦除后的类型，不带包名（嵌套类带外层类名），
 /// 例如 `Map.Entry[]`、`int`、`Object`（类型参数擦除到上界）。
-pub fn doc_param_type(db: &dyn Db, ty: &hir::Ty) -> String {
-    match ty.erasure(db) {
-        hir::Ty::Array(element) => format!("{}[]", doc_param_type(db, &element)),
+pub fn doc_param_type(db: &dyn Db, platform: hir::Platform, ty: &hir::Ty) -> String {
+    match ty.erasure(db, platform) {
+        hir::Ty::Array(element) => format!("{}[]", doc_param_type(db, platform, &element)),
         hir::Ty::Class(class, _) => {
             let name = class.binary_name(db);
             let simple = name.rsplit('/').next().unwrap_or(&name);
@@ -313,6 +313,7 @@ pub fn resolve_segment(
     token: &SyntaxToken,
     target: &DocTarget,
 ) -> Option<Definition> {
+    let platform = hir::Platform::of_file(db, file);
     let sema = Semantics::new(db);
     let decl = documented_decl(token)?;
     let scope = sema.type_scope(file, &doc_scope_node(token)?);
@@ -342,7 +343,7 @@ pub fn resolve_segment(
             };
             classes
                 .into_iter()
-                .find_map(|class| find_member(db, class, name, params.as_deref()))
+                .find_map(|class| find_member(db, platform, class, name, params.as_deref()))
         }
         DocTarget::Param(name) | DocTarget::TypeParam(name) => {
             let type_param = matches!(target, DocTarget::TypeParam(_));
@@ -365,6 +366,7 @@ pub fn resolve_segment(
 /// 简单类型名匹配，对不上时退回到个数相同的、再退回到同名的第一个。
 fn find_member(
     db: &dyn Db,
+    platform: hir::Platform,
     class: ClassId,
     name: &str,
     params: Option<&[String]>,
@@ -399,7 +401,7 @@ fn find_member(
             let sig = method_sig(db, *method);
             sig.params.len() == params.len()
                 && sig.params.iter().zip(params).all(|(ty, written)| {
-                    let shown = ty.erasure(db).display(db);
+                    let shown = ty.erasure(db, platform).display(db);
                     let simple = strip_generics(&shown);
                     simple == *written || matches!(ty, hir::Ty::TypeParam(_))
                 })

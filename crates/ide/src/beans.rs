@@ -463,7 +463,7 @@ impl PointCollector<'_> {
             return;
         }
         let ty = self.sema.resolve_type(self.file, ty);
-        if target_of(self.db, &ty).is_none() {
+        if target_of(self.db, hir::Platform::of_file(self.db, self.file), &ty).is_none() {
             return;
         }
         let resource = find(list, &["Resource"]);
@@ -725,7 +725,7 @@ fn visible(visibility: &[Vec<ModuleId>], point: &InjectionPoint, bean: &Bean) ->
 }
 
 /// 注入点要找的 Bean 类型，以及是不是收集全部候选（集合、数组、`Map<String, T>`）。
-fn target_of(db: &dyn Db, ty: &Ty) -> Option<(Ty, bool)> {
+fn target_of(db: &dyn Db, platform: hir::Platform, ty: &Ty) -> Option<(Ty, bool)> {
     let (inner, multiple) = match ty {
         Ty::Array(element) => ((**element).clone(), true),
         Ty::Class(class, args) => match class.binary_name(db).as_str() {
@@ -750,7 +750,7 @@ fn target_of(db: &dyn Db, ty: &Ty) -> Option<(Ty, bool)> {
         },
         _ => return None,
     };
-    let inner = inner.upper_bound(db);
+    let inner = inner.upper_bound(db, platform);
     let class = inner.as_class()?;
     let excluded = matches!(
         class.binary_name(db).as_str(),
@@ -759,15 +759,23 @@ fn target_of(db: &dyn Db, ty: &Ty) -> Option<(Ty, bool)> {
     (!excluded && !inner.contains_unknown()).then_some((inner, multiple))
 }
 
+/// 注入点和 Bean 配对时用的平台：注入点的声明类（跨根配对的规则在 #764 的下一步定）。
+fn point_platform(db: &dyn Db, point: &InjectionPoint) -> hir::Platform {
+    hir::Platform::of_class(db, point.owner)
+}
+
 /// 注入点收到的 Bean。
 fn candidates<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> Vec<&'a Bean> {
-    let Some((target, multiple)) = target_of(db, &point.ty) else {
+    let platform = point_platform(db, point);
+    let Some((target, multiple)) = target_of(db, platform, &point.ty) else {
         return Vec::new();
     };
     let visibility = module_visibility(db);
     let mut found: Vec<&Bean> = beans
         .iter()
-        .filter(|bean| visible(&visibility, point, bean) && hir::is_subtype(db, &bean.ty, &target))
+        .filter(|bean| {
+            visible(&visibility, point, bean) && hir::is_subtype(db, platform, &bean.ty, &target)
+        })
         .collect();
     if point.by_name {
         let name = point.resource_name.as_ref().unwrap_or(&point.name);
@@ -836,11 +844,12 @@ fn bean_of(db: &dyn Db, def: &Definition) -> Option<Bean> {
 /// 注入点收到的 Bean 定义（跳转到实现时用）。不是注入点时返回 `None`。
 pub(crate) fn injected_beans(db: &dyn Db, def: &Definition) -> Option<Vec<NavigationTarget>> {
     let point = point_of(db, def)?;
+    let platform = point_platform(db, &point);
     let beans = workspace_beans(db);
     Some(
         candidates(db, &point, &beans)
             .into_iter()
-            .filter_map(|bean| to_nav(db, &bean.def))
+            .filter_map(|bean| to_nav(db, platform, &bean.def))
             .collect(),
     )
 }
@@ -854,9 +863,10 @@ pub(crate) fn injection_points_of(db: &dyn Db, def: &Definition) -> Vec<(FileId,
     workspace_injection_points(db)
         .iter()
         .filter(|point| {
+            let platform = point_platform(db, point);
             !point.derived
-                && target_of(db, &point.ty)
-                    .is_some_and(|(target, _)| hir::is_subtype(db, &bean.ty, &target))
+                && target_of(db, platform, &point.ty)
+                    .is_some_and(|(target, _)| hir::is_subtype(db, platform, &bean.ty, &target))
                 && candidates(db, point, &beans)
                     .iter()
                     .any(|candidate| candidate.def == bean.def)
@@ -895,14 +905,16 @@ pub struct BeanMarker {
 
 /// 注入点的候选 Bean，以及这些边是否确定（与 [`candidates`] 同一套规则）。
 fn matched<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> (Vec<&'a Bean>, bool) {
+    let platform = point_platform(db, point);
     let found = candidates(db, point, beans);
-    let multiple = target_of(db, &point.ty).is_some_and(|(_, multiple)| multiple);
+    let multiple = target_of(db, platform, &point.ty).is_some_and(|(_, multiple)| multiple);
     let resolved = multiple || found.len() == 1;
     (found, resolved)
 }
 
 /// 一个文件里的全部注入关系，两个方向一次给出（编辑器画行侧图标用）。
 pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
+    let platform = hir::Platform::of_file(db, file);
     let file_id = file.file_id(db);
     let points = file_injection_points(db, file);
     let own_beans = file_beans(db, file);
@@ -923,7 +935,7 @@ pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
         let targets: Vec<BeanMarkerTarget> = found
             .into_iter()
             .filter_map(|bean| {
-                let nav = to_nav(db, &bean.def)?;
+                let nav = to_nav(db, platform, &bean.def)?;
                 let NavFile::Source(file_id) = nav.file else {
                     return None;
                 };
@@ -966,12 +978,13 @@ pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
             if point.derived {
                 continue;
             }
-            let Some((target, _)) = target_of(db, &point.ty) else {
+            let platform = point_platform(db, point);
+            let Some((target, _)) = target_of(db, platform, &point.ty) else {
                 continue;
             };
             if !own_beans
                 .iter()
-                .any(|bean| hir::is_subtype(db, &bean.ty, &target))
+                .any(|bean| hir::is_subtype(db, platform, &bean.ty, &target))
             {
                 continue;
             }

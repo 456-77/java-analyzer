@@ -71,11 +71,12 @@ pub struct CompletionList {
 /// Spring 配置文件（资源文件）里的补全。
 pub fn config_file_completions(
     db: &dyn Db,
+    platform: hir::Platform,
     resource: &base_db::ResourceFile,
     offset: TextSize,
     config: &CompletionConfig,
 ) -> CompletionList {
-    config_file::complete(db, resource, offset, config)
+    config_file::complete(db, platform, resource, offset, config)
 }
 
 pub fn completions(
@@ -339,8 +340,11 @@ fn retain_annotation_values(ctx: &CompletionContext<'_>, items: &mut Vec<Complet
             // 元素名本身也是方法，但没有解析数据（`complete_annotation_arg`）
             SymbolKind::Method | SymbolKind::Constructor => item.resolve.is_none(),
             SymbolKind::Field => match &item.resolve {
-                Some(CompletionResolve::Field { class, idx }) => hir::class_by_key(db, class)
-                    .is_some_and(|class| is_constant_field(db, hir::FieldId { class, idx: *idx })),
+                Some(CompletionResolve::Field { class, idx }) => {
+                    hir::class_by_key(db, ctx.platform, class).is_some_and(|class| {
+                        is_constant_field(db, hir::FieldId { class, idx: *idx })
+                    })
+                }
                 _ => true,
             },
             _ => true,
@@ -358,7 +362,14 @@ fn is_constant_field(db: &dyn Db, field: hir::FieldId) -> bool {
     }
     match hir::field_ty(db, field) {
         hir::Ty::Primitive(_) => true,
-        ty => ty == hir::Ty::well_known(db, "java/lang/String"),
+        // 字段的类型在声明它的类里解析，和那里的 `String` 比
+        ty => {
+            ty == hir::Ty::well_known(
+                db,
+                hir::Platform::of_class(db, field.class),
+                "java/lang/String",
+            )
+        }
     }
 }
 
@@ -450,17 +461,21 @@ fn type_position_usage(ctx: &CompletionContext<'_>) -> rustc_hash::FxHashMap<Str
 }
 
 /// 把延迟解析数据还原成定义（用于取文档和完整签名）。
-pub fn resolve_definition(db: &dyn Db, resolve: &CompletionResolve) -> Option<Definition> {
+pub fn resolve_definition(
+    db: &dyn Db,
+    platform: hir::Platform,
+    resolve: &CompletionResolve,
+) -> Option<Definition> {
     match resolve {
         CompletionResolve::Class { binary_name } => {
-            hir::class_by_key(db, binary_name).map(Definition::Class)
+            hir::class_by_key(db, platform, binary_name).map(Definition::Class)
         }
         CompletionResolve::Method { class, idx } => {
-            let class = hir::class_by_key(db, class)?;
+            let class = hir::class_by_key(db, platform, class)?;
             Some(Definition::Method(MethodId { class, idx: *idx }))
         }
         CompletionResolve::Field { class, idx } => {
-            let class = hir::class_by_key(db, class)?;
+            let class = hir::class_by_key(db, platform, class)?;
             Some(Definition::Field(FieldId { class, idx: *idx }))
         }
         CompletionResolve::ConfigKey { .. } => None,

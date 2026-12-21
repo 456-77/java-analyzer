@@ -189,9 +189,15 @@ impl MemberView {
     }
 
     /// 声明在 `owner` 里、类型为 `declared` 的实例成员在这个接收者上的类型。
-    fn member_ty(&self, db: &dyn Db, owner: ClassId, declared: &Ty) -> Option<Ty> {
+    fn member_ty(
+        &self,
+        db: &dyn Db,
+        platform: hir::Platform,
+        owner: ClassId,
+        declared: &Ty,
+    ) -> Option<Ty> {
         if self.is_raw(db) {
-            return Some(declared.erasure(db));
+            return Some(declared.erasure(db, platform));
         }
         let own = GenericOwner::Class(owner);
         if declared.mentions_params_where(&|p| p.owner != own) {
@@ -206,7 +212,7 @@ impl MemberView {
         if args.is_empty() || args.iter().any(|a| a.is_wildcard() || a.contains_unknown()) {
             return None;
         }
-        Some(declared.subst(&Subst::for_class(db, owner, args)))
+        Some(declared.subst(&Subst::for_class(db, platform, owner, args)))
     }
 }
 
@@ -220,7 +226,12 @@ impl Checker<'_> {
         if site.contains_unknown() {
             return None;
         }
-        let ty = find_super_keeping_raw(self.db, site, owner)?;
+        let ty = find_super_keeping_raw(
+            self.db,
+            hir::Platform::of_file(self.db, self.file),
+            site,
+            owner,
+        )?;
         Some(MemberView { ty })
     }
 
@@ -250,7 +261,12 @@ impl Checker<'_> {
             if !hierarchy_is_resolved(self.db, class) {
                 return None;
             }
-            if let Some(ty) = find_super_keeping_raw(self.db, &this_ty(self.db, class), owner) {
+            if let Some(ty) = find_super_keeping_raw(
+                self.db,
+                hir::Platform::of_file(self.db, self.file),
+                &this_ty(self.db, class),
+                owner,
+            ) {
                 return Some(MemberView { ty });
             }
         }
@@ -320,7 +336,12 @@ impl Checker<'_> {
             return None;
         }
         self.member_view(receiver, at, field.class, depth)?
-            .member_ty(self.db, field.class, &declared)
+            .member_ty(
+                self.db,
+                hir::Platform::of_file(self.db, self.file),
+                field.class,
+                &declared,
+            )
     }
 
     /// 表达式的类型，只在能确定和 javac 一致时给出（见模块注释）。
@@ -405,7 +426,7 @@ impl Checker<'_> {
                 if literal.kind() != Some(SyntaxKind::STRING_LITERAL) {
                     return None;
                 }
-                Ty::string(self.db)
+                Ty::string(self.db, hir::Platform::of_file(self.db, self.file))
             }
             _ => return None,
         };
@@ -422,7 +443,7 @@ impl Checker<'_> {
             return None;
         }
         if !self.unchecked_args(call.syntax(), depth).is_empty() {
-            return Some(ret.erasure(self.db));
+            return Some(ret.erasure(self.db, hir::Platform::of_file(self.db, self.file)));
         }
         let declared = if method_is_static(self.db, method)? {
             ret
@@ -434,12 +455,17 @@ impl Checker<'_> {
             }
             let view = self.member_view(call.receiver(), call.syntax(), method.class, depth)?;
             if view.is_raw(self.db) {
-                return Some(ret.erasure(self.db));
+                return Some(ret.erasure(self.db, hir::Platform::of_file(self.db, self.file)));
             }
             if ret.mentions_params_of(GenericOwner::Method(method)) {
                 return None;
             }
-            view.member_ty(self.db, method.class, &ret)?
+            view.member_ty(
+                self.db,
+                hir::Platform::of_file(self.db, self.file),
+                method.class,
+                &ret,
+            )?
         };
         if declared.mentions_params_of(GenericOwner::Method(method)) {
             return None;
@@ -530,7 +556,12 @@ impl Checker<'_> {
         if !matches!(source, Ty::Class(..) | Ty::TypeParam(_)) {
             return None;
         }
-        let view = find_super_keeping_raw(self.db, &source, target_class)?;
+        let view = find_super_keeping_raw(
+            self.db,
+            hir::Platform::of_file(self.db, self.file),
+            &source,
+            target_class,
+        )?;
         is_raw(self.db, &view).then_some(source)
     }
 

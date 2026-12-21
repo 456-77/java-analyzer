@@ -16,7 +16,7 @@ use crate::{
 
 /// `ty` 自身（如果是类类型）及其全部父类型，类型实参已按继承链代换。
 /// 广度优先，`Object` 在最后。
-pub fn all_super_tys(db: &dyn Db, ty: &Ty) -> Vec<Ty> {
+pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<Ty> {
     let mut res = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     let mut queue: VecDeque<Ty> = VecDeque::new();
@@ -28,7 +28,7 @@ pub fn all_super_tys(db: &dyn Db, ty: &Ty) -> Vec<Ty> {
                 if !seen.insert(*class) {
                     continue;
                 }
-                let subst = Subst::for_class(db, *class, args);
+                let subst = Subst::for_class(db, platform, *class, args);
                 for sup in class_supertypes(db, *class).iter() {
                     queue.push_back(sup.subst(&subst));
                 }
@@ -40,17 +40,17 @@ pub fn all_super_tys(db: &dyn Db, ty: &Ty) -> Vec<Ty> {
                 }
             }
             Ty::Intersection(parts) => queue.extend(parts.iter().cloned()),
-            Ty::Wildcard(_) => queue.push_back(current.upper_bound(db)),
+            Ty::Wildcard(_) => queue.push_back(current.upper_bound(db, platform)),
             Ty::Array(_) => {
-                queue.push_back(Ty::well_known(db, "java/lang/Cloneable"));
-                queue.push_back(Ty::well_known(db, "java/io/Serializable"));
+                queue.push_back(Ty::well_known(db, platform, "java/lang/Cloneable"));
+                queue.push_back(Ty::well_known(db, platform, "java/io/Serializable"));
             }
             _ => {}
         }
     }
 
     // Object 放在最后：接口、类型参数、数组的成员查找都要落到它上面
-    let object = Ty::object(db);
+    let object = Ty::object(db, platform);
     if let Ty::Class(object_id, _) = &object {
         if ty.is_reference() && !matches!(ty, Ty::Null) {
             res.retain(|t| t.as_class() != Some(*object_id));
@@ -69,13 +69,18 @@ pub(crate) fn same_class(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
 }
 
 /// `ty` 作为 `target` 的子类型时，`target` 的实例化形式（带代换后的类型实参）。
-pub fn find_super(db: &dyn Db, ty: &Ty, target: ClassId) -> Option<Ty> {
+pub fn find_super(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+    target: ClassId,
+) -> Option<Ty> {
     if let Ty::Class(class, _) = ty {
         if same_class(db, *class, target) {
             return Some(ty.clone());
         }
     }
-    all_super_tys(db, ty).into_iter().find(|t| {
+    all_super_tys(db, platform, ty).into_iter().find(|t| {
         t.as_class()
             .is_some_and(|class| same_class(db, class, target))
     })
@@ -110,7 +115,12 @@ pub fn involves_raw(db: &dyn Db, ty: &Ty) -> bool {
 
 /// 和 [`find_super`] 一样，但保留原始类型：继承链上经过原始类型时，它的父类型都是擦除后的
 /// （JLS §4.8），找到的 `target` 也是原始类型（类型实参为空）。
-pub fn find_super_keeping_raw(db: &dyn Db, ty: &Ty, target: ClassId) -> Option<Ty> {
+pub fn find_super_keeping_raw(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+    target: ClassId,
+) -> Option<Ty> {
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     let mut queue: VecDeque<Ty> = VecDeque::new();
     queue.push_back(ty.clone());
@@ -124,7 +134,7 @@ pub fn find_super_keeping_raw(db: &dyn Db, ty: &Ty, target: ClassId) -> Option<T
                     continue;
                 }
                 let raw = is_raw(db, *class, args);
-                let subst = Subst::for_class(db, *class, args);
+                let subst = Subst::for_class(db, platform, *class, args);
                 for sup in class_supertypes(db, *class).iter() {
                     queue.push_back(match sup {
                         Ty::Class(sup_class, _) if raw => Ty::class(*sup_class),
@@ -138,12 +148,12 @@ pub fn find_super_keeping_raw(db: &dyn Db, ty: &Ty, target: ClassId) -> Option<T
                 }
             }
             Ty::Intersection(parts) => queue.extend(parts.iter().cloned()),
-            Ty::Wildcard(_) => queue.push_back(current.upper_bound(db)),
+            Ty::Wildcard(_) => queue.push_back(current.upper_bound(db, platform)),
             _ => {}
         }
     }
     // 接口、数组、类型变量都以 `Object` 为父类型
-    let object = Ty::object(db);
+    let object = Ty::object(db, platform);
     (object.as_class() == Some(target) && ty.is_reference() && !matches!(ty, Ty::Null))
         .then_some(object)
 }
@@ -192,7 +202,7 @@ fn is_object(db: &dyn Db, class: ClassId) -> bool {
     class.binary_name(db) == "java/lang/Object"
 }
 
-pub fn is_subtype(db: &dyn Db, sub: &Ty, sup: &Ty) -> bool {
+pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) -> bool {
     if sub == sup {
         return true;
     }
@@ -203,23 +213,23 @@ pub fn is_subtype(db: &dyn Db, sub: &Ty, sup: &Ty) -> bool {
         (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
         (Ty::Null, _) => true,
         // 捕获变量是它上界的子类型（`CAP extends Number` 可以当作 Number 用）
-        (Ty::Wildcard(Wildcard::Capture { upper, .. }), _) => is_subtype(db, upper, sup),
+        (Ty::Wildcard(Wildcard::Capture { upper, .. }), _) => is_subtype(db, platform, upper, sup),
         // 还没推断出来的类型参数：从宽
         (_, Ty::TypeParam(_)) => true,
-        (_, Ty::Intersection(parts)) => parts.iter().all(|p| is_subtype(db, sub, p)),
+        (_, Ty::Intersection(parts)) => parts.iter().all(|p| is_subtype(db, platform, sub, p)),
         (_, Ty::Wildcard(Wildcard::Unbounded)) => true,
-        (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, sub, bound),
-        (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, bound, sub),
+        (_, Ty::Wildcard(Wildcard::Extends(bound))) => is_subtype(db, platform, sub, bound),
+        (_, Ty::Wildcard(Wildcard::Super(bound))) => is_subtype(db, platform, bound, sub),
         // 赋给捕获变量：只有当值在下界之内（`? super L` 捕获出来的变量收 L 及其子类型）
         (_, Ty::Wildcard(Wildcard::Capture { lower, .. })) => lower
             .as_ref()
-            .is_some_and(|lower| is_subtype(db, sub, lower)),
+            .is_some_and(|lower| is_subtype(db, platform, sub, lower)),
         (_, Ty::Class(class, _)) if is_object(db, *class) => true,
         (Ty::Array(a), Ty::Array(b)) => {
             if a.is_primitive() || b.is_primitive() {
                 a == b
             } else {
-                is_subtype(db, a, b)
+                is_subtype(db, platform, a, b)
             }
         }
         (Ty::Array(_), Ty::Class(class, _)) => {
@@ -228,10 +238,12 @@ pub fn is_subtype(db: &dyn Db, sub: &Ty, sup: &Ty) -> bool {
                 "java/lang/Cloneable" | "java/io/Serializable"
             )
         }
-        (_, Ty::Class(target, sup_args)) => match find_super_keeping_raw(db, sub, *target) {
-            Some(found) => type_args_contained(db, found.type_args(), sup_args),
-            None => false,
-        },
+        (_, Ty::Class(target, sup_args)) => {
+            match find_super_keeping_raw(db, platform, sub, *target) {
+                Some(found) => type_args_contained(db, platform, found.type_args(), sup_args),
+                None => false,
+            }
+        }
         _ => false,
     }
 }
@@ -263,7 +275,12 @@ fn same_type(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
     }
 }
 
-fn type_args_contained(db: &dyn Db, sub_args: &[Ty], sup_args: &[Ty]) -> bool {
+fn type_args_contained(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    sub_args: &[Ty],
+    sup_args: &[Ty],
+) -> bool {
     // 任一侧是原始类型：未经检查的转换，允许
     if sub_args.is_empty() || sup_args.is_empty() || sub_args.len() != sup_args.len() {
         return true;
@@ -271,18 +288,20 @@ fn type_args_contained(db: &dyn Db, sub_args: &[Ty], sup_args: &[Ty]) -> bool {
     sub_args
         .iter()
         .zip(sup_args)
-        .all(|(sub, sup)| type_arg_contains(db, sup, sub))
+        .all(|(sub, sup)| type_arg_contains(db, platform, sup, sub))
 }
 
 /// 类型实参的包含关系（JLS §4.5.1）：`sup` 是否包含 `sub`。
-fn type_arg_contains(db: &dyn Db, sup: &Ty, sub: &Ty) -> bool {
+fn type_arg_contains(db: &dyn Db, platform: hir_def::Platform, sup: &Ty, sub: &Ty) -> bool {
     match sup {
         Ty::Unknown | Ty::Wildcard(Wildcard::Unbounded) => true,
-        Ty::Wildcard(Wildcard::Extends(bound)) => is_subtype(db, &sub.upper_bound(db), bound),
+        Ty::Wildcard(Wildcard::Extends(bound)) => {
+            is_subtype(db, platform, &sub.upper_bound(db, platform), bound)
+        }
         Ty::Wildcard(Wildcard::Super(bound)) => match sub {
-            Ty::Wildcard(Wildcard::Super(sub_bound)) => is_subtype(db, bound, sub_bound),
+            Ty::Wildcard(Wildcard::Super(sub_bound)) => is_subtype(db, platform, bound, sub_bound),
             Ty::Wildcard(_) => false,
-            _ => is_subtype(db, bound, sub),
+            _ => is_subtype(db, platform, bound, sub),
         },
         _ => {
             same_type(db, sub, sup)
@@ -295,12 +314,14 @@ fn type_arg_contains(db: &dyn Db, sup: &Ty, sub: &Ty) -> bool {
 }
 
 /// 赋值上下文的相容性：子类型，或经装箱 / 拆箱后相容。
-pub fn is_assignable(db: &dyn Db, from: &Ty, to: &Ty) -> bool {
-    if is_subtype(db, from, to) {
+pub fn is_assignable(db: &dyn Db, platform: hir_def::Platform, from: &Ty, to: &Ty) -> bool {
+    if is_subtype(db, platform, from, to) {
         return true;
     }
     match (from, to) {
-        (Ty::Primitive(_), _) if to.is_reference() => is_subtype(db, &from.boxed(db), to),
+        (Ty::Primitive(_), _) if to.is_reference() => {
+            is_subtype(db, platform, &from.boxed(db, platform), to)
+        }
         (_, Ty::Primitive(target)) => from
             .unboxed(db)
             .is_some_and(|unboxed| primitive_widens(unboxed, *target)),
@@ -318,6 +339,7 @@ pub fn is_assignable(db: &dyn Db, from: &Ty, to: &Ty) -> bool {
 /// `Function<? super String, ? extends R>`，不管 `R` 是什么）。
 pub struct Incompatibility<'a> {
     db: &'a dyn Db,
+    platform: hir_def::Platform,
     reliable: &'a dyn Fn(ClassId) -> bool,
     in_scope: &'a dyn Fn(hir_def::TypeParamId) -> bool,
     inferred: &'a dyn Fn(hir_def::TypeParamId) -> Option<Vec<Ty>>,
@@ -330,11 +352,13 @@ fn not_inferred(_: hir_def::TypeParamId) -> Option<Vec<Ty>> {
 impl<'a> Incompatibility<'a> {
     pub fn new(
         db: &'a dyn Db,
+        platform: hir_def::Platform,
         reliable: &'a dyn Fn(ClassId) -> bool,
         in_scope: &'a dyn Fn(hir_def::TypeParamId) -> bool,
     ) -> Self {
         Incompatibility {
             db,
+            platform,
             reliable,
             in_scope,
             inferred: &not_inferred,
@@ -406,7 +430,7 @@ impl<'a> Incompatibility<'a> {
     fn bounds_of(&self, param: hir_def::TypeParamId) -> Vec<Ty> {
         let bounds = type_param_bounds(self.db, param);
         if bounds.is_empty() {
-            vec![Ty::object(self.db)]
+            vec![Ty::object(self.db, self.platform)]
         } else {
             bounds.to_vec()
         }
@@ -458,7 +482,8 @@ impl<'a> Incompatibility<'a> {
                 }
                 // 先在泛型形式上找到 `target`，再代换：这样能分辨出哪些实参是由通配符捕获来的
                 let generic = crate::lower::this_ty(db, *sub_class);
-                let Some(lifted) = find_super_keeping_raw(db, &generic, *target) else {
+                let Some(lifted) = find_super_keeping_raw(db, self.platform, &generic, *target)
+                else {
                     return true;
                 };
                 if sup_args.is_empty() {
@@ -468,7 +493,7 @@ impl<'a> Incompatibility<'a> {
                 if lifted.type_args().len() != sup_args.len() {
                     return false;
                 }
-                let subst = Subst::for_class(db, *sub_class, sub_args);
+                let subst = Subst::for_class(db, self.platform, *sub_class, sub_args);
                 let owner = hir_def::GenericOwner::Class(*sub_class);
                 lifted
                     .type_args()
@@ -597,7 +622,7 @@ impl<'a> Incompatibility<'a> {
                     return None;
                 }
                 if uppers.is_empty() {
-                    uppers.push(Ty::object(self.db));
+                    uppers.push(Ty::object(self.db, self.platform));
                 }
                 return Some(uppers);
             }
@@ -610,7 +635,7 @@ impl<'a> Incompatibility<'a> {
             uppers.push(declared.clone());
         }
         if uppers.is_empty() {
-            uppers.push(Ty::object(self.db));
+            uppers.push(Ty::object(self.db, self.platform));
         }
         Some(uppers)
     }
@@ -645,13 +670,13 @@ impl<'a> Incompatibility<'a> {
 /// 几个类型的最小上界（JLS §4.10.4），只在结果确定是单个类型时给出：其中一个是其余所有的
 /// 父类型，或者擦除后的公共父类型里只有一个最具体的、并且它不是泛型类（不用推类型实参）。
 /// 结果是交集类型、继承链不全、有未知类型时返回 `Unknown`。
-pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
+pub fn lub(db: &dyn Db, platform: hir_def::Platform, tys: &[Ty]) -> Ty {
     if tys.is_empty() || tys.iter().any(Ty::contains_unknown) {
         return Ty::Unknown;
     }
     if let Some(top) = tys
         .iter()
-        .find(|top| tys.iter().all(|ty| is_subtype(db, ty, top)))
+        .find(|top| tys.iter().all(|ty| is_subtype(db, platform, ty, top)))
     {
         return top.clone();
     }

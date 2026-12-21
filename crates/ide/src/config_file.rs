@@ -19,6 +19,10 @@ use crate::{
     RangeInfo,
 };
 
+/// 配置文件（没有 SourceFile）的平台：暂按工作区；按资源所属的模块定平台是 #764 的下一步。
+pub(crate) fn platform_of(db: &dyn Db, _resource: &ResourceFile) -> hir::Platform {
+    hir::Platform::of_workspace(db)
+}
 fn decl_definition(decl: PropertyDecl) -> Definition {
     match decl {
         PropertyDecl::Field(field) => Definition::Field(field),
@@ -133,8 +137,13 @@ pub(crate) fn resolve_key(db: &dyn Db, key: &str) -> Option<HoverResult> {
 }
 
 /// 依赖库里声明配置项的类的成员：字段（按驼峰名）或 setter。
-fn library_member(db: &dyn Db, source_type: &str, key: &str) -> Option<Definition> {
-    let class = hir::lookup_class(db, &source_type.replace('.', "/"))?;
+fn library_member(
+    db: &dyn Db,
+    platform: hir::Platform,
+    source_type: &str,
+    key: &str,
+) -> Option<Definition> {
+    let class = hir::lookup_class(db, platform, &source_type.replace('.', "/"))?;
     let data = hir::class_data(db, class)?;
     let last = key.rsplit('.').next().unwrap_or(key);
     let wanted = spring::canonical(last);
@@ -164,6 +173,7 @@ fn library_member(db: &dyn Db, source_type: &str, key: &str) -> Option<Definitio
 
 pub(crate) fn goto_definition(
     db: &dyn Db,
+    platform: hir::Platform,
     resource: &ResourceFile,
     offset: TextSize,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
@@ -172,20 +182,25 @@ pub(crate) fn goto_definition(
     let def = match set.resolve(&key) {
         KeyMatch::Property(property) | KeyMatch::Within(property) => match property.decl {
             Some(decl) => decl_definition(decl),
-            None => library_member(db, property.source_type.as_deref()?, &property.name)?,
+            None => library_member(
+                db,
+                platform,
+                property.source_type.as_deref()?,
+                &property.name,
+            )?,
         },
         KeyMatch::Group(group) | KeyMatch::WithinGroup(group) => match group.class {
             Some(class) => Definition::Class(class),
             None => {
                 let ty = group.ty.as_deref().or(group.source_type.as_deref())?;
-                Definition::Class(hir::lookup_class(db, &ty.replace('.', "/"))?)
+                Definition::Class(hir::lookup_class(db, platform, &ty.replace('.', "/"))?)
             }
         },
         KeyMatch::Unknown { .. } => return None,
     };
     Some(RangeInfo {
         range,
-        info: to_nav(db, &def).into_iter().collect(),
+        info: to_nav(db, platform, &def).into_iter().collect(),
     })
 }
 

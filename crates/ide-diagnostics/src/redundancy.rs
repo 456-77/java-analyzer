@@ -402,16 +402,25 @@ fn redundancy_fixes_in(view: &View<'_>) -> Vec<RedundancyFix> {
                 crate::pattern_vars::check(text, &result, &if_stmt, &mut out);
             }
             Pending::TryWithResources(try_stmt) => {
-                crate::try_resources::check(db, text, &result, &try_stmt, &mut out);
+                crate::try_resources::check(db, view.platform, text, &result, &try_stmt, &mut out);
             }
             Pending::SimplifiableCall(call) => {
-                crate::simplifiable_calls::check(db, &result, &call, &mut out);
+                crate::simplifiable_calls::check(db, view.platform, &result, &call, &mut out);
             }
             Pending::MapApi(node, candidate) => {
                 let Some(body_node) = view.body_node(body) else {
                     continue;
                 };
-                crate::map_api::check(db, &result, &body_node, &node, candidate, text, &mut out);
+                crate::map_api::check(
+                    db,
+                    view.platform,
+                    &result,
+                    &body_node,
+                    &node,
+                    candidate,
+                    text,
+                    &mut out,
+                );
             }
         }
     }

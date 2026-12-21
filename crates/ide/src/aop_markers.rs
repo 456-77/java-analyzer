@@ -320,8 +320,11 @@ fn aspect_order(
     class: ClassId,
     list: &[(ClassId, ast::Annotation)],
 ) -> Option<i32> {
-    let ordered = sema.class_by_binary_name(ORDERED);
-    if !ordered.is_some_and(|ordered| is_subtype(db, &Ty::class(class), &Ty::class(ordered))) {
+    let platform = hir::Platform::of_file(db, file);
+    let ordered = sema.class_by_binary_name(platform, ORDERED);
+    if !ordered
+        .is_some_and(|ordered| is_subtype(db, platform, &Ty::class(class), &Ty::class(ordered)))
+    {
         let annotation = find_annotation(list, db, ORDER)?;
         return value_expr(annotation).and_then(|expr| eval_int(db, sema, file, &expr));
     }
@@ -368,20 +371,25 @@ fn scopes_of(db: &dyn Db, class: ClassId) -> Vec<String> {
 /// 给 pointcut 设置声明它的类的作用域。`@annotation` / `@within` 里不带通配符的名字在作用域
 /// 里找不到类型时返回 `None`：整条表达式（advice 或 `@Pointcut` 定义）不参与匹配，等同
 /// Spring 的 "no match for this type name"。
-fn scope_pointcut(db: &dyn Db, class: ClassId, pointcut: Pointcut) -> Option<Pointcut> {
+fn scope_pointcut(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    pointcut: Pointcut,
+) -> Option<Pointcut> {
     let scopes = scopes_of(db, class);
     for name in pointcut.annotation_types() {
         if name.contains('*') || name.contains("..") {
             continue;
         }
         let found = if name.contains('.') {
-            class_by_name(db, name).is_some()
+            class_by_name(db, platform, name).is_some()
         } else {
             scopes
                 .iter()
                 .map(|scope| format!("{scope}.{name}"))
                 .chain(std::iter::once(name.to_owned()))
-                .any(|candidate| class_by_name(db, &candidate).is_some())
+                .any(|candidate| class_by_name(db, platform, &candidate).is_some())
         };
         if !found {
             return None;
@@ -393,6 +401,7 @@ fn scope_pointcut(db: &dyn Db, class: ClassId, pointcut: Pointcut) -> Option<Poi
 /// 文件里的切面及其 advice（`pointcut` 还没有展开具名引用）。
 #[salsa::tracked]
 fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
+    let platform = hir::Platform::of_file(db, file);
     let text: &str = file.text(db);
     if !text.contains("@Aspect") && !text.contains("aspectj.lang.annotation") {
         return Arc::new(Vec::new());
@@ -436,7 +445,7 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
             };
             let Some(pointcut) = pointcut_text(annotation)
                 .and_then(|text| parse(&text).ok())
-                .and_then(|pointcut| scope_pointcut(db, class, pointcut))
+                .and_then(|pointcut| scope_pointcut(db, platform, class, pointcut))
             else {
                 continue;
             };
@@ -471,6 +480,7 @@ fn workspace_advices(db: &dyn Db) -> Arc<Vec<Advice>> {
 /// 文件里 `@Pointcut` 方法定义的具名 pointcut：`(声明类型全限定名, 名字, 表达式)`。
 #[salsa::tracked]
 fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
+    let platform = hir::Platform::of_file(db, file);
     let text: &str = file.text(db);
     if !text.contains("@Pointcut") && !text.contains("aspectj.lang.annotation") {
         return Arc::new(Vec::new());
@@ -495,7 +505,7 @@ fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Po
             };
             let Some(pointcut) = pointcut_text(annotation)
                 .and_then(|text| parse(&text).ok())
-                .and_then(|pointcut| scope_pointcut(db, class, pointcut))
+                .and_then(|pointcut| scope_pointcut(db, platform, class, pointcut))
             else {
                 continue;
             };
@@ -556,8 +566,9 @@ fn param_type(
     file: SourceFile,
     param: &ast::Param,
 ) -> Option<String> {
+    let platform = hir::Platform::of_file(db, file);
     let ty = sema.resolve_type(file, &param.ty()?);
-    let mut name = ty.erasure(db).display_qualified(db);
+    let mut name = ty.erasure(db, platform).display_qualified(db);
     if param.is_varargs() {
         name.push_str("[]");
     }
@@ -582,6 +593,7 @@ fn proxyable(method: &ast::MethodDecl) -> bool {
 /// 文件里的方法连接点（构造器、静态初始化块以及 Spring 代理不到的方法不算）。
 #[salsa::tracked]
 fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
+    let platform = hir::Platform::of_file(db, file);
     let file_id = file.file_id(db);
     let sema = Semantics::new(db);
     // 要扫工作区的每个文件：不把语法树留到下一个 revision
@@ -629,7 +641,7 @@ fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
                 .return_type()
                 .map(|ty| {
                     sema.resolve_type(file, &ty)
-                        .erasure(db)
+                        .erasure(db, platform)
                         .display_qualified(db)
                 })
                 .unwrap_or_else(|| "?".to_owned());
@@ -684,13 +696,13 @@ fn workspace_join_points(db: &dyn Db) -> Arc<Vec<JoinPoint>> {
 
 /// 按点分的全限定名找类型；成员类也用点分（`com.a.Outer.Inner`），从右往左把点换成 `$`
 /// 依次试。不按简单名猜：不带点的名字已经按作用域补全了包名。
-fn class_by_name(db: &dyn Db, name: &str) -> Option<ClassId> {
+fn class_by_name(db: &dyn Db, platform: hir::Platform, name: &str) -> Option<ClassId> {
     if name.contains('*') || name.contains("..") || name.contains("[]") || name.contains('?') {
         return None;
     }
     let mut binary_name = name.replace('.', "/");
     loop {
-        if let Some(class) = lookup_class(db, &binary_name) {
+        if let Some(class) = lookup_class(db, platform, &binary_name) {
             return Some(class);
         }
         let i = binary_name.rfind('/')?;
@@ -733,16 +745,18 @@ impl JoinPointContext for Context<'_> {
     }
 
     fn is_subtype(&self, type_name: &str, of_type_name: &str) -> bool {
+        let platform = hir::Platform::of_class(self.db, self.point.class);
         // 声明类型直接用连接点自己的类，不按名字再找一次
         let actual = if type_name == self.point.type_name {
             Some(self.point.class)
         } else {
-            class_by_name(self.db, type_name)
+            class_by_name(self.db, platform, type_name)
         };
-        let (Some(actual), Some(base)) = (actual, class_by_name(self.db, of_type_name)) else {
+        let (Some(actual), Some(base)) = (actual, class_by_name(self.db, platform, of_type_name))
+        else {
             return false;
         };
-        is_subtype(self.db, &Ty::class(actual), &Ty::class(base))
+        is_subtype(self.db, platform, &Ty::class(actual), &Ty::class(base))
     }
 }
 

@@ -52,6 +52,8 @@ enum Part {
 pub(crate) struct View<'db> {
     pub(crate) db: &'db dyn Db,
     pub(crate) file: SourceFile,
+    /// 文件的平台
+    pub(crate) platform: hir::Platform,
     pub(crate) sema: Semantics<'db>,
     /// 语法树的根：文件的语法树，或者体的语法树
     pub(crate) root: SyntaxNode,
@@ -77,6 +79,7 @@ impl<'db> View<'db> {
         View {
             db,
             file,
+            platform: hir::Platform::of_file(db, file),
             sema: Semantics::new(db),
             root: base_db::parse(db, file).syntax_node(),
             text: Cow::Borrowed(file.text(db)),
@@ -106,6 +109,7 @@ impl<'db> View<'db> {
         View {
             db,
             file,
+            platform: hir::Platform::of_file(db, file),
             sema: Semantics::new(db),
             root: base_db::parse(db, file).syntax_node(),
             text: Cow::Borrowed(file.text(db)),
@@ -130,6 +134,7 @@ impl<'db> View<'db> {
         Some(View {
             db,
             file,
+            platform: hir::Platform::of_file(db, file),
             sema,
             text: Cow::Owned(root.text().to_string()),
             root,

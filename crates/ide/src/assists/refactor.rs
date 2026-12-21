@@ -490,7 +490,7 @@ fn extracted_throws(
         .filter(|ty| {
             !thrown
                 .iter()
-                .any(|other| other != *ty && hir::is_subtype(ctx.db, ty, other))
+                .any(|other| other != *ty && hir::is_subtype(ctx.db, ctx.platform(), ty, other))
         })
         .collect();
     if thrown.is_empty() {
@@ -1984,7 +1984,7 @@ pub(super) fn anonymous_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     else {
         return;
     };
-    let Some(functional) = hir::functional_method(db, &ty) else {
+    let Some(functional) = hir::functional_method(db, ctx.platform(), &ty) else {
         return;
     };
     let matches_interface = class_data(db, functional.id.class)
@@ -2028,11 +2028,11 @@ pub(super) fn anonymous_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .any(|r| match ctx.sema.classify_name_ref(ctx.file, &r) {
             Some(Definition::Method(m)) => {
                 !hir::method_flags(db, m).is_some_and(|f| f.is_static())
-                    && hir::is_subtype(db, &ty, &Ty::class(m.class))
+                    && hir::is_subtype(db, ctx.platform(), &ty, &Ty::class(m.class))
             }
             Some(Definition::Field(f)) => {
                 !hir::field_flags(db, f).is_some_and(|f| f.is_static())
-                    && hir::is_subtype(db, &ty, &Ty::class(f.class))
+                    && hir::is_subtype(db, ctx.platform(), &ty, &Ty::class(f.class))
             }
             Some(_) => false,
             None => r

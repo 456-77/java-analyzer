@@ -37,7 +37,7 @@ struct Candidate {
 
 fn candidates(view: &View<'_>) -> Vec<Candidate> {
     let db = view.db;
-    let serializable = hir::lookup_class(db, "java/io/Serializable");
+    let serializable = hir::lookup_class(db, view.platform, "java/io/Serializable");
     let mut res = Vec::new();
     for decl in view.nodes().filter_map(ast::FieldDecl::cast) {
         let declarators: Vec<_> = decl.declarators().collect();
@@ -70,7 +70,9 @@ fn candidates(view: &View<'_>) -> Vec<Candidate> {
         if flags.contains(Modifiers::VOLATILE) || flags.contains(Modifiers::TRANSIENT) {
             continue;
         }
-        if serializable.is_some_and(|s| hir::find_super(db, &Ty::class(field.class), s).is_some()) {
+        if serializable.is_some_and(|s| {
+            hir::find_super(db, view.platform, &Ty::class(field.class), s).is_some()
+        }) {
             continue;
         }
         let (Some(name), Some(ty)) = (declarator.name(), decl.ty()) else {

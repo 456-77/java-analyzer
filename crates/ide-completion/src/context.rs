@@ -213,6 +213,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) sema: Semantics<'a>,
     pub(crate) config: &'a CompletionConfig,
     pub(crate) file: SourceFile,
+    /// 文件的平台
+    pub(crate) platform: hir::Platform,
     pub(crate) offset: TextSize,
     pub(crate) original_root: SyntaxNode,
     /// 可见性检查共用的包名，不随候选类型改变。
@@ -321,6 +323,7 @@ impl<'a> CompletionContext<'a> {
         offset: TextSize,
         config: &'a CompletionConfig,
     ) -> Option<CompletionContext<'a>> {
+        let platform = hir::Platform::of_file(db, file);
         let text: &'a str = file.text(db);
         let pos = usize::from(offset);
         if pos > text.len() || !text.is_char_boundary(pos) {
@@ -455,6 +458,7 @@ impl<'a> CompletionContext<'a> {
             sema,
             config,
             file,
+            platform,
             offset,
             original_root,
             package: std::cell::OnceCell::new(),
@@ -501,8 +505,8 @@ impl<'a> CompletionContext<'a> {
                 ctx.local_classes = ctx.sema.local_classes_at(file, &scope_node);
             }
             if matches!(ctx.kind, ContextKind::JavadocType { throws: true, .. }) {
-                ctx.expected_ty =
-                    Some(Ty::well_known(db, "java/lang/Throwable")).filter(|ty| !ty.is_unknown());
+                ctx.expected_ty = Some(Ty::well_known(db, platform, "java/lang/Throwable"))
+                    .filter(|ty| !ty.is_unknown());
             }
             return Some(ctx);
         }
@@ -813,8 +817,12 @@ impl<'a> CompletionContext<'a> {
                 match clause {
                     Some((SyntaxKind::THROWS_CLAUSE, _))
                     | Some((SyntaxKind::PARAM, Some(SyntaxKind::CATCH_CLAUSE))) => {
-                        self.expected_ty = Some(Ty::well_known(self.db, "java/lang/Throwable"))
-                            .filter(|ty| !ty.is_unknown());
+                        self.expected_ty = Some(Ty::well_known(
+                            self.db,
+                            self.platform,
+                            "java/lang/Throwable",
+                        ))
+                        .filter(|ty| !ty.is_unknown());
                     }
                     Some((SyntaxKind::IMPLEMENTS_CLAUSE, _))
                     | Some((
@@ -1051,7 +1059,7 @@ impl<'a> CompletionContext<'a> {
                 self.sema.type_of_expr(self.file, &lhs)?
             }
             SyntaxKind::IF_STMT | SyntaxKind::WHILE_STMT | SyntaxKind::DO_WHILE_STMT => Ty::BOOLEAN,
-            SyntaxKind::THROW_STMT => Ty::well_known(self.db, "java/lang/Throwable"),
+            SyntaxKind::THROW_STMT => Ty::well_known(self.db, self.platform, "java/lang/Throwable"),
             // 二元运算的右操作数：按左边的类型和运算符推出来
             SyntaxKind::BINARY_EXPR => {
                 let binary = ast::BinaryExpr::cast(parent)?;
@@ -1116,7 +1124,7 @@ impl<'a> CompletionContext<'a> {
                 let sig = method_sig(self.db, method);
                 let chosen = candidate.filter(|c| c.id == method);
                 let params = match chosen {
-                    Some(c) => c.param_tys(self.db),
+                    Some(c) => c.param_tys(self.db, self.platform),
                     None => sig.params.clone(),
                 };
                 let last = params.len().checked_sub(1)?;
@@ -1151,7 +1159,7 @@ impl<'a> CompletionContext<'a> {
         if var.owner != GenericOwner::Method(candidate.id) || !is_class_class(self.db, *class) {
             return param;
         }
-        let ret = candidate.ret_ty(self.db);
+        let ret = candidate.ret_ty(self.db, self.platform);
         let bound = arg_list
             .parent()
             .and_then(|call| self.expected_type_of(&call))
@@ -1159,7 +1167,7 @@ impl<'a> CompletionContext<'a> {
                 // 返回值就是 `E` 本身（`<A> A find(Class<A>)`）：目标类型直接就是 `E`
                 Ty::TypeParam(p) if p == *var => {
                     // 目标是 `Object` 时什么类型都行，不给 `Object.class`
-                    let target = target.boxed(self.db);
+                    let target = target.boxed(self.db, self.platform);
                     let usable = !target.is_wildcard()
                         && !target.contains_unknown()
                         && target
@@ -1168,7 +1176,7 @@ impl<'a> CompletionContext<'a> {
                     usable.then_some(target)
                 }
                 _ => {
-                    let sup = hir::find_super(self.db, &ret, target.as_class()?)?;
+                    let sup = hir::find_super(self.db, self.platform, &ret, target.as_class()?)?;
                     bind_type_param(self.db, &sup, &target, *var)
                 }
             });
@@ -1214,7 +1222,7 @@ impl<'a> CompletionContext<'a> {
         let mut tys: Vec<Ty> = Vec::new();
         for candidate in &info.candidates {
             let sig = method_sig(self.db, candidate.id);
-            let params = candidate.param_tys(self.db);
+            let params = candidate.param_tys(self.db, self.platform);
             let last = params.len().checked_sub(1);
             let fits_count = if sig.varargs {
                 last.is_some_and(|last| args.len() > last)
@@ -1241,9 +1249,12 @@ impl<'a> CompletionContext<'a> {
                     .iter()
                     .enumerate()
                     .all(|(i, arg)| match (arg, param_at(i)) {
-                        (Some(arg), Some(param)) => {
-                            is_assignable(self.db, arg, &param.erasure(self.db))
-                        }
+                        (Some(arg), Some(param)) => is_assignable(
+                            self.db,
+                            self.platform,
+                            arg,
+                            &param.erasure(self.db, self.platform),
+                        ),
                         _ => true,
                     });
             if !accepts_written {

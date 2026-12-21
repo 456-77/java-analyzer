@@ -13,6 +13,7 @@ mod lombok;
 mod lombok_expand;
 mod lower;
 mod modules;
+mod platform;
 mod resolver;
 mod signatures;
 mod visibility;
@@ -51,6 +52,7 @@ pub use crate::{
         has_source_modules, module_graph, module_import_candidates, module_imports, ModuleGraph,
         ModuleInfo,
     },
+    platform::Platform,
     resolver::{
         local_class_declared_later, local_class_owner, lookup_class_in_scope, member_type,
         on_demand_import_candidates, resolve_qualified_class, resolve_qualified_class_from,

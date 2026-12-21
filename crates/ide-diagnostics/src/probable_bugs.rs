@@ -122,6 +122,7 @@ fn check_division(
 
 fn check_thread_run(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     call: &ast::MethodCall,
     out: &mut Vec<Diagnostic>,
@@ -139,8 +140,8 @@ fn check_thread_run(
         return None;
     };
     let ty = result.type_of(receiver.syntax().text_range())?;
-    let thread = hir::lookup_class(db, "java/lang/Thread")?;
-    hir::find_super(db, ty, thread)?;
+    let thread = hir::lookup_class(db, platform, "java/lang/Thread")?;
+    hir::find_super(db, platform, ty, thread)?;
     out.push(Diagnostic {
         range: name.syntax().text_range(),
         message: base_db::trs!(
@@ -293,7 +294,7 @@ fn check_equals_hash_code(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         // `hashCode` 要是从 `Object` 继承来的才有问题（父类可能已经按内容实现了）；
         // 接口里的抽象声明不算
         let (missing, arity) = ("hashCode", 0);
-        let inherited_from_object = hir::all_methods(db, &Ty::class(class))
+        let inherited_from_object = hir::all_methods(db, view.platform, &Ty::class(class))
             .iter()
             .filter(|c| {
                 class_header(db, c.id.class).is_some_and(|d| {
@@ -359,7 +360,7 @@ pub(crate) fn probable_bugs(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         continue;
                     }
                     let result = result.get_or_insert_with(|| body.result(view));
-                    check_thread_run(db, result, &call, out);
+                    check_thread_run(db, view.platform, result, &call, out);
                 }
                 _ => {}
             }

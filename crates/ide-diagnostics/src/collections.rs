@@ -78,11 +78,12 @@ struct Usage {
     escaped: bool,
 }
 
-fn is_collection(db: &dyn Db, ty: &Ty) -> bool {
+fn is_collection(db: &dyn Db, platform: hir::Platform, ty: &Ty) -> bool {
     ["java/util/Collection", "java/util/Map"]
         .iter()
         .any(|name| {
-            hir::lookup_class(db, name).is_some_and(|c| hir::find_super(db, ty, c).is_some())
+            hir::lookup_class(db, platform, name)
+                .is_some_and(|c| hir::find_super(db, platform, ty, c).is_some())
         })
 }
 
@@ -165,9 +166,15 @@ fn classify(expr: &SyntaxNode, usage: &mut Usage) {
     }
 }
 
-fn check_body(db: &dyn Db, result: &InferenceResult, node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+fn check_body(
+    db: &dyn Db,
+    platform: hir::Platform,
+    result: &InferenceResult,
+    node: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
     for (index, local) in result.locals().iter().enumerate() {
-        if local.kind != LocalKind::Local || !is_collection(db, &local.ty) {
+        if local.kind != LocalKind::Local || !is_collection(db, platform, &local.ty) {
             continue;
         }
         let Some(name) = node
@@ -271,7 +278,7 @@ pub(crate) fn mismatched_collections(view: &View<'_>, out: &mut Vec<Diagnostic>)
         if !result.locals().iter().any(|l| l.kind == LocalKind::Local) {
             continue;
         }
-        check_body(view.db, &result, &body.node, out);
+        check_body(view.db, view.platform, &result, &body.node, out);
     }
 }
 
@@ -312,13 +319,15 @@ pub(crate) fn mismatched_collection_fields(view: &View<'_>, out: &mut Vec<Diagno
         let Some(hir::BodyId::Field(field)) = view.body_of(declarator.syntax()) else {
             continue;
         };
-        let serializable = hir::lookup_class(db, "java/io/Serializable")
-            .is_some_and(|s| hir::find_super(db, &Ty::class(field.class), s).is_some());
+        let serializable = hir::lookup_class(db, view.platform, "java/io/Serializable")
+            .is_some_and(|s| {
+                hir::find_super(db, view.platform, &Ty::class(field.class), s).is_some()
+            });
         if serializable {
             continue;
         }
         let ty = hir::field_ty(db, field);
-        if !is_collection(db, &ty) {
+        if !is_collection(db, view.platform, &ty) {
             continue;
         }
         let Some(name) = declarator.name() else {

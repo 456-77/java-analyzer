@@ -75,6 +75,7 @@ fn closes(stmt: &ast::Stmt, var: &str) -> bool {
 
 pub(crate) fn check(
     db: &dyn Db,
+    platform: hir::Platform,
     text: &str,
     result: &InferenceResult,
     try_stmt: &ast::TryStmt,
@@ -133,9 +134,9 @@ pub(crate) fn check(
     }
     // 类型实现了 AutoCloseable
     let local = result.local_at_decl(name.syntax().text_range())?;
-    let closeable = hir::lookup_class(db, "java/lang/AutoCloseable")?;
+    let closeable = hir::lookup_class(db, platform, "java/lang/AutoCloseable")?;
     let ty = &result.local(local).ty;
-    if !matches!(ty, hir::Ty::Class(..)) || hir::find_super(db, ty, closeable).is_none() {
+    if !matches!(ty, hir::Ty::Class(..)) || hir::find_super(db, platform, ty, closeable).is_none() {
         return None;
     }
     let try_kw = try_stmt

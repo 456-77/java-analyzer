@@ -197,8 +197,12 @@ fn unsupported(db: &dyn Db, def: &Definition, kind: InvertBooleanKind) -> Option
             let functional = rename::method_family(db, *method)
                 .into_iter()
                 .any(|member| {
-                    hir::functional_method(db, &hir::this_ty(db, member.class))
-                        .is_some_and(|candidate| candidate.id == member)
+                    hir::functional_method(
+                        db,
+                        hir::Platform::of_class(db, member.class),
+                        &hir::this_ty(db, member.class),
+                    )
+                    .is_some_and(|candidate| candidate.id == member)
                 });
             functional.then(|| {
                 error(base_db::tr!(

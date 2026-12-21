@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use base_db::Db;
-use hir_def::{class_header, lookup_class, ClassId, GenericOwner, PrimitiveType, TypeParamId};
+use hir_def::{
+    class_header, lookup_class, ClassId, GenericOwner, Platform, PrimitiveType, TypeParamId,
+};
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Wildcard {
@@ -50,17 +52,17 @@ impl Ty {
         Ty::Array(Arc::new(element))
     }
 
-    /// 按二进制名构造非泛型类类型；类不存在时为 `Unknown`。
-    pub fn well_known(db: &dyn Db, binary_name: &str) -> Ty {
-        lookup_class(db, binary_name).map_or(Ty::Unknown, Ty::class)
+    /// 按二进制名构造非泛型类类型（在平台 `platform` 里查找）；类不存在时为 `Unknown`。
+    pub fn well_known(db: &dyn Db, platform: Platform, binary_name: &str) -> Ty {
+        lookup_class(db, platform, binary_name).map_or(Ty::Unknown, Ty::class)
     }
 
-    pub fn object(db: &dyn Db) -> Ty {
-        Ty::well_known(db, "java/lang/Object")
+    pub fn object(db: &dyn Db, platform: Platform) -> Ty {
+        Ty::well_known(db, platform, "java/lang/Object")
     }
 
-    pub fn string(db: &dyn Db) -> Ty {
-        Ty::well_known(db, "java/lang/String")
+    pub fn string(db: &dyn Db, platform: Platform) -> Ty {
+        Ty::well_known(db, platform, "java/lang/String")
     }
 
     pub const BOOLEAN: Ty = Ty::Primitive(PrimitiveType::Boolean);
@@ -117,9 +119,9 @@ impl Ty {
     }
 
     /// 基本类型装箱；其它类型原样返回。
-    pub fn boxed(&self, db: &dyn Db) -> Ty {
+    pub fn boxed(&self, db: &dyn Db, platform: Platform) -> Ty {
         match self {
-            Ty::Primitive(p) => Ty::well_known(db, p.boxed_class()),
+            Ty::Primitive(p) => Ty::well_known(db, platform, p.boxed_class()),
             other => other.clone(),
         }
     }
@@ -134,50 +136,53 @@ impl Ty {
     }
 
     /// 通配符取上界（`? extends T` → `T`，`?` / `? super T` → `Object`）；其它类型原样返回。
-    pub fn upper_bound(&self, db: &dyn Db) -> Ty {
+    pub fn upper_bound(&self, db: &dyn Db, platform: Platform) -> Ty {
         match self {
             Ty::Wildcard(Wildcard::Extends(bound)) => (**bound).clone(),
             Ty::Wildcard(Wildcard::Capture { upper, .. }) => (**upper).clone(),
-            Ty::Wildcard(_) => Ty::object(db),
+            Ty::Wildcard(_) => Ty::object(db, platform),
             other => other.clone(),
         }
     }
 
     /// 通配符取"用作值时最有用"的界（`? super T` → `T`）。用于给 lambda 参数定型。
-    pub fn wildcard_bound(&self, db: &dyn Db) -> Ty {
+    pub fn wildcard_bound(&self, db: &dyn Db, platform: Platform) -> Ty {
         match self {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => (**bound).clone(),
             Ty::Wildcard(Wildcard::Capture { upper, lower }) => lower
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(|| (**upper).clone()),
-            Ty::Wildcard(Wildcard::Unbounded) => Ty::object(db),
+            Ty::Wildcard(Wildcard::Unbounded) => Ty::object(db, platform),
             other => other.clone(),
         }
     }
 
     /// 类型擦除（JLS 4.6）：去掉类型实参，类型变量换成它第一个上界的擦除（没有上界时是
     /// `Object`），交叉类型取第一个成员。推断不出来的部分保持 `Unknown`。
-    pub fn erasure(&self, db: &dyn Db) -> Ty {
-        self.erasure_inner(db, 0)
+    pub fn erasure(&self, db: &dyn Db, platform: Platform) -> Ty {
+        self.erasure_inner(db, platform, 0)
     }
 
-    fn erasure_inner(&self, db: &dyn Db, depth: u32) -> Ty {
+    fn erasure_inner(&self, db: &dyn Db, platform: Platform, depth: u32) -> Ty {
         // `<T extends U, U extends T>` 这类非法的循环上界
         if depth > 16 {
             return Ty::Unknown;
         }
         match self {
             Ty::Class(id, _) => Ty::class(*id),
-            Ty::Array(element) => Ty::array(element.erasure_inner(db, depth + 1)),
+            Ty::Array(element) => Ty::array(element.erasure_inner(db, platform, depth + 1)),
             Ty::TypeParam(id) => match crate::lower::type_param_bounds(db, *id).first() {
-                Some(bound) => bound.erasure_inner(db, depth + 1),
-                None => Ty::object(db),
+                Some(bound) => bound.erasure_inner(db, platform, depth + 1),
+                None => Ty::object(db, platform),
             },
-            Ty::Intersection(list) => list
-                .first()
-                .map_or(Ty::Unknown, |first| first.erasure_inner(db, depth + 1)),
-            Ty::Wildcard(_) => self.upper_bound(db).erasure_inner(db, depth + 1),
+            Ty::Intersection(list) => list.first().map_or(Ty::Unknown, |first| {
+                first.erasure_inner(db, platform, depth + 1)
+            }),
+            Ty::Wildcard(_) => {
+                self.upper_bound(db, platform)
+                    .erasure_inner(db, platform, depth + 1)
+            }
             other => other.clone(),
         }
     }
@@ -508,7 +513,7 @@ impl Subst {
     /// 后面的依次是外层类的（`Outer<String>.Inner` 是 `[String]`），见 [`Ty::Class`] 的约定。
     /// 本类的实参个数不符（原始类型）时，本类的参数擦除为 `Object`；外层没有给出实参时保持原样
     /// （在 `Outer<T>.Inner` 自己里面，`T` 就是作用域里的那个类型变量）。
-    pub fn for_class(db: &dyn Db, class: ClassId, args: &[Ty]) -> Subst {
+    pub fn for_class(db: &dyn Db, platform: Platform, class: ClassId, args: &[Ty]) -> Subst {
         let Some(data) = class_header(db, class) else {
             return Subst::empty();
         };
@@ -522,7 +527,7 @@ impl Subst {
                     idx: i as u32,
                 };
                 let ty = if raw {
-                    Ty::TypeParam(id).erasure(db)
+                    Ty::TypeParam(id).erasure(db, platform)
                 } else {
                     args[i].clone()
                 };
@@ -553,15 +558,20 @@ impl Subst {
     /// 每个通配符成为一个新的类型变量，上界是通配符上界和类型参数声明上界的交，`? super`
     /// 捕获时还有下界。`interface Spec<S extends HeadersSpec<S>>` 的 `Spec<?>` 上 `S uri()`
     /// 的结果是 `HeadersSpec<..>` 的子类型，可以接着调用它的方法。
-    pub fn for_member_access(db: &dyn Db, class: ClassId, args: &[Ty]) -> Subst {
-        let plain = Subst::for_class(db, class, args);
+    pub fn for_member_access(
+        db: &dyn Db,
+        platform: hir_def::Platform,
+        class: ClassId,
+        args: &[Ty],
+    ) -> Subst {
+        let plain = Subst::for_class(db, platform, class, args);
         if !args.iter().any(Ty::is_wildcard) {
             return plain;
         }
         let entries = plain
             .entries
             .iter()
-            .map(|(id, ty)| (*id, capture_arg(db, *id, ty, &plain)))
+            .map(|(id, ty)| (*id, capture_arg(db, platform, *id, ty, &plain)))
             .collect();
         Subst { entries }
     }
@@ -570,14 +580,14 @@ impl Subst {
     /// 往上走，父类型里的成员也能用上子类型的声明上界：`FooBuilder<?, ?>`
     /// （`B extends FooBuilder<C, B>`）上继承自 `ParentBuilder<C, B>` 的 `B name(..)` 返回的
     /// 仍是 `FooBuilder`。
-    pub fn capture_receiver(db: &dyn Db, receiver: &Ty) -> Ty {
+    pub fn capture_receiver(db: &dyn Db, platform: hir_def::Platform, receiver: &Ty) -> Ty {
         let Ty::Class(class, args) = receiver else {
             return receiver.clone();
         };
         if !args.iter().any(Ty::is_wildcard) {
             return receiver.clone();
         }
-        let subst = Subst::for_member_access(db, *class, args);
+        let subst = Subst::for_member_access(db, platform, *class, args);
         // 原始类型时条目数是本类的类型参数个数，和写出的实参对不上：保持原样
         if subst.entries.is_empty() || subst.entries.len() > args.len() {
             return receiver.clone();
@@ -588,9 +598,9 @@ impl Subst {
     }
 
     /// 接收者类型对应的替换（非类类型为空）。
-    pub fn for_receiver(db: &dyn Db, receiver: &Ty) -> Subst {
+    pub fn for_receiver(db: &dyn Db, platform: Platform, receiver: &Ty) -> Subst {
         match receiver {
-            Ty::Class(class, args) => Subst::for_class(db, *class, args),
+            Ty::Class(class, args) => Subst::for_class(db, platform, *class, args),
             _ => Subst::empty(),
         }
     }
@@ -598,7 +608,13 @@ impl Subst {
 
 /// 一个通配符实参捕获出来的类型变量。上界取通配符上界和声明上界里最具体的那些（互不为
 /// 子类型时保留成交叉类型），下界只有 `? super L` 有。已经是捕获变量的原样返回。
-fn capture_arg(db: &dyn Db, id: TypeParamId, arg: &Ty, plain: &Subst) -> Ty {
+fn capture_arg(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    id: TypeParamId,
+    arg: &Ty,
+    plain: &Subst,
+) -> Ty {
     let Ty::Wildcard(wildcard) = arg else {
         return arg.clone();
     };
@@ -607,13 +623,13 @@ fn capture_arg(db: &dyn Db, id: TypeParamId, arg: &Ty, plain: &Subst) -> Ty {
     }
     let mut uppers: Vec<Ty> = Vec::new();
     if let Wildcard::Extends(bound) = wildcard {
-        push_upper_bound(db, &mut uppers, (**bound).clone());
+        push_upper_bound(db, platform, &mut uppers, (**bound).clone());
     }
     for declared in crate::lower::type_param_bounds(db, id).iter() {
-        push_upper_bound(db, &mut uppers, declared.subst(plain));
+        push_upper_bound(db, platform, &mut uppers, declared.subst(plain));
     }
     let upper = match uppers.as_slice() {
-        [] => Ty::object(db),
+        [] => Ty::object(db, platform),
         [single] => single.clone(),
         several => Ty::Intersection(several.into()),
     };
@@ -629,7 +645,7 @@ fn capture_arg(db: &dyn Db, id: TypeParamId, arg: &Ty, plain: &Subst) -> Ty {
 
 /// 把一个上界候选并进列表：比已有的更具体就替换掉它，更宽或者相同就丢掉，互不为子类型时
 /// 都保留（调用方会把它们合成交叉类型）。
-fn push_upper_bound(db: &dyn Db, uppers: &mut Vec<Ty>, candidate: Ty) {
+fn push_upper_bound(db: &dyn Db, platform: hir_def::Platform, uppers: &mut Vec<Ty>, candidate: Ty) {
     if candidate.contains_unknown() {
         return;
     }
@@ -645,9 +661,9 @@ fn push_upper_bound(db: &dyn Db, uppers: &mut Vec<Ty>, candidate: Ty) {
     uppers.retain(|upper| !is_object(upper));
     let mut i = 0;
     while i < uppers.len() {
-        if definitely_subtype(db, &candidate, &uppers[i]) {
+        if definitely_subtype(db, platform, &candidate, &uppers[i]) {
             uppers.remove(i);
-        } else if definitely_subtype(db, &uppers[i], &candidate) {
+        } else if definitely_subtype(db, platform, &uppers[i], &candidate) {
             return;
         } else {
             i += 1;
@@ -658,9 +674,9 @@ fn push_upper_bound(db: &dyn Db, uppers: &mut Vec<Ty>, candidate: Ty) {
 
 /// 不受"类型变量目标从宽"影响的子类型关系：`is_subtype` 对 `X <: T`（T 是类型变量）总是
 /// 说 true，用来挑更具体的上界会把 `Object` 当成比 `E` 更窄。
-fn definitely_subtype(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
+fn definitely_subtype(db: &dyn Db, platform: hir_def::Platform, a: &Ty, b: &Ty) -> bool {
     if matches!(b, Ty::TypeParam(_)) {
         return a == b;
     }
-    crate::subtype::is_subtype(db, a, b)
+    crate::subtype::is_subtype(db, platform, a, b)
 }

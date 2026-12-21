@@ -632,13 +632,14 @@ fn lambda_body_expr(lambda: &ast::LambdaExpr) -> Option<ast::Expr> {
 /// 方法 `name` 在 `class` 里是否同时有 `arity` 个形参的静态和实例重载（这时 `T::m` 有歧义）。
 fn ambiguous_method_ref(
     db: &dyn base_db::Db,
+    platform: hir::Platform,
     class: hir::ClassId,
     name: &str,
     arity: usize,
 ) -> bool {
     let mut statics = false;
     let mut instances = false;
-    for candidate in hir::all_methods(db, &hir::this_ty(db, class)) {
+    for candidate in hir::all_methods(db, platform, &hir::this_ty(db, class)) {
         let Some(data) = class_data(db, candidate.id.class) else {
             continue;
         };
@@ -738,7 +739,13 @@ pub(super) fn lambda_to_method_ref(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                         else {
                             return;
                         };
-                        if ambiguous_method_ref(db, class, name.text().as_str(), params.len()) {
+                        if ambiguous_method_ref(
+                            db,
+                            ctx.platform(),
+                            class,
+                            name.text().as_str(),
+                            params.len(),
+                        ) {
                             return;
                         }
                         let Some(data) = class_data(db, class) else {
@@ -775,6 +782,7 @@ pub(super) fn lambda_to_method_ref(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                         if method_data.flags.is_static()
                             && ambiguous_method_ref(
                                 db,
+                                ctx.platform(),
                                 method.class,
                                 name.text().as_str(),
                                 params.len(),
@@ -814,10 +822,10 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(target) = ctx.sema.type_of_expr(ctx.file, &expr) else {
         return;
     };
-    let Some(sam) = hir::functional_method(db, &target) else {
+    let Some(sam) = hir::functional_method(db, ctx.platform(), &target) else {
         return;
     };
-    let param_tys = sam.param_tys(db);
+    let param_tys = sam.param_tys(db, ctx.platform());
     let arity = param_tys.len();
     // 形参名：按函数式接口方法的形参类型起名，重名时加序号
     let mut names: Vec<String> = Vec::new();

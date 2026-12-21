@@ -214,10 +214,10 @@ fn is_iterable(ctx: &CompletionContext<'_>, ty: &Ty) -> bool {
     if matches!(ty, Ty::Array(_)) {
         return true;
     }
-    let Some(iterable) = hir::lookup_class(ctx.db, "java/lang/Iterable") else {
+    let Some(iterable) = hir::lookup_class(ctx.db, ctx.platform, "java/lang/Iterable") else {
         return false;
     };
-    hir::find_super(ctx.db, ty, iterable).is_some()
+    hir::find_super(ctx.db, ctx.platform, ty, iterable).is_some()
 }
 
 /// `expr.var`、`expr.if` 之类的后缀模板。
@@ -256,8 +256,8 @@ pub(crate) fn postfix_templates(
     let iterable = receiver_ty.is_some_and(|ty| is_iterable(ctx, ty));
     let is_void = receiver_ty == Some(&Ty::Void);
     let is_throwable = receiver_ty.is_some_and(|ty| {
-        hir::lookup_class(ctx.db, "java/lang/Throwable")
-            .is_some_and(|t| hir::find_super(ctx.db, ty, t).is_some())
+        hir::lookup_class(ctx.db, ctx.platform, "java/lang/Throwable")
+            .is_some_and(|t| hir::find_super(ctx.db, ctx.platform, ty, t).is_some())
     });
 
     // 模板里用到的类需要 import 时，在调用 `add` 之前放进这里
@@ -294,8 +294,8 @@ pub(crate) fn postfix_templates(
             .is_some_and(|d| &*d.binary_name == "java/lang/String")
     });
     let is_collection = receiver_ty.is_some_and(|ty| {
-        hir::lookup_class(ctx.db, "java/util/Collection")
-            .is_some_and(|c| hir::find_super(ctx.db, ty, c).is_some())
+        hir::lookup_class(ctx.db, ctx.platform, "java/util/Collection")
+            .is_some_and(|c| hir::find_super(ctx.db, ctx.platform, ty, c).is_some())
     });
     let is_switchable = receiver_ty.is_some_and(|ty| match ty {
         Ty::Primitive(p) => !matches!(
@@ -642,7 +642,7 @@ pub(crate) fn override_methods(
         .map(|m| (m.name.as_str(), m.params.len()))
         .collect();
 
-    for candidate in all_methods(db, &this_ty(db, class)) {
+    for candidate in all_methods(db, ctx.platform, &this_ty(db, class)) {
         if candidate.id.class == class {
             continue;
         }
@@ -665,7 +665,7 @@ pub(crate) fn override_methods(
         }
 
         let params = render::method_params(db, candidate.id, &candidate.subst);
-        let ret = candidate.ret_ty(db);
+        let ret = candidate.ret_ty(db, ctx.platform);
         let visibility = if flags.visibility() == Visibility::Public || owner.is_interface() {
             "public "
         } else if flags.visibility() == Visibility::Protected {
@@ -797,7 +797,7 @@ pub(crate) fn accessor_methods(
     let Some(generated) = Generated::new(ctx, at) else {
         return;
     };
-    let existing: Vec<(SmolStr, usize)> = all_methods(db, &this_ty(db, class))
+    let existing: Vec<(SmolStr, usize)> = all_methods(db, ctx.platform, &this_ty(db, class))
         .iter()
         .filter_map(|m| {
             let owner = class_data(db, m.id.class)?;
@@ -916,7 +916,9 @@ pub(crate) fn type_args_from_expected(
     };
     // 这个类作为期望类型时的样子（`AbstractList<E>` → `List<E>`），把期望的实参对回自己的类型参数
     let generic = this_ty(db, class);
-    let Some(Ty::Class(_, super_args)) = hir::find_super(db, &generic, *expected_class) else {
+    let Some(Ty::Class(_, super_args)) =
+        hir::find_super(db, ctx.platform, &generic, *expected_class)
+    else {
         return None;
     };
     if super_args.len() != expected_args.len() {
@@ -981,7 +983,7 @@ pub(crate) fn anonymous_stubs_for(
     indent: &str,
 ) -> Option<AnonymousStubs> {
     let db = ctx.db;
-    let candidates = all_methods(db, ty);
+    let candidates = all_methods(db, ctx.platform, ty);
     // 需要实现的抽象方法。接口里重新声明成抽象的 `Object` 方法（`equals` 之类）不用实现，
     // 抽象类里重新声明成抽象的要实现
     let mut abstract_methods = Vec::new();
@@ -1040,8 +1042,8 @@ pub(crate) fn anonymous_stubs_for(
             return None;
         }
         let params = render::method_params(db, candidate.id, &candidate.subst);
-        let ret = candidate.ret_ty(db);
-        for sig_ty in candidate.param_tys(db).iter().chain([&ret]) {
+        let ret = candidate.ret_ty(db, ctx.platform);
+        for sig_ty in candidate.param_tys(db, ctx.platform).iter().chain([&ret]) {
             classes_in(sig_ty, &mut classes);
         }
         let visibility = if method.flags.visibility() == Visibility::Public || owner.is_interface()
@@ -1094,9 +1096,9 @@ pub(crate) fn anonymous_stubs_for(
 /// 擦除后的形参类型，用来判断两个方法是不是同一个签名。
 fn erased_params(ctx: &CompletionContext<'_>, candidate: &hir::MethodCandidate) -> Vec<Ty> {
     candidate
-        .param_tys(ctx.db)
+        .param_tys(ctx.db, ctx.platform)
         .iter()
-        .map(|param| param.erasure(ctx.db))
+        .map(|param| param.erasure(ctx.db, ctx.platform))
         .collect()
 }
 

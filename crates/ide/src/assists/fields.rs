@@ -498,7 +498,7 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .map(|m| (m.name.to_string(), m.params.len()))
         .collect();
     let mut members: Vec<Vec<String>> = Vec::new();
-    for candidate in hir::all_methods(db, &field_ty) {
+    for candidate in hir::all_methods(db, ctx.platform(), &field_ty) {
         let Some(owner) = class_data(db, candidate.id.class) else {
             continue;
         };
@@ -523,7 +523,7 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             .iter()
             .filter_map(|p| p.split_whitespace().last())
             .collect();
-        let ret = candidate.ret_ty(db);
+        let ret = candidate.ret_ty(db, ctx.platform());
         let type_params = if method.type_params.is_empty() {
             String::new()
         } else {

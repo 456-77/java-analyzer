@@ -131,7 +131,7 @@ pub(crate) fn new_of_expected_type(acc: &mut Completions, ctx: &CompletionContex
         .find(|(iface, _)| *iface == &*data.binary_name)
     {
         for name in *impls {
-            if let Some(class) = hir::lookup_class(db, name) {
+            if let Some(class) = hir::lookup_class(db, ctx.platform, name) {
                 candidates.push(class);
             }
         }
@@ -233,13 +233,13 @@ pub(crate) fn method_ref_fit(
     let targets = &ctx.method_ref_targets;
     let mut best = 0;
     for target in targets {
-        let Some(sam) = hir::functional_method(db, target) else {
+        let Some(sam) = hir::functional_method(db, ctx.platform, target) else {
             continue;
         };
         let sam_params: Vec<Ty> = sam
-            .param_tys(db)
+            .param_tys(db, ctx.platform)
             .iter()
-            .map(|ty| ty.wildcard_bound(db))
+            .map(|ty| ty.wildcard_bound(db, ctx.platform))
             .collect();
         let args = if type_receiver && !is_static {
             match sam_params.split_first() {
@@ -249,18 +249,23 @@ pub(crate) fn method_ref_fit(
         } else {
             &sam_params[..]
         };
-        let params = method.param_tys(db);
+        let params = method.param_tys(db, ctx.platform);
         if params.len() != args.len()
             || !args
                 .iter()
                 .zip(&params)
-                .all(|(arg, param)| hir::is_assignable(db, arg, param))
+                .all(|(arg, param)| hir::is_assignable(db, ctx.platform, arg, param))
         {
             continue;
         }
-        let sam_ret = sam.ret_ty(db);
+        let sam_ret = sam.ret_ty(db, ctx.platform);
         if sam_ret != Ty::Void
-            && !hir::is_assignable(db, &method.ret_ty(db), &sam_ret.wildcard_bound(db))
+            && !hir::is_assignable(
+                db,
+                ctx.platform,
+                &method.ret_ty(db, ctx.platform),
+                &sam_ret.wildcard_bound(db, ctx.platform),
+            )
         {
             continue;
         }
@@ -278,10 +283,10 @@ fn add_lambda(
     rank: i32,
 ) -> bool {
     let db = ctx.db;
-    let Some(method) = hir::functional_method(db, expected) else {
+    let Some(method) = hir::functional_method(db, ctx.platform, expected) else {
         return false;
     };
-    let params = method.param_tys(db);
+    let params = method.param_tys(db, ctx.platform);
     // 已经在作用域里的名字不拿来当形参名
     let mut taken: Vec<String> = crate::completions::visible_locals(ctx)
         .into_iter()
@@ -289,7 +294,7 @@ fn add_lambda(
         .collect();
     let mut names: Vec<String> = Vec::new();
     for ty in &params {
-        let name = lambda_param_name(db, &ty.wildcard_bound(db), &taken);
+        let name = lambda_param_name(db, &ty.wildcard_bound(db, ctx.platform), &taken);
         taken.push(name.clone());
         names.push(name);
     }
@@ -297,7 +302,7 @@ fn add_lambda(
         [one] => one.clone(),
         _ => format!("({})", names.join(", ")),
     };
-    let void = method.ret_ty(db) == Ty::Void;
+    let void = method.ret_ty(db, ctx.platform) == Ty::Void;
     let (label, body) = if void && params.is_empty() {
         (
             format!("{head} -> {{}}"),
@@ -382,12 +387,12 @@ fn anonymous_target(ctx: &CompletionContext<'_>, expected: &Ty) -> Option<Ty> {
                 idx: idx as u32,
             };
             match hir::type_param_bounds(db, param).as_slice() {
-                [] => bounded.push(Ty::object(db)),
+                [] => bounded.push(Ty::object(db, ctx.platform)),
                 [bound] if !bound.mentions_params_where(&|_| true) => bounded.push(bound.clone()),
                 _ => return None,
             }
         } else {
-            bounded.push(arg.wildcard_bound(db));
+            bounded.push(arg.wildcard_bound(db, ctx.platform));
         }
     }
     let args = bounded;
@@ -448,7 +453,7 @@ fn add_anonymous(
         return;
     };
     // 前缀为空时只给函数式接口
-    if ctx.prefix.is_empty() && hir::functional_method(db, &target).is_none() {
+    if ctx.prefix.is_empty() && hir::functional_method(db, ctx.platform, &target).is_none() {
         return;
     }
     if added.contains(&target) {
@@ -555,7 +560,7 @@ pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionConte
         return;
     };
     let mut added = 0;
-    for field in all_fields(db, &class_ty) {
+    for field in all_fields(db, ctx.platform, &class_ty) {
         if added >= 40 {
             break;
         }
@@ -567,7 +572,7 @@ pub(crate) fn constants_of_expected(acc: &mut Completions, ctx: &CompletionConte
         };
         if !f.flags.is_static()
             || !hir::is_accessible(db, f.flags, field.id.class, ctx.enclosing_class)
-            || !is_assignable(db, &field.ty, expected_ty)
+            || !is_assignable(db, ctx.platform, &field.ty, expected_ty)
             || !Completions::matches(ctx, &f.name)
         {
             continue;
@@ -699,7 +704,7 @@ pub(crate) fn annotation_value_extras(acc: &mut Completions, ctx: &CompletionCon
     let keys: Vec<(SmolStr, i32)> = own.chain(listed).collect();
     let mut subclasses: Vec<ClassId> = Vec::new();
     for (key, rank) in &keys {
-        let Some(class) = hir::class_by_key(db, key) else {
+        let Some(class) = hir::class_by_key(db, ctx.platform, key) else {
             continue;
         };
         let fits = match bound {
@@ -837,7 +842,7 @@ fn static_factories(
     let Some(data) = class_data(db, class) else {
         return;
     };
-    let expected_erased = expected_ty.erasure(db);
+    let expected_erased = expected_ty.erasure(db, ctx.platform);
     let mut picked: Vec<usize> = Vec::new();
     for (idx, m) in data.methods.iter().enumerate() {
         if m.is_constructor
@@ -852,7 +857,14 @@ fn static_factories(
             idx: idx as u32,
         };
         let ret = method_sig(db, id).ret.clone();
-        if ret == Ty::Void || !is_assignable(db, &ret.erasure(db), &expected_erased) {
+        if ret == Ty::Void
+            || !is_assignable(
+                db,
+                ctx.platform,
+                &ret.erasure(db, ctx.platform),
+                &expected_erased,
+            )
+        {
             continue;
         }
         match picked
@@ -979,10 +991,10 @@ fn plural(name: &str) -> String {
     }
 }
 
-fn is_collection(db: &dyn base_db::Db, class: ClassId) -> bool {
+fn is_collection(db: &dyn base_db::Db, platform: hir::Platform, class: ClassId) -> bool {
     ["java/util/Collection", "java/lang/Iterable"]
         .iter()
-        .filter_map(|name| lookup_class(db, name))
+        .filter_map(|name| lookup_class(db, platform, name))
         .any(|sup| sup == class || hir::is_subclass_of(db, class, sup))
 }
 
@@ -993,7 +1005,7 @@ fn class_names(db: &dyn base_db::Db, class: ClassId) -> Vec<String> {
 }
 
 /// 由声明的类型推出的变量名，最可能的排在前面。数组和只有一个类型实参的集合给出复数形式。
-fn names_for_type(db: &dyn base_db::Db, ty: &Ty) -> Vec<String> {
+fn names_for_type(db: &dyn base_db::Db, platform: hir::Platform, ty: &Ty) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     match ty {
         Ty::Array(_) => {
@@ -1010,7 +1022,9 @@ fn names_for_type(db: &dyn base_db::Db, ty: &Ty) -> Vec<String> {
         }
         Ty::Class(class, args) => {
             let element = match &args[..] {
-                [arg] if is_collection(db, *class) => arg.wildcard_bound(db).as_class(),
+                [arg] if is_collection(db, platform, *class) => {
+                    arg.wildcard_bound(db, platform).as_class()
+                }
                 _ => None,
             };
             if let Some(element) = element {
@@ -1056,7 +1070,10 @@ pub(crate) fn declaration_names(
     taken: &[SmolStr],
 ) {
     let mut seen: Vec<String> = Vec::new();
-    for name in names_for_type(ctx.db, ty).into_iter().map(legal_name) {
+    for name in names_for_type(ctx.db, ctx.platform, ty)
+        .into_iter()
+        .map(legal_name)
+    {
         if taken.iter().any(|t| *t == name) || seen.contains(&name) {
             continue;
         }

@@ -443,7 +443,7 @@ pub(super) fn fix_extra_argument(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if sig.varargs || sig.n_type_params > 0 || sig.params.len() + 1 != args.len() {
             continue;
         }
-        let params = candidate.param_tys(ctx.db);
+        let params = candidate.param_tys(ctx.db, ctx.platform());
         for idx in 0..args.len() {
             let fits = arg_tys
                 .iter()
@@ -452,7 +452,8 @@ pub(super) fn fix_extra_argument(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 .zip(&params)
                 .all(|((_, arg), param)| {
                     arg.as_ref().is_some_and(|a| {
-                        !a.contains_unknown() && hir::is_assignable(ctx.db, a, param)
+                        !a.contains_unknown()
+                            && hir::is_assignable(ctx.db, ctx.platform(), a, param)
                     })
                 });
             if fits {
@@ -539,12 +540,12 @@ pub(super) fn change_parameter_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         if sig.varargs || sig.n_type_params > 0 || sig.params.len() != args.len() {
             continue;
         }
-        let params = candidate.param_tys(ctx.db);
+        let params = candidate.param_tys(ctx.db, ctx.platform());
         let wrong: Vec<usize> = (0..args.len())
             .filter(|i| {
                 !arg_tys[*i]
                     .as_ref()
-                    .is_some_and(|a| hir::is_assignable(ctx.db, a, &params[*i]))
+                    .is_some_and(|a| hir::is_assignable(ctx.db, ctx.platform(), a, &params[*i]))
             })
             .collect();
         if let [idx] = wrong.as_slice() {
@@ -594,7 +595,10 @@ pub(super) fn change_parameter_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         let fits = ctx
             .sema
             .type_of_expr(other_file, &other_arg)
-            .is_some_and(|t| !t.contains_unknown() && hir::is_assignable(db, &t, &new_ty));
+            .is_some_and(|t| {
+                !t.contains_unknown()
+                    && hir::is_assignable(db, hir::Platform::of_file(db, other_file), &t, &new_ty)
+            });
         if !fits {
             return;
         }

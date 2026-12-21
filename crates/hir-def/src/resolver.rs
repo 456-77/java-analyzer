@@ -20,6 +20,7 @@ use crate::{
         class_decl_file, class_in_file, class_in_origin, class_origin, direct_supers, item_tree,
         lookup_class, nested_class, sibling_class,
     },
+    platform::Platform,
     signatures::{class_header, file_scope, method_type_param},
     visibility::lookup_class_from,
 };
@@ -76,6 +77,15 @@ impl TypeScope {
         TypeScope {
             method: Some(method),
             ..TypeScope::class(db, method.class)
+        }
+    }
+
+    /// 这个位置上的代码的平台：所在的文件，没有文件时是所在类的声明。
+    pub fn platform(&self, db: &dyn Db) -> Platform {
+        match (self.file, self.class) {
+            (Some(file), _) => Platform::of_file(db, file),
+            (None, Some(class)) => Platform::of_class(db, class),
+            (None, None) => Platform::of_workspace(db),
         }
     }
 }
@@ -311,7 +321,8 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
             return Some(TypeNs::Class(found));
         }
     } else if scope.class.is_none() {
-        return lookup_class(db, &format!("java/lang/{name}")).map(TypeNs::Class);
+        return lookup_class(db, scope.platform(db), &format!("java/lang/{name}"))
+            .map(TypeNs::Class);
     }
     None
 }
@@ -438,19 +449,26 @@ pub fn resolve_qualified_class_visible(
 }
 
 /// 解析完全限定名 `a.b.Outer.Inner`：最短的包前缀优先（类型遮蔽包）。不看上下文，同名的类取主副本。
-pub fn resolve_qualified_class(db: &dyn Db, segments: &[Name]) -> Option<ClassId> {
-    resolve_qualified_class_with(db, segments, |binary_name| lookup_class(db, binary_name))
+pub fn resolve_qualified_class(
+    db: &dyn Db,
+    platform: Platform,
+    segments: &[Name],
+) -> Option<ClassId> {
+    resolve_qualified_class_with(db, segments, |binary_name| {
+        lookup_class(db, platform, binary_name)
+    })
 }
 
 /// 从文件 `from` 出发解析完全限定名；`from` 未知时同 [`resolve_qualified_class`]。
 pub fn resolve_qualified_class_from(
     db: &dyn Db,
+    platform: Platform,
     from: Option<SourceFile>,
     segments: &[Name],
 ) -> Option<ClassId> {
     match from {
         Some(file) => resolve_qualified_class_visible(db, file, segments),
-        None => resolve_qualified_class(db, segments),
+        None => resolve_qualified_class(db, platform, segments),
     }
 }
 
@@ -497,7 +515,7 @@ pub fn resolve_type_path<S: AsRef<str>>(
         };
     }
     let names: Vec<Name> = segments.iter().map(|s| Name::new(s.as_ref())).collect();
-    resolve_qualified_class_from(db, scope.file, &names).map(TypeNs::Class)
+    resolve_qualified_class_from(db, scope.platform(db), scope.file, &names).map(TypeNs::Class)
 }
 
 /// 在作用域里按二进制名查找类（class 文件签名、Lombok 生成的成员里已经确定的类名）。
@@ -511,11 +529,11 @@ pub fn lookup_class_in_scope(db: &dyn Db, scope: &TypeScope, binary_name: &str) 
     {
         return Some(found);
     }
+    let platform = scope.platform(db);
     match scope.file {
-        Some(file) => {
-            lookup_class_from(db, Some(file), binary_name).or_else(|| lookup_class(db, binary_name))
-        }
-        None => lookup_class(db, binary_name),
+        Some(file) => lookup_class_from(db, Some(file), binary_name)
+            .or_else(|| lookup_class(db, platform, binary_name)),
+        None => lookup_class(db, platform, binary_name),
     }
 }
 

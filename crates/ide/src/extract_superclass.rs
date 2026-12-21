@@ -82,9 +82,14 @@ fn binary(package: &str, name: &str) -> String {
     }
 }
 
-fn destination_exists(db: &dyn Db, candidate: &Candidate, name: &str) -> bool {
-    hir::lookup_class(db, &binary(&candidate.package, name)).is_some()
-        || hir::lookup_class(db, &format!("java/lang/{name}")).is_some()
+fn destination_exists(
+    db: &dyn Db,
+    platform: hir::Platform,
+    candidate: &Candidate,
+    name: &str,
+) -> bool {
+    hir::lookup_class(db, platform, &binary(&candidate.package, name)).is_some()
+        || hir::lookup_class(db, platform, &format!("java/lang/{name}")).is_some()
         || base_db::workspace(db).files(db).iter().any(|(_, entry)| {
             entry.source.dir(db) == candidate.source.file.dir(db) && entry.source.name(db) == name
         })
@@ -165,7 +170,14 @@ pub(crate) fn info(db: &dyn Db, position: FilePosition) -> Option<ExtractSupercl
     let stem = format!("{}Base", candidate.class_name);
     let suggested_name = std::iter::once(stem.clone())
         .chain((2..).map(|i| format!("{stem}{i}")))
-        .find(|name| !destination_exists(db, &candidate, name))?;
+        .find(|name| {
+            !destination_exists(
+                db,
+                crate::platform_at(db, position.file_id),
+                &candidate,
+                name,
+            )
+        })?;
     let problems = existing_parent(db, &candidate).err().unwrap_or_default();
     Some(ExtractSuperclassInfo {
         class_name: candidate.class_name,
@@ -228,8 +240,12 @@ pub(crate) fn edit(
             name
         )));
     }
-    if destination_exists(db, &candidate, name)
-        || type_names.iter().any(|param| param.as_str() == name)
+    if destination_exists(
+        db,
+        crate::platform_at(db, position.file_id),
+        &candidate,
+        name,
+    ) || type_names.iter().any(|param| param.as_str() == name)
         || unit
             .syntax()
             .descendants()

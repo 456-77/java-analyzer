@@ -68,7 +68,11 @@ pub(crate) fn signature_help(db: &dyn Db, position: FilePosition) -> Option<Sign
 
         let mut label = String::new();
         if !method.is_constructor {
-            label.push_str(&candidate.ret_ty(db).display(db));
+            label.push_str(
+                &candidate
+                    .ret_ty(db, crate::platform_at(db, position.file_id))
+                    .display(db),
+            );
             label.push(' ');
         }
         label.push_str(&method.name);

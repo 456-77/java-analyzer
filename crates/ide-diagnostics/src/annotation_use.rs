@@ -322,7 +322,12 @@ fn check_value(
             }
         }
     }
-    if assignable(ctx.db, &actual, expected) {
+    if assignable(
+        ctx.db,
+        hir::Platform::of_file(ctx.db, ctx.file),
+        &actual,
+        expected,
+    ) {
         return;
     }
     out.push(invalid(
@@ -331,12 +336,12 @@ fn check_value(
     ));
 }
 
-fn assignable(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
+fn assignable(db: &dyn Db, platform: hir::Platform, actual: &Ty, expected: &Ty) -> bool {
     if matches!(actual, Ty::Null) {
         // null 可以赋给任何引用类型（数组也是），不能赋给基本类型
         return expected.is_reference() || matches!(expected, Ty::Unknown);
     }
-    if is_assignable(db, actual, expected) {
+    if is_assignable(db, platform, actual, expected) {
         return true;
     }
     // 层次结构解析不全时（父类型缺失、来自还没加载的 jar）子类型关系不可靠，可能把本来的
@@ -461,7 +466,9 @@ fn annotation_class(ctx: &Ctx<'_, '_>, annotation: &ast::Annotation) -> Option<C
 /// 常量表达式的类型。只认能确定的写法，别的返回 `None`。
 fn expr_ty(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<Ty> {
     match expr {
-        ast::Expr::Literal(literal) => literal_ty(ctx.db, literal),
+        ast::Expr::Literal(literal) => {
+            literal_ty(ctx.db, hir::Platform::of_file(ctx.db, ctx.file), literal)
+        }
         ast::Expr::ParenExpr(paren) => expr_ty(ctx, &paren.expr()?),
         ast::Expr::UnaryExpr(unary) => {
             let operand = expr_ty(ctx, &unary.operand()?)?;
@@ -485,7 +492,11 @@ fn expr_ty(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<Ty> {
 /// 类字面量 `Foo.class` / `int.class` 的类型 `Class<Foo>` / `Class<Integer>`。组件类型
 /// 拿不到时用 ?，对赋值检查最宽松。
 fn class_literal_ty(ctx: &Ctx<'_, '_>, literal: &ast::ClassLiteral) -> Option<Ty> {
-    let class = lookup_class(ctx.db, "java/lang/Class")?;
+    let class = lookup_class(
+        ctx.db,
+        hir::Platform::of_file(ctx.db, ctx.file),
+        "java/lang/Class",
+    )?;
     let inner = if let Some(ty) = literal.ty() {
         ctx.sema.resolve_type(ctx.file, &ty)
     } else {
@@ -499,21 +510,25 @@ fn class_literal_ty(ctx: &Ctx<'_, '_>, literal: &ast::ClassLiteral) -> Option<Ty
     };
     // `void.class` 的类型是 `Class<Void>`：类字面量里的组件类型也要装箱
     let element = if inner == Ty::Void {
-        Ty::well_known(ctx.db, "java/lang/Void")
+        Ty::well_known(
+            ctx.db,
+            hir::Platform::of_file(ctx.db, ctx.file),
+            "java/lang/Void",
+        )
     } else {
-        inner.boxed(ctx.db)
+        inner.boxed(ctx.db, hir::Platform::of_file(ctx.db, ctx.file))
     };
     Some(Ty::class_with_args(class, vec![element]))
 }
 
-fn literal_ty(db: &dyn Db, literal: &ast::Literal) -> Option<Ty> {
+fn literal_ty(db: &dyn Db, platform: hir::Platform, literal: &ast::Literal) -> Option<Ty> {
     Some(match literal.kind()? {
         SyntaxKind::INT_LITERAL => Ty::INT,
         SyntaxKind::LONG_LITERAL => Ty::Primitive(PrimitiveType::Long),
         SyntaxKind::FLOAT_LITERAL => Ty::Primitive(PrimitiveType::Float),
         SyntaxKind::DOUBLE_LITERAL => Ty::Primitive(PrimitiveType::Double),
         SyntaxKind::CHAR_LITERAL => Ty::Primitive(PrimitiveType::Char),
-        SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK => Ty::string(db),
+        SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK => Ty::string(db, platform),
         SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW => Ty::BOOLEAN,
         SyntaxKind::NULL_KW => Ty::Null,
         _ => return None,
@@ -537,7 +552,7 @@ fn binary_ty(ctx: &Ctx<'_, '_>, binary: &ast::BinaryExpr) -> Option<Ty> {
             if lhs.as_ref().is_some_and(|t| is_string(ctx.db, t))
                 || rhs.as_ref().is_some_and(|t| is_string(ctx.db, t))
             {
-                Some(Ty::string(ctx.db))
+                Some(Ty::string(ctx.db, hir::Platform::of_file(ctx.db, ctx.file)))
             } else {
                 numeric_promote2(&lhs?, &rhs?)
             }

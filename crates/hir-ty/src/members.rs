@@ -35,18 +35,18 @@ pub struct MethodCandidate {
 
 impl MethodCandidate {
     /// 代换后的形参类型。
-    pub fn param_tys(&self, db: &dyn Db) -> Vec<Ty> {
+    pub fn param_tys(&self, db: &dyn Db, platform: hir_def::Platform) -> Vec<Ty> {
         let sig = method_sig(db, self.id);
         if self.raw {
-            return sig.params.iter().map(|p| p.erasure(db)).collect();
+            return sig.params.iter().map(|p| p.erasure(db, platform)).collect();
         }
         sig.params.iter().map(|p| p.subst(&self.subst)).collect()
     }
 
-    pub fn ret_ty(&self, db: &dyn Db) -> Ty {
+    pub fn ret_ty(&self, db: &dyn Db, platform: hir_def::Platform) -> Ty {
         let ret = method_sig(db, self.id).ret.clone();
         if self.raw {
-            ret.erasure(db)
+            ret.erasure(db, platform)
         } else {
             ret.subst(&self.subst)
         }
@@ -66,20 +66,29 @@ fn raw_field_erasure(db: &dyn Db, field: FieldId, class: ClassId, args: &[Ty]) -
 }
 
 /// 在接收者类型及其父类型里找字段。
-pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
-    for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
+pub fn lookup_field(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    name: &str,
+) -> Option<FieldCandidate> {
+    for ty in all_super_tys(
+        db,
+        platform,
+        &Subst::capture_receiver(db, platform, receiver),
+    ) {
         let Ty::Class(class, args) = &ty else {
             continue;
         };
         if let Some(idx) = field_named(db, *class, name) {
             let id = FieldId { class: *class, idx };
-            let subst = Subst::for_member_access(db, *class, args);
+            let subst = Subst::for_member_access(db, platform, *class, args);
             let declared = field_ty(db, id);
             return Some(FieldCandidate {
                 id,
                 // 原始类型的成员类型整体擦除：`Box<T> next` 在原始 `Box` 上是 `Box`
                 ty: if raw_field_erasure(db, id, *class, args) {
-                    declared.erasure(db)
+                    declared.erasure(db, platform)
                 } else {
                     declared.subst(&subst)
                 },
@@ -105,14 +114,20 @@ pub enum InheritedField {
 ///
 /// 不同的父类型各带进一个同名字段时 javac 报歧义（`class C extends A implements I`，
 /// 两边都有 `x`），这里把这种情况和"没找到"分开。
-pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> InheritedField {
+pub fn inherited_field(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    name: &str,
+) -> InheritedField {
     let Ty::Class(class, _) = receiver else {
-        return lookup_field(db, receiver, name).map_or(InheritedField::None, InheritedField::One);
+        return lookup_field(db, platform, receiver, name)
+            .map_or(InheritedField::None, InheritedField::One);
     };
     let class = *class;
     // (类型, 路径上的类是否都和 `class` 同包)
     let mut queue: VecDeque<(Ty, bool)> = VecDeque::new();
-    queue.push_back((Subst::capture_receiver(db, receiver), true));
+    queue.push_back((Subst::capture_receiver(db, platform, receiver), true));
     let mut seen: FxHashSet<(ClassId, bool)> = FxHashSet::default();
     // 找到的声明；同一声明经多条路径到达时只算一个
     let mut found: Vec<FieldCandidate> = Vec::new();
@@ -135,12 +150,12 @@ pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> InheritedField
                     _ => true,
                 });
             if inherited && !found.iter().any(|field| field.id == id) {
-                let subst = Subst::for_member_access(db, *current, args);
+                let subst = Subst::for_member_access(db, platform, *current, args);
                 let declared = field_ty(db, id);
                 found.push(FieldCandidate {
                     id,
                     ty: if raw_field_erasure(db, id, *current, args) {
-                        declared.erasure(db)
+                        declared.erasure(db, platform)
                     } else {
                         declared.subst(&subst)
                     },
@@ -150,7 +165,7 @@ pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> InheritedField
             continue;
         }
         let same_path = same_path && same_package(db, *current, class);
-        let subst = Subst::for_class(db, *current, args);
+        let subst = Subst::for_class(db, platform, *current, args);
         for sup in crate::lower::class_supertypes(db, *current).iter() {
             queue.push_back((sup.subst(&subst), same_path));
         }
@@ -163,11 +178,20 @@ pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> InheritedField
 }
 
 /// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现。
-pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandidate> {
+pub fn lookup_methods(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+    name: &str,
+) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     // 已经收下的签名 → 在 `res` 里的下标
     let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
-    for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
+    for ty in all_super_tys(
+        db,
+        platform,
+        &Subst::capture_receiver(db, platform, receiver),
+    ) {
         let Ty::Class(class, args) = &ty else {
             continue;
         };
@@ -175,7 +199,7 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
         if indices.is_empty() {
             continue;
         }
-        let subst = Subst::for_member_access(db, *class, args);
+        let subst = Subst::for_member_access(db, platform, *class, args);
         let raw_receiver_class = raw_receiver(db, *class, args);
         for &idx in indices.iter() {
             let id = MethodId { class: *class, idx };
@@ -191,7 +215,7 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
                 // 静态方法通过类名调用，不受原始类型影响（`List.of` 照样推断元素类型）
                 raw: raw_receiver_class && !method.flags.is_static(),
             };
-            let params = candidate.param_tys(db);
+            let params = candidate.param_tys(db, platform);
             let n_type_params = method_sig(db, id).n_type_params;
             let same_signature = |(seen_params, at): &&(Vec<Ty>, usize)| {
                 if *seen_params == params {
@@ -221,20 +245,28 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
                     );
                 }
                 // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
-                let object = Ty::object(db);
-                let bounds = |method: MethodId, idx: u32| -> Vec<Ty> {
+                // 两个方法的上界各在自己的声明里解析，和各自那里的 `Object` 比
+                let id_platform = hir_def::Platform::of_class(db, id.class);
+                let other_platform = hir_def::Platform::of_class(db, other.class);
+                let id_object = Ty::object(db, id_platform);
+                let other_object = if other_platform == id_platform {
+                    id_object.clone()
+                } else {
+                    Ty::object(db, other_platform)
+                };
+                let bounds = |method: MethodId, object: &Ty, idx: u32| -> Vec<Ty> {
                     let param = TypeParamId {
                         owner: GenericOwner::Method(method),
                         idx,
                     };
                     type_param_bounds(db, param)
                         .iter()
-                        .filter(|b| **b != object)
+                        .filter(|b| *b != object)
                         .map(|b| b.subst(&renamed))
                         .collect()
                 };
-                let bounds_match =
-                    (0..n_type_params).all(|idx| bounds(id, idx) == bounds(other, idx));
+                let bounds_match = (0..n_type_params)
+                    .all(|idx| bounds(id, &id_object, idx) == bounds(other, &other_object, idx));
                 bounds_match
                     && params
                         .iter()
@@ -242,7 +274,7 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
                         .eq(seen_params.iter().cloned())
             };
             if let Some(&(_, at)) = seen.iter().find(same_signature) {
-                if inherited_wins(db, &res[at], &candidate) {
+                if inherited_wins(db, platform, &res[at], &candidate) {
                     res[at] = candidate;
                 }
                 continue;
@@ -267,7 +299,12 @@ fn inherited_interface_static(db: &dyn Db, class: ClassId, receiver: &Ty) -> boo
 /// （JLS §9.4.1.3）：AWS SDK 的 `PutObjectRequest.Builder` 从 `S3Request.Builder` 继承
 /// `S3Request build()`，又从 `SdkBuilder<Builder, PutObjectRequest>` 继承 `PutObjectRequest build()`，
 /// 调用得到的是后者。
-fn inherited_wins(db: &dyn Db, existing: &MethodCandidate, found: &MethodCandidate) -> bool {
+fn inherited_wins(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    existing: &MethodCandidate,
+    found: &MethodCandidate,
+) -> bool {
     if class_method_wins(db, existing.id.class, found.id.class) {
         return true;
     }
@@ -280,13 +317,13 @@ fn inherited_wins(db: &dyn Db, existing: &MethodCandidate, found: &MethodCandida
     {
         return false;
     }
-    let existing_ret = existing.ret_ty(db);
-    let found_ret = found.ret_ty(db);
+    let existing_ret = existing.ret_ty(db, platform);
+    let found_ret = found.ret_ty(db, platform);
     found_ret != existing_ret
         && !found_ret.contains_unknown()
         && !existing_ret.contains_unknown()
         && !matches!(existing_ret, Ty::TypeParam(_))
-        && crate::subtype::is_subtype(db, &found_ret, &existing_ret)
+        && crate::subtype::is_subtype(db, platform, &found_ret, &existing_ret)
 }
 
 /// 同一个签名先在接口里、后在父类里找到时，父类的方法才是继承下来的那个（JLS §8.4.8）：
@@ -309,27 +346,32 @@ pub fn constructors(db: &dyn Db, class: ClassId, subst: &Subst) -> Vec<MethodCan
 }
 
 /// 接收者类型上所有可见的字段（子类的同名字段遮蔽父类的）。
-pub fn all_fields(db: &dyn Db, receiver: &Ty) -> Vec<FieldCandidate> {
-    all_fields_matching(db, receiver, |_| true)
+pub fn all_fields(db: &dyn Db, platform: hir_def::Platform, receiver: &Ty) -> Vec<FieldCandidate> {
+    all_fields_matching(db, platform, receiver, |_| true)
 }
 
 /// Enumerate only names accepted by `matches`. Hiding is defined by the
 /// field name, so filtering whole names cannot change a surviving candidate.
 pub fn all_fields_matching(
     db: &dyn Db,
+    platform: hir_def::Platform,
     receiver: &Ty,
     matches: impl Fn(&str) -> bool,
 ) -> Vec<FieldCandidate> {
     let mut res: Vec<FieldCandidate> = Vec::new();
     let mut seen: Vec<Name> = Vec::new();
-    for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
+    for ty in all_super_tys(
+        db,
+        platform,
+        &Subst::capture_receiver(db, platform, receiver),
+    ) {
         let Ty::Class(class, args) = &ty else {
             continue;
         };
         let Some(data) = class_data(db, *class) else {
             continue;
         };
-        let subst = Subst::for_member_access(db, *class, args);
+        let subst = Subst::for_member_access(db, platform, *class, args);
         for (idx, field) in data.fields.iter().enumerate() {
             if !matches(&field.name) || seen.contains(&field.name) {
                 continue;
@@ -342,7 +384,7 @@ pub fn all_fields_matching(
             res.push(FieldCandidate {
                 id,
                 ty: if raw_field_erasure(db, id, *class, args) {
-                    field_ty(db, id).erasure(db)
+                    field_ty(db, id).erasure(db, platform)
                 } else {
                     field_ty(db, id).subst(&subst)
                 },
@@ -353,8 +395,12 @@ pub fn all_fields_matching(
 }
 
 /// 接收者类型上所有的方法（不含构造器），覆写关系已去重。
-pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
-    all_methods_matching(db, receiver, |_| true)
+pub fn all_methods(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    receiver: &Ty,
+) -> Vec<MethodCandidate> {
+    all_methods_matching(db, platform, receiver, |_| true)
 }
 
 /// Filter names before signature lowering/substitution and override
@@ -363,19 +409,24 @@ pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
 /// retained candidates are identical to filtering `all_methods` afterwards.
 pub fn all_methods_matching(
     db: &dyn Db,
+    platform: hir_def::Platform,
     receiver: &Ty,
     matches: impl Fn(&str) -> bool,
 ) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     let mut seen: Vec<((Name, Vec<Ty>), usize)> = Vec::new();
-    for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
+    for ty in all_super_tys(
+        db,
+        platform,
+        &Subst::capture_receiver(db, platform, receiver),
+    ) {
         let Ty::Class(class, args) = &ty else {
             continue;
         };
         let Some(data) = class_data(db, *class) else {
             continue;
         };
-        let subst = Subst::for_member_access(db, *class, args);
+        let subst = Subst::for_member_access(db, platform, *class, args);
         let raw_receiver_class = raw_receiver(db, *class, args);
         for (idx, method) in data.methods.iter().enumerate() {
             if method.is_constructor
@@ -394,9 +445,9 @@ pub fn all_methods_matching(
                 subst: subst.clone(),
                 raw: raw_receiver_class && !method.flags.is_static(),
             };
-            let key = (method.name.clone(), candidate.param_tys(db));
+            let key = (method.name.clone(), candidate.param_tys(db, platform));
             if let Some((_, at)) = seen.iter().find(|(k, _)| *k == key) {
-                if inherited_wins(db, &res[*at], &candidate) {
+                if inherited_wins(db, platform, &res[*at], &candidate) {
                     res[*at] = candidate;
                 }
                 continue;
@@ -411,22 +462,35 @@ pub fn all_methods_matching(
 const OBJECT_METHODS: &[(&str, usize)] = &[("equals", 1), ("hashCode", 0), ("toString", 0)];
 
 /// 函数式接口的那个唯一的抽象方法（JLS §9.8）。
-pub fn functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
+pub fn functional_method(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+) -> Option<MethodCandidate> {
     let class = ty.as_class()?;
     let id = functional_method_id(db, base_db::workspace(db), class)?;
-    Some(functional_candidate(db, ty, id))
+    Some(functional_candidate(db, platform, ty, id))
 }
 
 /// 函数式接口的抽象方法是泛型方法时返回它：这样的接口不能作为 lambda 的目标
 /// （JLS §15.27.3），诊断里要点出是哪个方法。
-pub fn generic_functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
+pub fn generic_functional_method(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+) -> Option<MethodCandidate> {
     let class = ty.as_class()?;
     let id = generic_functional_method_id(db, base_db::workspace(db), class)?;
-    Some(functional_candidate(db, ty, id))
+    Some(functional_candidate(db, platform, ty, id))
 }
 
 /// 在 `ty` 的父类型链上找到声明 `id` 的那个接口，代入类型实参。
-fn functional_candidate(db: &dyn Db, ty: &Ty, id: MethodId) -> MethodCandidate {
+fn functional_candidate(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    ty: &Ty,
+    id: MethodId,
+) -> MethodCandidate {
     let class = match ty {
         Ty::Class(class, _) => *class,
         _ => {
@@ -440,15 +504,17 @@ fn functional_candidate(db: &dyn Db, ty: &Ty, id: MethodId) -> MethodCandidate {
     // 声明它的接口在 `ty` 的父类型里的样子给出类型实参
     let args: Option<std::sync::Arc<[Ty]>> = match ty {
         Ty::Class(_, args) if id.class == class => Some(args.clone()),
-        _ => all_super_tys(db, ty).into_iter().find_map(|sup| match sup {
-            Ty::Class(c, args) if c == id.class => Some(args),
-            _ => None,
-        }),
+        _ => all_super_tys(db, platform, ty)
+            .into_iter()
+            .find_map(|sup| match sup {
+                Ty::Class(c, args) if c == id.class => Some(args),
+                _ => None,
+            }),
     };
     let args = args.as_deref().unwrap_or(&[]);
     MethodCandidate {
         id,
-        subst: Subst::for_class(db, id.class, args),
+        subst: Subst::for_class(db, platform, id.class, args),
         raw: raw_receiver(db, id.class, args),
     }
 }
@@ -521,6 +587,8 @@ fn generic_functional_method_id(
 
 fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
     let data = class_data(db, class)?;
+    // 只看接口的声明：父类型里的 JDK 名字在声明它的平台里解析
+    let platform = hir_def::Platform::of_class(db, class);
     if data.kind != ClassKind::Interface {
         return None;
     }
@@ -533,13 +601,13 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
     let mut implemented: Vec<(Name, Vec<Ty>)> = Vec::new();
 
     // 各接口在 `class` 处的类型实参，用来把继承来的签名代换到同一个视角下
-    let super_tys = all_super_tys(db, &Ty::class(class));
+    let super_tys = all_super_tys(db, platform, &Ty::class(class));
     let subst_of = |sup_class: ClassId| -> Subst {
         match super_tys.iter().find_map(|ty| match ty {
             Ty::Class(c, args) if *c == sup_class => Some(args.clone()),
             _ => None,
         }) {
-            Some(args) => Subst::for_class(db, sup_class, &args),
+            Some(args) => Subst::for_class(db, platform, sup_class, &args),
             None => Subst::empty(),
         }
     };

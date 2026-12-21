@@ -230,13 +230,25 @@ pub fn method_params(db: &dyn Db, method: MethodId, subst: &Subst) -> Vec<String
 }
 
 /// `public static <T> List<T> of(T... elements) throws IOException`
-pub fn method_signature(db: &dyn Db, method: MethodId, subst: &Subst) -> String {
-    method_signature_with_params(db, method, subst, &method_params(db, method, subst))
+pub fn method_signature(
+    db: &dyn Db,
+    platform: hir::Platform,
+    method: MethodId,
+    subst: &Subst,
+) -> String {
+    method_signature_with_params(
+        db,
+        platform,
+        method,
+        subst,
+        &method_params(db, method, subst),
+    )
 }
 
 /// 和 [`method_signature`] 一样，形参列表由调用方给出（例如在 [`method_params`] 前面加上注解）。
 pub fn method_signature_with_params(
     db: &dyn Db,
+    platform: hir::Platform,
     method: MethodId,
     subst: &Subst,
     params: &[String],
@@ -263,7 +275,7 @@ pub fn method_signature_with_params(
     }
     if !m.is_constructor {
         // 捕获的通配符用作返回值时显示其上界，保留类型实参里的通配符。
-        out.push_str(&sig.ret.subst(subst).upper_bound(db).display(db));
+        out.push_str(&sig.ret.subst(subst).upper_bound(db, platform).display(db));
         out.push(' ');
     }
     out.push_str(&m.name);
@@ -334,11 +346,11 @@ pub fn local_signature(db: &dyn Db, local: &LocalData) -> String {
 }
 
 /// 定义的一行签名。
-pub fn definition_signature(db: &dyn Db, def: &Definition) -> String {
+pub fn definition_signature(db: &dyn Db, platform: hir::Platform, def: &Definition) -> String {
     match def {
         Definition::Class(class) => class_header(db, *class),
         Definition::Field(field) => field_signature(db, *field, &Subst::empty()),
-        Definition::Method(method) => method_signature(db, *method, &Subst::empty()),
+        Definition::Method(method) => method_signature(db, platform, *method, &Subst::empty()),
         Definition::Local(local) => local_signature(db, hir::infer(db, local.body).local(local.id)),
         Definition::TypeParam(param) => type_param_decl(db, *param),
         Definition::Package(package) => format!("package {}", package.replace('/', ".")),

@@ -18,6 +18,7 @@ use crate::{
         library_only_class, library_source_index, merge_library_source, open_library_source,
     },
     lower::{lower_file_with, SourceMap},
+    platform::Platform,
     resolver::{resolve_type_ref_to_class, TypeScope},
 };
 
@@ -432,7 +433,8 @@ fn register_backed_packages(
 ///
 /// 这是不看上下文的全局查找（源码优先，然后按类路径顺序），适合 JDK 里的知名类。
 /// 从某个文件出发解析名字时用 [`crate::lookup_class_from`]，它会选这个文件看得到的那一份。
-pub fn lookup_class(db: &dyn Db, binary_name: &str) -> Option<ClassId> {
+/// JDK 里的名字在 `platform` 里解析；现在只有一个平台，结果不看它。
+pub fn lookup_class(db: &dyn Db, _platform: Platform, binary_name: &str) -> Option<ClassId> {
     if source_class_index(db).classes.contains_key(binary_name)
         || workspace(db).class_path(db).contains(binary_name)
         || library_source_index(db).get(binary_name).is_some()
@@ -514,7 +516,7 @@ pub fn class_in_file(db: &dyn Db, file: SourceFile, binary_name: &str) -> ClassI
     if let Some(FileKind::Library { container }) = crate::visibility::file_kind_of(db, file) {
         return container
             .and_then(|c| class_in_origin(db, binary_name, ClassOrigin::Binary { container: c }))
-            .or_else(|| binary_class(db, binary_name))
+            .or_else(|| binary_class(db, Platform::of_file(db, file), binary_name))
             .unwrap_or_else(|| ClassId::from_binary_name(db, binary_name));
     }
     let index = source_class_index(db);
@@ -526,7 +528,7 @@ pub fn class_in_file(db: &dyn Db, file: SourceFile, binary_name: &str) -> ClassI
                 .then(|| class_in_origin(db, binary_name, ClassOrigin::Source { file, idx: 0 }))
                 .flatten();
             declared
-                .or_else(|| binary_class(db, binary_name))
+                .or_else(|| binary_class(db, Platform::of_file(db, file), binary_name))
                 .unwrap_or_else(primary)
         }
         _ => primary(),
@@ -534,8 +536,8 @@ pub fn class_in_file(db: &dyn Db, file: SourceFile, binary_name: &str) -> ClassI
 }
 
 /// 类路径上（按容器顺序第一个）的这个类：库里的类的签名桩、打开的库源码文件对应的是这一份，
-/// 即使工作区源码里也有同名的类。
-pub fn binary_class(db: &dyn Db, binary_name: &str) -> Option<ClassId> {
+/// 即使工作区源码里也有同名的类。现在只有一个平台，结果不看 `platform`。
+pub fn binary_class(db: &dyn Db, _platform: Platform, binary_name: &str) -> Option<ClassId> {
     let container = workspace(db)
         .class_path(db)
         .containers_of(binary_name)
@@ -553,9 +555,8 @@ pub fn binary_class(db: &dyn Db, binary_name: &str) -> Option<ClassId> {
 pub fn sibling_class(db: &dyn Db, of: ClassId, binary_name: &str) -> Option<ClassId> {
     match class_origin(db, of)? {
         origin @ ClassOrigin::Source { .. } => class_in_origin(db, binary_name, origin),
-        origin @ ClassOrigin::Binary { .. } => {
-            class_in_origin(db, binary_name, origin).or_else(|| lookup_class(db, binary_name))
-        }
+        origin @ ClassOrigin::Binary { .. } => class_in_origin(db, binary_name, origin)
+            .or_else(|| lookup_class(db, Platform::of_class(db, of), binary_name)),
     }
 }
 
@@ -584,12 +585,12 @@ pub fn outermost_class(db: &dyn Db, class: ClassId) -> ClassId {
 }
 
 /// 按 [`ClassId::key`] 找回类；类已经不存在时返回 `None`。
-pub fn class_by_key(db: &dyn Db, key: &str) -> Option<ClassId> {
+pub fn class_by_key(db: &dyn Db, platform: Platform, key: &str) -> Option<ClassId> {
     let id = ClassId::from_key(db, key);
     if id.is_copy() {
         class_origin(db, id).map(|_| id)
     } else {
-        lookup_class(db, key)
+        lookup_class(db, platform, key)
     }
 }
 
@@ -862,7 +863,7 @@ fn collect_all_supers(db: &dyn Db, id: ClassId) -> Vec<ClassId> {
         }
     }
     // 接口没有父类，但 Object 的成员对它同样可用
-    if let Some(object) = lookup_class(db, "java/lang/Object") {
+    if let Some(object) = lookup_class(db, Platform::of_class(db, id), "java/lang/Object") {
         if object != id && seen.insert(object) {
             res.push(object);
         }

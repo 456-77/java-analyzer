@@ -180,7 +180,7 @@ fn default_object_method(view: &View<'_>, node: &SyntaxNode) -> Option<(TextRang
     let overrides_object = match text.as_str() {
         "toString" | "hashCode" => params.is_empty(),
         "equals" => {
-            let object = hir::lookup_class(view.db, "java/lang/Object");
+            let object = hir::lookup_class(view.db, view.platform, "java/lang/Object");
             params.len() == 1
                 && object.is_some_and(|object| {
                     let param = &params[0];

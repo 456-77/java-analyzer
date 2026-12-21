@@ -5,8 +5,8 @@ use std::sync::Arc;
 use base_db::Db;
 use hir_def::{
     class_data, class_header, lookup_class_in_scope, resolve_type_param, resolve_type_path,
-    ClassId, FieldId, FieldRef, GenericOwner, MethodId, MethodRef, Modifiers, TypeNs, TypeParamId,
-    TypeRef, TypeScope, WildcardBound,
+    ClassId, FieldId, FieldRef, GenericOwner, MethodId, MethodRef, Modifiers, Platform, TypeNs,
+    TypeParamId, TypeRef, TypeScope, WildcardBound,
 };
 
 use crate::ty::{Ty, Wildcard};
@@ -118,7 +118,7 @@ fn path_type_args(
                 owner: GenericOwner::Class(class),
                 idx: idx as u32,
             };
-            args.push(Ty::TypeParam(id).erasure(db));
+            args.push(Ty::TypeParam(id).erasure(db, scope.platform(db)));
         }
     }
     args
@@ -148,7 +148,7 @@ fn inherited_outer_args(
                 return None;
             };
             let site_ty = Ty::Class(site, path_type_args(db, scope, site, qualifier).into());
-            outer_args_via(db, class, &site_ty)
+            outer_args_via(db, scope.platform(db), class, &site_ty)
         }
         // 简单名：从使用处往外找第一个是外层类（或它的子类）的类
         _ => inherited_outer_args_from_scope(db, scope, class, args),
@@ -181,7 +181,7 @@ fn inherited_outer_args_from_scope(
             // 这样经由 `Outer<String>` 访问时才能把 `T` 代换成 `String`。
             return Some(enclosing_this_args(db, outer));
         }
-        if let Some(found) = outer_args_via(db, class, &this_ty(db, site)) {
+        if let Some(found) = outer_args_via(db, scope.platform(db), class, &this_ty(db, site)) {
             return Some(found);
         }
         current = hir_def::outer_class(db, site);
@@ -237,7 +237,12 @@ fn outer_chain_is_generic(db: &dyn Db, class: ClassId) -> bool {
 /// `site` 看成声明 `inner` 的外层类（javac 的 `Types.asOuterSuper`）。`Sub extends Base<String>`
 /// 上的 `Inner` 是 `[String]`；继承链经过原始类型时外层类型参数擦除。`site` 就是外层类本身、
 /// 不是它的子类或者 `inner` 不是内部类时返回 `None`。
-pub fn outer_args_via(db: &dyn Db, inner: ClassId, site: &Ty) -> Option<Vec<Ty>> {
+pub fn outer_args_via(
+    db: &dyn Db,
+    platform: Platform,
+    inner: ClassId,
+    site: &Ty,
+) -> Option<Vec<Ty>> {
     let Ty::Class(site_class, _) = site else {
         return None;
     };
@@ -248,7 +253,7 @@ pub fn outer_args_via(db: &dyn Db, inner: ClassId, site: &Ty) -> Option<Vec<Ty>>
     {
         return None;
     }
-    let found = crate::subtype::find_super_keeping_raw(db, site, outer)?;
+    let found = crate::subtype::find_super_keeping_raw(db, platform, site, outer)?;
     let args = found.type_args();
     let n = class_header(db, outer).map_or(0, |data| data.type_params.len());
     if args.len() >= n {
@@ -262,7 +267,7 @@ pub fn outer_args_via(db: &dyn Db, inner: ClassId, site: &Ty) -> Option<Vec<Ty>>
                     owner: GenericOwner::Class(outer),
                     idx: idx as u32,
                 })
-                .erasure(db)
+                .erasure(db, platform)
             })
             .collect(),
     )

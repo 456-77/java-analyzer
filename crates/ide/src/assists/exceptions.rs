@@ -58,18 +58,23 @@ fn resolved_alternatives(ctx: &AssistCtx<'_>, catch: &ast::CatchClause) -> Optio
         && types.iter().all(|ty| {
             matches!(ty, Ty::Class(..))
                 && !ty.contains_unknown()
-                && is_subtype(ctx.db, ty, &throwable)
+                && is_subtype(ctx.db, ctx.platform(), ty, &throwable)
         })
         && types.iter().enumerate().all(|(i, t)| {
-            types[..i]
-                .iter()
-                .all(|other| !is_subtype(ctx.db, t, other) && !is_subtype(ctx.db, other, t))
+            types[..i].iter().all(|other| {
+                !is_subtype(ctx.db, ctx.platform(), t, other)
+                    && !is_subtype(ctx.db, ctx.platform(), other, t)
+            })
         }))
     .then_some(types)
 }
 
 fn java_type(ctx: &AssistCtx<'_>, binary: &str) -> Option<Ty> {
-    Some(Ty::class(hir::lookup_class(ctx.db, binary)?))
+    Some(Ty::class(hir::lookup_class(
+        ctx.db,
+        ctx.platform(),
+        binary,
+    )?))
 }
 
 fn checked(ctx: &AssistCtx<'_>, ty: &Ty) -> bool {
@@ -80,11 +85,14 @@ fn checked(ctx: &AssistCtx<'_>, ty: &Ty) -> bool {
         return false;
     };
     matches!(ty, Ty::Class(..))
-        && is_subtype(ctx.db, ty, &throwable)
-        && !is_subtype(ctx.db, ty, &runtime)
+        && is_subtype(ctx.db, ctx.platform(), ty, &throwable)
+        && !is_subtype(ctx.db, ctx.platform(), ty, &runtime)
         && java_type(ctx, "java/lang/Error").map_or_else(
-            || java_type(ctx, "java/lang/Exception").is_some_and(|e| is_subtype(ctx.db, ty, &e)),
-            |error| !is_subtype(ctx.db, ty, &error),
+            || {
+                java_type(ctx, "java/lang/Exception")
+                    .is_some_and(|e| is_subtype(ctx.db, ctx.platform(), ty, &e))
+            },
+            |error| !is_subtype(ctx.db, ctx.platform(), ty, &error),
         )
 }
 
@@ -181,8 +189,10 @@ fn preserve_unchecked(
         let Some(unchecked) = java_type(ctx, binary) else {
             continue;
         };
-        if is_subtype(ctx.db, &unchecked, ty)
-            && !caught.iter().any(|c| is_subtype(ctx.db, &unchecked, c))
+        if is_subtype(ctx.db, ctx.platform(), &unchecked, ty)
+            && !caught
+                .iter()
+                .any(|c| is_subtype(ctx.db, ctx.platform(), &unchecked, c))
         {
             let exception = type_name(ctx, &unchecked, node)?;
             branches.push_str(&format!(" catch ({exception} {name}) {{ throw {name}; }}"));
@@ -206,7 +216,12 @@ fn add_catch(ctx: &AssistCtx<'_>, stmt: &ast::TryStmt, out: &mut Vec<Assist>) {
     let caught: Vec<_> = caught.into_iter().flatten().collect();
     let mut candidates: Vec<_> = thrown
         .into_iter()
-        .filter(|ty| checked(ctx, ty) && !caught.iter().any(|other| is_subtype(ctx.db, ty, other)))
+        .filter(|ty| {
+            checked(ctx, ty)
+                && !caught
+                    .iter()
+                    .any(|other| is_subtype(ctx.db, ctx.platform(), ty, other))
+        })
         .collect();
     if candidates.is_empty() {
         // Even a try/finally without a known checked exception can acquire a
@@ -214,7 +229,10 @@ fn add_catch(ctx: &AssistCtx<'_>, stmt: &ast::TryStmt, out: &mut Vec<Assist>) {
         let Some(runtime) = java_type(ctx, "java/lang/RuntimeException") else {
             return;
         };
-        if !caught.iter().any(|c| is_subtype(ctx.db, &runtime, c)) {
+        if !caught
+            .iter()
+            .any(|c| is_subtype(ctx.db, ctx.platform(), &runtime, c))
+        {
             candidates.push(runtime);
         }
     }
@@ -231,7 +249,7 @@ fn add_catch(ctx: &AssistCtx<'_>, stmt: &ast::TryStmt, out: &mut Vec<Assist>) {
     for ty in &candidates {
         if candidates
             .iter()
-            .any(|other| ty != other && is_subtype(ctx.db, ty, other))
+            .any(|other| ty != other && is_subtype(ctx.db, ctx.platform(), ty, other))
         {
             continue;
         }
@@ -239,7 +257,7 @@ fn add_catch(ctx: &AssistCtx<'_>, stmt: &ast::TryStmt, out: &mut Vec<Assist>) {
             continue;
         };
         let needs_fix = unhandled.iter().any(|u| {
-            is_subtype(ctx.db, &u.ty, ty)
+            is_subtype(ctx.db, ctx.platform(), &u.ty, ty)
                 && roots.iter().any(|root| {
                     root.text_range().contains_range(u.site)
                         && ctx
@@ -360,11 +378,14 @@ fn split_catch(ctx: &AssistCtx<'_>, catch: &ast::CatchClause, out: &mut Vec<Assi
         {
             return;
         }
-        let lub = hir::lub(ctx.db, &types);
+        let lub = hir::lub(ctx.db, ctx.platform(), &types);
         let Some(lub_name) = type_name(ctx, &lub, body.syntax()) else {
             return;
         };
-        if !types.iter().all(|ty| is_subtype(ctx.db, ty, &lub)) {
+        if !types
+            .iter()
+            .all(|ty| is_subtype(ctx.db, ctx.platform(), ty, &lub))
+        {
             return;
         }
         Some((fresh_name(ctx, "caught"), lub_name))
@@ -490,9 +511,9 @@ fn combine_catches(
             continue;
         };
         if left_types.iter().any(|l| {
-            right_types
-                .iter()
-                .any(|r| is_subtype(ctx.db, l, r) || is_subtype(ctx.db, r, l))
+            right_types.iter().any(|r| {
+                is_subtype(ctx.db, ctx.platform(), l, r) || is_subtype(ctx.db, ctx.platform(), r, l)
+            })
         }) {
             continue;
         }
@@ -641,10 +662,11 @@ fn move_rethrow_to_throws(
         let Some(later_types) = resolved_alternatives(ctx, &later) else {
             return;
         };
-        if later_types
-            .iter()
-            .any(|later| types.iter().any(|ty| is_subtype(ctx.db, ty, later)))
-        {
+        if later_types.iter().any(|later| {
+            types
+                .iter()
+                .any(|ty| is_subtype(ctx.db, ctx.platform(), ty, later))
+        }) {
             return;
         }
     }
@@ -665,13 +687,16 @@ fn move_rethrow_to_throws(
     let earlier: Vec<_> = earlier.into_iter().flatten().collect();
     let mut escaping = Vec::new();
     for t in &thrown {
-        if earlier.iter().any(|prior| is_subtype(ctx.db, t, prior)) {
+        if earlier
+            .iter()
+            .any(|prior| is_subtype(ctx.db, ctx.platform(), t, prior))
+        {
             continue;
         }
         for caught in &types {
-            let actual = if is_subtype(ctx.db, t, caught) {
+            let actual = if is_subtype(ctx.db, ctx.platform(), t, caught) {
                 t
-            } else if is_subtype(ctx.db, caught, t) {
+            } else if is_subtype(ctx.db, ctx.platform(), caught, t) {
                 caught
             } else {
                 continue;
@@ -696,10 +721,12 @@ fn move_rethrow_to_throws(
     let needed: Vec<_> = escaping
         .iter()
         .filter(|ty| {
-            !declared.iter().any(|d| is_subtype(ctx.db, ty, d))
+            !declared
+                .iter()
+                .any(|d| is_subtype(ctx.db, ctx.platform(), ty, d))
                 && !escaping
                     .iter()
-                    .any(|other| *ty != other && is_subtype(ctx.db, ty, other))
+                    .any(|other| *ty != other && is_subtype(ctx.db, ctx.platform(), ty, other))
         })
         .collect();
     let mut edits = Vec::new();
@@ -817,7 +844,10 @@ fn throws_to_catch(ctx: &AssistCtx<'_>, clause: &ast::ThrowsClause, out: &mut Ve
     else {
         return;
     };
-    if !escaping.iter().any(|t| is_subtype(ctx.db, t, &ty)) {
+    if !escaping
+        .iter()
+        .any(|t| is_subtype(ctx.db, ctx.platform(), t, &ty))
+    {
         return;
     }
     if types
@@ -827,8 +857,8 @@ fn throws_to_catch(ctx: &AssistCtx<'_>, clause: &ast::ThrowsClause, out: &mut Ve
         .any(|(_, other)| {
             let other = ctx.sema.resolve_type(ctx.file, other);
             other.contains_unknown()
-                || is_subtype(ctx.db, &ty, &other)
-                || is_subtype(ctx.db, &other, &ty)
+                || is_subtype(ctx.db, ctx.platform(), &ty, &other)
+                || is_subtype(ctx.db, ctx.platform(), &other, &ty)
         })
     {
         return;

@@ -115,6 +115,7 @@ struct Chain {
 /// 一次请求里每个类型能不能赋给期望类型：模型里返回类型大量重复（`int`、`String`），不重复判断
 struct Fits<'a> {
     db: &'a dyn hir::Db,
+    platform: hir::Platform,
     expected: &'a Ty,
     cache: FxHashMap<Ty, bool>,
 }
@@ -124,7 +125,9 @@ impl Fits<'_> {
         if let Some(&fits) = self.cache.get(ty) {
             return fits;
         }
-        let fits = !ty.is_unknown() && *ty != Ty::Void && is_assignable(self.db, ty, self.expected);
+        let fits = !ty.is_unknown()
+            && *ty != Ty::Void
+            && is_assignable(self.db, self.platform, ty, self.expected);
         self.cache.insert(ty.clone(), fits);
         fits
     }
@@ -149,9 +152,10 @@ impl<'a, 'c> Search<'a, 'c> {
         Search {
             ctx,
             mode,
-            object: Ty::object(ctx.db),
+            object: Ty::object(ctx.db, ctx.platform),
             fits: Fits {
                 db: ctx.db,
+                platform: ctx.platform,
                 expected,
                 cache: FxHashMap::default(),
             },
@@ -189,7 +193,7 @@ impl<'a, 'c> Search<'a, 'c> {
         let db = ctx.db;
         let gate_prefix = self.mode == Mode::Dot;
         let mut out = Vec::new();
-        for field in all_fields(db, root_ty) {
+        for field in all_fields(db, self.ctx.platform, root_ty) {
             let Some(data) = class_data(db, field.id.class) else {
                 continue;
             };
@@ -220,7 +224,7 @@ impl<'a, 'c> Search<'a, 'c> {
                 reach,
             });
         }
-        for method in all_methods(db, root_ty) {
+        for method in all_methods(db, self.ctx.platform, root_ty) {
             let Some(data) = class_data(db, method.id.class) else {
                 continue;
             };
@@ -234,7 +238,7 @@ impl<'a, 'c> Search<'a, 'c> {
             {
                 continue;
             }
-            let ret = method.ret_ty(db);
+            let ret = method.ret_ty(db, self.ctx.platform);
             let Some(reach) = self.reach_of(&ret, root_class) else {
                 continue;
             };
@@ -279,7 +283,7 @@ impl<'a, 'c> Search<'a, 'c> {
         let ctx = self.ctx;
         let db = ctx.db;
         let mut res = Vec::new();
-        for field in all_fields(db, middle) {
+        for field in all_fields(db, self.ctx.platform, middle) {
             let Some(data) = class_data(db, field.id.class) else {
                 continue;
             };
@@ -305,7 +309,7 @@ impl<'a, 'c> Search<'a, 'c> {
                 ty: field.ty,
             });
         }
-        for method in all_methods(db, middle) {
+        for method in all_methods(db, self.ctx.platform, middle) {
             let Some(data) = class_data(db, method.id.class) else {
                 continue;
             };
@@ -315,7 +319,7 @@ impl<'a, 'c> Search<'a, 'c> {
             if !m.params.is_empty() || m.flags.is_static() || NOISE.contains(&m.name.as_str()) {
                 continue;
             }
-            let ret = method.ret_ty(db);
+            let ret = method.ret_ty(db, self.ctx.platform);
             if !self.fits.check(&ret)
                 || !is_accessible_via(db, m.flags, method.id.class, ctx.enclosing_class, middle)
             {
@@ -379,7 +383,7 @@ fn expected_of<'a>(ctx: &'a CompletionContext<'_>) -> Option<&'a Ty> {
     if matches!(
         expected,
         Ty::Void | Ty::Null | Ty::Unknown | Ty::TypeParam(_)
-    ) || *expected == Ty::object(ctx.db)
+    ) || *expected == Ty::object(ctx.db, ctx.platform)
     {
         return None;
     }
@@ -390,7 +394,7 @@ fn expected_of<'a>(ctx: &'a CompletionContext<'_>) -> Option<&'a Ty> {
 /// 链排在它们后面。不看未导入的静态成员和 `Object` 的成员，它们和链没有可比性，
 /// 也会让链的名次随无关的候选漂移。
 pub(crate) fn direct_floor(acc: &Completions, ctx: &CompletionContext<'_>) -> i32 {
-    let object = match Ty::object(ctx.db) {
+    let object = match Ty::object(ctx.db, ctx.platform) {
         Ty::Class(class, _) => Some(class.key(ctx.db)),
         _ => None,
     };
@@ -466,7 +470,7 @@ fn roots_in_scope(ctx: &CompletionContext<'_>, scope: &ExprScope) -> Vec<Root> {
         let has_instance = ctx.has_instance_of(class);
         let this = this_ty(db, class);
         let mut declared_here = Vec::new();
-        for field in all_fields(db, &this) {
+        for field in all_fields(db, ctx.platform, &this) {
             let Some(data) = class_data(db, field.id.class) else {
                 continue;
             };

@@ -262,6 +262,7 @@ fn error(message: String) -> RefactorProblem {
 /// 新接口和类在同一个包、同一个目录里。
 fn build(
     db: &dyn Db,
+    platform: hir::Platform,
     candidate: &Candidate,
     name: &str,
     handles: &[String],
@@ -308,7 +309,7 @@ fn build(
     } else {
         format!("{}/{name}", package.replace('.', "/"))
     };
-    if hir::lookup_class(db, &binary).is_some() {
+    if hir::lookup_class(db, platform, &binary).is_some() {
         problems.push(error(base_db::tr!(
             "`{0}` 已经存在",
             "`{0}` already exists",
@@ -430,7 +431,7 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(candidate) = candidate(ctx) else {
         return;
     };
-    let Ok(change) = build(ctx.db, &candidate, &candidate.name, &[]) else {
+    let Ok(change) = build(ctx.db, ctx.platform(), &candidate, &candidate.name, &[]) else {
         return;
     };
     out.push(Assist {
@@ -503,5 +504,11 @@ pub(crate) fn extract_interface_edit(
             package
         ))]);
     }
-    build(db, &candidate, name, members)
+    build(
+        db,
+        crate::platform_at(db, position.file_id),
+        &candidate,
+        name,
+        members,
+    )
 }

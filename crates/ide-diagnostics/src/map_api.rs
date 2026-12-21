@@ -46,6 +46,7 @@ fn text(node: &SyntaxNode) -> String {
 /// `m.name(args…)`，`m` 是 `Map`：返回 `(m, args)`。
 fn map_call(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     expr: &ast::Expr,
     name: &str,
@@ -63,8 +64,8 @@ fn map_call(
         return None;
     }
     let ty = result.type_of(receiver.syntax().text_range())?;
-    let map = hir::lookup_class(db, "java/util/Map")?;
-    if !matches!(ty, Ty::Class(..)) || hir::find_super(db, ty, map).is_none() {
+    let map = hir::lookup_class(db, platform, "java/util/Map")?;
+    if !matches!(ty, Ty::Class(..)) || hir::find_super(db, platform, ty, map).is_none() {
         return None;
     }
     Some((receiver, args))
@@ -87,17 +88,18 @@ fn diagnostic(range: TextRange, method: &str) -> Diagnostic {
 
 fn get_or_default(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     cond: &ast::ConditionalExpr,
     out: &mut Vec<RedundancyFix>,
 ) -> Option<()> {
     let condition = unparen(cond.condition()?);
-    let (map, args) = map_call(db, result, &condition, "containsKey", 1)?;
+    let (map, args) = map_call(db, platform, result, &condition, "containsKey", 1)?;
     let key = &args[0];
     if !is_simple(key) {
         return None;
     }
-    let (get_map, get_args) = map_call(db, result, &cond.then_expr()?, "get", 1)?;
+    let (get_map, get_args) = map_call(db, platform, result, &cond.then_expr()?, "get", 1)?;
     if text(get_map.syntax()) != text(map.syntax())
         || text(get_args[0].syntax()) != text(key.syntax())
     {
@@ -135,6 +137,7 @@ fn single_statement(stmt: ast::Stmt) -> Option<ast::Stmt> {
 
 fn put_if_absent(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     if_stmt: &ast::IfStmt,
     out: &mut Vec<RedundancyFix>,
@@ -149,7 +152,7 @@ fn put_if_absent(
         return None;
     }
     let contains = unparen(not.operand()?);
-    let (map, args) = map_call(db, result, &contains, "containsKey", 1)?;
+    let (map, args) = map_call(db, platform, result, &contains, "containsKey", 1)?;
     let key = &args[0];
     if !is_simple(key) {
         return None;
@@ -158,7 +161,7 @@ fn put_if_absent(
         return None;
     };
     let put = put_stmt.expr()?;
-    let (put_map, put_args) = map_call(db, result, &put, "put", 2)?;
+    let (put_map, put_args) = map_call(db, platform, result, &put, "put", 2)?;
     if text(put_map.syntax()) != text(map.syntax())
         || text(put_args[0].syntax()) != text(key.syntax())
     {
@@ -201,6 +204,7 @@ fn fresh_name(body: &SyntaxNode) -> Option<&'static str> {
 /// `V v = m.get(k); if (v == null) { v = new …; m.put(k, v); }`
 fn compute_if_absent(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     body: &SyntaxNode,
     if_stmt: &ast::IfStmt,
@@ -216,7 +220,7 @@ fn compute_if_absent(
         return None;
     };
     let var = declarator.name()?.text().to_string();
-    let (map, args) = map_call(db, result, &declarator.initializer()?, "get", 1)?;
+    let (map, args) = map_call(db, platform, result, &declarator.initializer()?, "get", 1)?;
     let key = &args[0];
     if !is_simple(key) {
         return None;
@@ -260,7 +264,7 @@ fn compute_if_absent(
     {
         return None;
     }
-    let (put_map, put_args) = map_call(db, result, &put_stmt.expr()?, "put", 2)?;
+    let (put_map, put_args) = map_call(db, platform, result, &put_stmt.expr()?, "put", 2)?;
     if text(put_map.syntax()) != text(map.syntax())
         || text(put_args[0].syntax()) != text(key.syntax())
         || !is_var(&put_args[1])
@@ -337,8 +341,10 @@ pub(crate) fn candidate(node: &SyntaxNode) -> Option<Candidate> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     body: &SyntaxNode,
     node: &SyntaxNode,
@@ -349,17 +355,17 @@ pub(crate) fn check(
     match candidate {
         Candidate::GetOrDefault => {
             if let Some(cond) = ast::ConditionalExpr::cast(node.clone()) {
-                get_or_default(db, result, &cond, out);
+                get_or_default(db, platform, result, &cond, out);
             }
         }
         Candidate::PutIfAbsent => {
             if let Some(if_stmt) = ast::IfStmt::cast(node.clone()) {
-                put_if_absent(db, result, &if_stmt, out);
+                put_if_absent(db, platform, result, &if_stmt, out);
             }
         }
         Candidate::ComputeIfAbsent => {
             if let Some(if_stmt) = ast::IfStmt::cast(node.clone()) {
-                compute_if_absent(db, result, body, &if_stmt, text_all, out);
+                compute_if_absent(db, platform, result, body, &if_stmt, text_all, out);
             }
         }
     }

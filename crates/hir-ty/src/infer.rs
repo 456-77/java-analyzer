@@ -18,8 +18,8 @@ use std::sync::Arc;
 use base_db::{Db, SourceFile};
 use hir_def::{
     class_data, class_decl_file, class_header, file_scope, local_class_owner, lower_type,
-    source_map, ClassId, ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId,
-    TypeScope,
+    source_map, ClassId, ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, Platform,
+    TypeParamId, TypeScope,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -769,6 +769,8 @@ pub(crate) struct InferCtx<'a> {
     /// 文件的 import 等
     file_scope: FileScope,
     scope: TypeScope,
+    /// 这个体所在文件的平台：体里的 JDK 名字在这里解析
+    platform: Platform,
     class: ClassId,
     frames: Vec<Frame>,
     scopes: Vec<FxHashMap<Name, LocalId>>,
@@ -839,13 +841,15 @@ impl<'a> InferCtx<'a> {
             BodyId::Method(m) => TypeScope::method(db, m),
             _ => TypeScope::class(db, class),
         };
-        let no_jdk = Ty::object(db).is_unknown();
+        let platform = Platform::of_file(db, source.file);
+        let no_jdk = Ty::object(db, platform).is_unknown();
         let file_scope = file_scope(db, source.file);
         InferCtx {
             db,
             source,
             file_scope,
             scope,
+            platform,
             class,
             frames: vec![Frame {
                 this_ty: this_ty(db, class),
@@ -1166,7 +1170,9 @@ impl<'a> InferCtx<'a> {
                         let own_generic = hir_def::class_header(self.db, class)
                             .is_some_and(|data| !data.type_params.is_empty());
                         let outer = (!own_generic)
-                            .then(|| crate::lower::outer_args_via(self.db, class, site))
+                            .then(|| {
+                                crate::lower::outer_args_via(self.db, self.platform, class, site)
+                            })
                             .flatten();
                         return Ty::Class(class, outer.unwrap_or_default().into());
                     }
@@ -1193,7 +1199,7 @@ impl<'a> InferCtx<'a> {
         }
         match self.this_ty() {
             Ty::Class(class, args) => {
-                let subst = crate::ty::Subst::for_class(self.db, class, &args);
+                let subst = crate::ty::Subst::for_class(self.db, self.platform, class, &args);
                 let first = class_supertypes(self.db, class).first().cloned();
                 let is_superclass = |ty: &Ty| {
                     ty.as_class()
@@ -1209,7 +1215,7 @@ impl<'a> InferCtx<'a> {
                         Ty::Unknown
                     }
                     Some(sup) => sup.subst(&subst),
-                    None => Ty::object(self.db),
+                    None => Ty::object(self.db, self.platform),
                 }
             }
             _ => Ty::Unknown,
@@ -1222,17 +1228,18 @@ impl<'a> InferCtx<'a> {
             Ty::Array(element) => (**element).clone(),
             Ty::Unknown => Ty::Unknown,
             _ => {
-                let Some(iterable_class) = hir_def::lookup_class(self.db, "java/lang/Iterable")
+                let Some(iterable_class) =
+                    hir_def::lookup_class(self.db, self.platform, "java/lang/Iterable")
                 else {
                     return Ty::Unknown;
                 };
                 // 先做近似捕获：`ParameterList<?>`（`T extends Description`）的元素是 `Description`
-                let captured = crate::ty::Subst::capture_receiver(self.db, iterable);
-                match find_super(self.db, &captured, iterable_class) {
+                let captured = crate::ty::Subst::capture_receiver(self.db, self.platform, iterable);
+                match find_super(self.db, self.platform, &captured, iterable_class) {
                     Some(found) => match found.type_args().first() {
-                        Some(arg) => arg.upper_bound(self.db),
+                        Some(arg) => arg.upper_bound(self.db, self.platform),
                         // 原始类型的 Iterable：元素是 Object
-                        None => Ty::object(self.db),
+                        None => Ty::object(self.db, self.platform),
                     },
                     None => Ty::Unknown,
                 }
@@ -1398,7 +1405,7 @@ impl<'a> InferCtx<'a> {
                 || self.certainly_incompatible(from, to)
                 // 原始类型的元素也好，数组元素的继承关系对不上就不能赋值
                 // （`List[]` 不能赋给 `ArrayList[]`）
-                || !is_assignable(self.db, from, to);
+                || !is_assignable(self.db, self.platform, from, to);
             if certain && impossible {
                 self.diagnostic(
                     range,
@@ -1432,7 +1439,8 @@ impl<'a> InferCtx<'a> {
                 || declared && one_side_simple
                 // 原始 / 参数化类型也好，继承链对不上就一定不能赋值（`RC c = rp;`）
                 || self.class_hierarchy_unrelated(from, to);
-            if certain && !is_assignable(self.db, from, to) || self.generic_mismatch(from, to, expr)
+            if certain && !is_assignable(self.db, self.platform, from, to)
+                || self.generic_mismatch(from, to, expr)
             {
                 self.diagnostic(
                     range,
@@ -1465,7 +1473,7 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        if is_assignable(self.db, from, to) {
+        if is_assignable(self.db, self.platform, from, to) {
             return;
         }
         // 整型常量表达式可以隐式收窄到 byte / short / char（及其包装类），这里不做常量求值，直接放过
@@ -1567,7 +1575,7 @@ impl<'a> InferCtx<'a> {
     ) -> bool {
         let reliable = |class: ClassId| self.hierarchy_is_reliable(class);
         let in_scope = |param: TypeParamId| self.type_param_in_scope(param);
-        crate::subtype::Incompatibility::new(self.db, &reliable, &in_scope)
+        crate::subtype::Incompatibility::new(self.db, self.platform, &reliable, &in_scope)
             .with_inferred(inferred)
             .not_assignable(from, to)
     }
@@ -1589,8 +1597,13 @@ impl<'a> InferCtx<'a> {
         {
             return false;
         }
-        crate::subtype::find_super_keeping_raw(self.db, &Ty::class(*from_class), *to_class)
-            .is_none()
+        crate::subtype::find_super_keeping_raw(
+            self.db,
+            self.platform,
+            &Ty::class(*from_class),
+            *to_class,
+        )
+        .is_none()
     }
 
     /// `from` 确定不能赋给 `to`，即使调用链上的泛型方法推断还可以调整类型实参：两边的类型
@@ -1599,7 +1612,9 @@ impl<'a> InferCtx<'a> {
     /// （`List<Object> x = strings.stream().collect(Collectors.toList())` javac 接受）。
     fn certainly_unadaptable(&self, from: &Ty, to: &Ty, expr: &ast::Expr) -> bool {
         let db = self.db;
-        if self.suppress_unresolved || is_assignable(db, from, to) || self.chain_involves_raw(expr)
+        if self.suppress_unresolved
+            || is_assignable(db, self.platform, from, to)
+            || self.chain_involves_raw(expr)
         {
             return false;
         }
@@ -1619,7 +1634,9 @@ impl<'a> InferCtx<'a> {
         if !self.hierarchy_is_reliable(*from_class) || !self.hierarchy_is_reliable(*to_class) {
             return false;
         }
-        let distinct = |a: &Ty, b: &Ty| !is_subtype(db, a, b) && !is_subtype(db, b, a);
+        let distinct = |a: &Ty, b: &Ty| {
+            !is_subtype(db, self.platform, a, b) && !is_subtype(db, self.platform, b, a)
+        };
         if from_class == to_class {
             return !from_args.is_empty()
                 && from_args.len() == to_args.len()
@@ -1630,7 +1647,9 @@ impl<'a> InferCtx<'a> {
         }
         // 不同的类：from 确实沿父类型链到达 to 时，才谈得上调整链上的类型实参；
         // 到不了就是确定不兼容
-        let Some(lifted) = crate::subtype::find_super_keeping_raw(db, from, *to_class) else {
+        let Some(lifted) =
+            crate::subtype::find_super_keeping_raw(db, self.platform, from, *to_class)
+        else {
             return true;
         };
         let lifted_args = lifted.type_args();
@@ -1715,7 +1734,9 @@ impl<'a> InferCtx<'a> {
         let boolean = |ty: &Ty| ty.unboxed(db) == Some(P::Boolean);
         let both_numeric = numeric(&a) && numeric(&b);
         if both_numeric || (boolean(&a) && boolean(&b)) {
-            if !self.is_simple_ty(merged) || !self.is_simple_ty(to) || is_assignable(db, merged, to)
+            if !self.is_simple_ty(merged)
+                || !self.is_simple_ty(to)
+                || is_assignable(db, self.platform, merged, to)
             {
                 return;
             }
@@ -1727,7 +1748,7 @@ impl<'a> InferCtx<'a> {
                 .filter(|p| matches!(p, P::Byte | P::Short | P::Char))
             {
                 let compatible = |ty: &Ty, branch: &ast::Expr| {
-                    is_assignable(db, ty, to)
+                    is_assignable(db, self.platform, ty, to)
                         || (ty.unboxed(db) == Some(P::Int)
                             && self
                                 .int_constant_value(branch)
@@ -1852,6 +1873,7 @@ impl<'a> InferCtx<'a> {
                     Some(class) => {
                         let field = crate::members::lookup_field(
                             self.db,
+                            self.platform,
                             &Ty::class(class),
                             name.text().as_str(),
                         )?;
@@ -2061,11 +2083,16 @@ impl<'a> InferCtx<'a> {
         if self.suppress_unresolved {
             return None;
         }
-        let throwable = hir_def::lookup_class(self.db, "java/lang/Throwable")?;
+        let throwable = hir_def::lookup_class(self.db, self.platform, "java/lang/Throwable")?;
         let wrong = match ty {
             Ty::Primitive(_) => true,
             Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
-                !is_assignable(self.db, &Ty::class(class), &Ty::class(throwable))
+                !is_assignable(
+                    self.db,
+                    self.platform,
+                    &Ty::class(class),
+                    &Ty::class(throwable),
+                )
             }),
             _ => false,
         };
@@ -2078,10 +2105,11 @@ impl<'a> InferCtx<'a> {
     fn check_catch_type(&mut self, range: TextRange, ty: &Ty) {
         // catch 形参必须是类类型（或类类型的交集），不能是类型变量（javac: unexpected type）
         if matches!(ty, Ty::TypeParam(_)) {
-            let expected = match hir_def::lookup_class(self.db, "java/lang/Throwable") {
-                Some(throwable) => Ty::class(throwable).display(self.db),
-                None => "Throwable".to_owned(),
-            };
+            let expected =
+                match hir_def::lookup_class(self.db, self.platform, "java/lang/Throwable") {
+                    Some(throwable) => Ty::class(throwable).display(self.db),
+                    None => "Throwable".to_owned(),
+                };
             self.diagnostic(
                 range,
                 InferDiagnosticKind::TypeMismatch {
@@ -2107,7 +2135,8 @@ impl<'a> InferCtx<'a> {
         if self.suppress_unresolved || !self.has_target_free_type(expr) {
             return;
         }
-        let Some(iterable) = hir_def::lookup_class(self.db, "java/lang/Iterable") else {
+        let Some(iterable) = hir_def::lookup_class(self.db, self.platform, "java/lang/Iterable")
+        else {
             return;
         };
         let wrong = match ty {
@@ -2115,7 +2144,12 @@ impl<'a> InferCtx<'a> {
             Ty::Null => true,
             Ty::Primitive(_) => true,
             Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
-                !is_assignable(self.db, &Ty::class(class), &Ty::class(iterable))
+                !is_assignable(
+                    self.db,
+                    self.platform,
+                    &Ty::class(class),
+                    &Ty::class(iterable),
+                )
             }),
             _ => false,
         };
@@ -2151,13 +2185,20 @@ impl<'a> InferCtx<'a> {
         if self.suppress_unresolved {
             return;
         }
-        let Some(auto_closeable) = hir_def::lookup_class(self.db, "java/lang/AutoCloseable") else {
+        let Some(auto_closeable) =
+            hir_def::lookup_class(self.db, self.platform, "java/lang/AutoCloseable")
+        else {
             return;
         };
         let Some(class) = self.reliable_class(ty) else {
             return;
         };
-        if !is_assignable(self.db, &Ty::class(class), &Ty::class(auto_closeable)) {
+        if !is_assignable(
+            self.db,
+            self.platform,
+            &Ty::class(class),
+            &Ty::class(auto_closeable),
+        ) {
             self.diagnostic(
                 range,
                 InferDiagnosticKind::TypeMismatch {
@@ -2189,7 +2230,7 @@ impl<'a> InferCtx<'a> {
             && self.type_is_certain(iter_expr)
             && !self.mentions_raw(iterable)
             && self.certainly_incompatible(&element, declared);
-        if certain && !is_assignable(self.db, &element, declared) || generic {
+        if certain && !is_assignable(self.db, self.platform, &element, declared) || generic {
             self.diagnostic(
                 iter_expr.syntax().text_range(),
                 InferDiagnosticKind::TypeMismatch {
@@ -2531,7 +2572,7 @@ impl<'a> InferCtx<'a> {
                                 }
                                 let tys: Vec<Ty> =
                                     alternatives.into_iter().map(|(_, ty)| ty).collect();
-                                let lub = lub(self.db, &tys);
+                                let lub = lub(self.db, self.platform, &tys);
                                 if lub.is_unknown() || matches!(lub, Ty::Intersection(_)) {
                                     tys.into_iter().next().unwrap_or(Ty::Unknown)
                                 } else {
@@ -2686,9 +2727,12 @@ impl<'a> InferCtx<'a> {
             let is_enum =
                 class_header(self.db, *class).is_some_and(|d| d.kind == hir_def::ClassKind::Enum);
             if let (true, Some(name_ref)) = (is_enum, name_expr.name_ref()) {
-                if let Some(field) =
-                    crate::members::lookup_field(self.db, scrutinee, &name_ref.text())
-                {
+                if let Some(field) = crate::members::lookup_field(
+                    self.db,
+                    self.platform,
+                    scrutinee,
+                    &name_ref.text(),
+                ) {
                     let range = name_ref.syntax().text_range();
                     self.result
                         .resolutions
@@ -2742,7 +2786,7 @@ impl<'a> InferCtx<'a> {
                         if data.kind == ClassKind::Record {
                             is_record = true;
                             let selector_super = if args.is_empty() {
-                                find_super(self.db, matched, *class)
+                                find_super(self.db, self.platform, matched, *class)
                             } else {
                                 None
                             };
@@ -2751,7 +2795,12 @@ impl<'a> InferCtx<'a> {
                             } else {
                                 args
                             };
-                            let subst = crate::ty::Subst::for_class(self.db, *class, effective);
+                            let subst = crate::ty::Subst::for_class(
+                                self.db,
+                                self.platform,
+                                *class,
+                                effective,
+                            );
                             components = data
                                 .fields
                                 .iter()

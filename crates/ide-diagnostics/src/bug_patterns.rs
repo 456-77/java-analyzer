@@ -67,11 +67,13 @@ fn is_string(db: &dyn Db, ty: Option<&Ty>) -> bool {
     class_name(db, ty).as_deref() == Some("java/lang/String")
 }
 
-fn is_subtype_of(db: &dyn Db, ty: Option<&Ty>, binary_name: &str) -> bool {
-    let (Some(ty @ Ty::Class(..)), Some(target)) = (ty, hir::lookup_class(db, binary_name)) else {
+fn is_subtype_of(db: &dyn Db, platform: hir::Platform, ty: Option<&Ty>, binary_name: &str) -> bool {
+    let (Some(ty @ Ty::Class(..)), Some(target)) =
+        (ty, hir::lookup_class(db, platform, binary_name))
+    else {
         return false;
     };
-    hir::is_subtype(db, ty, &Ty::class(target))
+    hir::is_subtype(db, platform, ty, &Ty::class(target))
 }
 
 fn is_prim(ty: Option<&Ty>, prim: PrimitiveType) -> bool {
@@ -253,7 +255,7 @@ pub(crate) fn check(view: &View<'_>, out: &mut Vec<RedundancyFix>) {
         let result = view.infer(body);
         match candidate {
             Candidate::ThrowableNotThrown(new, stmt) => {
-                throwable_not_thrown(db, &result, &new, &stmt, out)
+                throwable_not_thrown(db, view.platform, &result, &new, &stmt, out)
             }
             Candidate::SyncOnField(lock) => sync_on_non_final(db, &result, &lock, out),
             Candidate::VolatileUpdate(node, target) => {
@@ -471,6 +473,7 @@ fn duplicate_conditions(head: &ast::IfStmt, out: &mut Vec<RedundancyFix>) {
 /// `new XxxException(...);` 单独成句
 fn throwable_not_thrown(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     new: &ast::NewExpr,
     stmt: &SyntaxNode,
@@ -478,6 +481,7 @@ fn throwable_not_thrown(
 ) {
     if !is_subtype_of(
         db,
+        platform,
         result.type_of(new.syntax().text_range()),
         "java/lang/Throwable",
     ) {

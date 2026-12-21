@@ -87,6 +87,7 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
 /// 按 [`OverrideSource`] 描述的方法声明找它覆写的祖先方法。匿名类用它：起点是推断出来的
 /// 父类型，方法本身没有 `MethodId`。
 pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridden {
+    let platform = hir::Platform::of_class(db, src.class);
     let mut res = Overridden {
         methods: Vec::new(),
         undecided: false,
@@ -100,7 +101,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
     let own_generic = src.n_type_params > 0;
     let raw = raw_inherited_from_ty(db, src.root);
 
-    for super_ty in all_super_tys(db, src.root) {
+    for super_ty in all_super_tys(db, platform, src.root) {
         let Ty::Class(owner, args) = &super_ty else {
             continue;
         };
@@ -113,7 +114,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
             res.uncertain = true;
             continue;
         };
-        let class_subst = Subst::for_class(db, owner, args);
+        let class_subst = Subst::for_class(db, platform, owner, args);
         for (idx, candidate) in owner_data.methods.iter().enumerate() {
             if candidate.is_constructor
                 || candidate.name != *src.name
@@ -171,7 +172,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
             let super_params: Vec<Ty> = super_sig
                 .params
                 .iter()
-                .map(|p| erase_if(db, p.subst(&subst), erase))
+                .map(|p| erase_if(db, platform, p.subst(&subst), erase))
                 .collect();
             if own_unknown || super_params.iter().any(Ty::contains_unknown) {
                 res.undecided = true;
@@ -182,28 +183,27 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                 .params
                 .iter()
                 .zip(&super_params)
-                .all(|(own, sup)| same_ty(db, own, sup));
+                .all(|(own, sup)| same_ty(db, platform, own, sup));
             let by_erasure = !exact
                 && !own_generic
                 && src.params.iter().zip(&super_params).all(|(own, sup)| {
-                    let erased = sup.erasure(db);
-                    !erased.contains_unknown() && same_ty(db, own, &erased)
+                    let erased = sup.erasure(db, platform);
+                    !erased.contains_unknown() && same_ty(db, platform, own, &erased)
                 });
             // 原始类型只擦除泛型类自己的成员（javac `Types.memberType`）：非泛型顶层类的非泛型方法
             // 经由原始类型继承时签名照原样，`new Raw() { void decode(List<Object> out) }` 仍覆写它。
             // 只补上覆写关系；返回类型等后续检查仍按擦除后的签名，和以前一样宽松。
-            let unerased = !exact
-                && !by_erasure
-                && erase
-                && !own_generic
-                && candidate.type_params.is_empty()
-                && owner_data.type_params.is_empty()
-                && owner_data.outer.is_none()
-                && src
-                    .params
-                    .iter()
-                    .zip(&super_sig.params)
-                    .all(|(own, sup)| !sup.contains_unknown() && same_ty(db, own, sup));
+            let unerased =
+                !exact
+                    && !by_erasure
+                    && erase
+                    && !own_generic
+                    && candidate.type_params.is_empty()
+                    && owner_data.type_params.is_empty()
+                    && owner_data.outer.is_none()
+                    && src.params.iter().zip(&super_sig.params).all(|(own, sup)| {
+                        !sup.contains_unknown() && same_ty(db, platform, own, sup)
+                    });
             if exact || by_erasure || unerased {
                 res.methods.push(OverriddenMethod {
                     method: candidate_id,
@@ -269,9 +269,9 @@ fn raw_supertypes_of_chain(db: &dyn Db, class: ClassId, raw: &mut rustc_hash::Fx
     }
 }
 
-pub fn erase_if(db: &dyn Db, ty: Ty, erase: bool) -> Ty {
+pub fn erase_if(db: &dyn Db, platform: hir::Platform, ty: Ty, erase: bool) -> Ty {
     if erase {
-        ty.erasure(db)
+        ty.erasure(db, platform)
     } else {
         ty
     }
@@ -288,7 +288,7 @@ pub fn visibility_rank(visibility: Visibility) -> u8 {
 
 /// 两个类型相同：结构相同，或者不含类型参数时全限定名相同（同名类的两份副本）。
 /// 无界通配符 `?` 与 `? extends Object` 也等价。
-pub fn same_ty(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
+pub fn same_ty(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
     if a == b
         || (!a.mentions_params_where(&|_| true)
             && !b.mentions_params_where(&|_| true)
@@ -300,16 +300,21 @@ pub fn same_ty(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::Wildcard(Wildcard::Unbounded), Ty::Wildcard(Wildcard::Extends(bound)))
         | (Ty::Wildcard(Wildcard::Extends(bound)), Ty::Wildcard(Wildcard::Unbounded)) => {
-            same_ty(db, bound, &Ty::object(db))
+            same_ty(db, platform, bound, &Ty::object(db, platform))
         }
         (Ty::Class(ac, aa), Ty::Class(bc, ba)) => {
             ac.binary_name(db) == bc.binary_name(db)
                 && aa.len() == ba.len()
-                && aa.iter().zip(ba.iter()).all(|(a, b)| same_ty(db, a, b))
+                && aa
+                    .iter()
+                    .zip(ba.iter())
+                    .all(|(a, b)| same_ty(db, platform, a, b))
         }
         (Ty::Array(a), Ty::Array(b))
         | (Ty::Wildcard(Wildcard::Extends(a)), Ty::Wildcard(Wildcard::Extends(b)))
-        | (Ty::Wildcard(Wildcard::Super(a)), Ty::Wildcard(Wildcard::Super(b))) => same_ty(db, a, b),
+        | (Ty::Wildcard(Wildcard::Super(a)), Ty::Wildcard(Wildcard::Super(b))) => {
+            same_ty(db, platform, a, b)
+        }
         _ => false,
     }
 }

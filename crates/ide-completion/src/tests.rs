@@ -115,10 +115,11 @@ class Child extends Parent<String> implements Source<String> {
 "#,
     );
     let db = &fx.db;
-    let child = hir::lookup_class(db, "Child").unwrap();
+    let platform = hir::Platform::of_workspace(db);
+    let child = hir::lookup_class(db, platform, "Child").unwrap();
     let ty = hir::this_ty(db, child);
-    let full_methods = hir::all_methods(db, &ty);
-    let full_fields = hir::all_fields(db, &ty);
+    let full_methods = hir::all_methods(db, platform, &ty);
+    let full_fields = hir::all_fields(db, platform, &ty);
     for prefix in ["g", "getV", "gV", "getF", "getS", "notPresent", ""] {
         let keep = |name: &str| ide_db::fuzzy::matches_prefix(prefix, name);
         let expected_methods: Vec<_> = full_methods
@@ -136,12 +137,12 @@ class Child extends Parent<String> implements Source<String> {
             .cloned()
             .collect();
         assert_eq!(
-            hir::all_methods_matching(db, &ty, keep),
+            hir::all_methods_matching(db, platform, &ty, keep),
             expected_methods,
             "{prefix}"
         );
         assert_eq!(
-            hir::all_fields_matching(db, &ty, keep),
+            hir::all_fields_matching(db, platform, &ty, keep),
             expected_fields,
             "{prefix}"
         );

@@ -69,13 +69,16 @@ pub(crate) fn element_type(ctx: &CompletionContext<'_>, ty: &Ty) -> Option<Ty> {
     if let Ty::Array(element) = ty {
         return Some((**element).clone());
     }
-    let iterable = hir::lookup_class(ctx.db, "java/lang/Iterable")?;
-    match hir::find_super(ctx.db, ty, iterable)? {
+    let iterable = hir::lookup_class(ctx.db, ctx.platform, "java/lang/Iterable")?;
+    match hir::find_super(ctx.db, ctx.platform, ty, iterable)? {
         Ty::Class(_, args) => Some(
             args.first()
-                .map(|a| a.wildcard_bound(ctx.db))
+                .map(|a| a.wildcard_bound(ctx.db, ctx.platform))
                 .unwrap_or_else(|| {
-                    Ty::class(hir::lookup_class(ctx.db, "java/lang/Object").unwrap_or(iterable))
+                    Ty::class(
+                        hir::lookup_class(ctx.db, ctx.platform, "java/lang/Object")
+                            .unwrap_or(iterable),
+                    )
                 }),
         ),
         _ => None,

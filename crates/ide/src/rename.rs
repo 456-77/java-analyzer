@@ -451,6 +451,7 @@ fn loose_method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
 /// 覆写关系只按位置对应方法的类型参数，不比较它们的上界（JLS §8.4.4 要求相同）；改名时再
 /// 比较一次。`sub` 不是泛型方法时（靠擦除覆写）没有可比的。
 fn same_type_param_bounds(db: &dyn Db, sub: MethodId, overridden: &OverriddenMethod) -> bool {
+    let platform = hir::Platform::of_class(db, sub.class);
     let n = method_sig(db, sub).n_type_params;
     (0..n).all(|idx| {
         let bounds = |owner| {
@@ -465,7 +466,7 @@ fn same_type_param_bounds(db: &dyn Db, sub: MethodId, overridden: &OverriddenMet
             && own
                 .iter()
                 .zip(&sup)
-                .all(|(a, b)| !a.contains_unknown() && same_ty(db, a, b))
+                .all(|(a, b)| !a.contains_unknown() && same_ty(db, platform, a, b))
     })
 }
 
@@ -594,6 +595,8 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
             // 同一个类里同名、参数类型擦除后相同的方法会变成重复声明；
             // 参数类型解析不出来时按参数个数保守判断
             if let Some(data) = class_data(db, method.class) {
+                // 两组签名都在声明它们的类里擦除
+                let platform = hir::Platform::of_class(db, method.class);
                 let erased_params = |idx: u32| -> Vec<Ty> {
                     method_sig(
                         db,
@@ -604,7 +607,7 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
                     )
                     .params
                     .iter()
-                    .map(|ty| ty.erasure(db))
+                    .map(|ty| ty.erasure(db, platform))
                     .collect()
                 };
                 let own = erased_params(method.idx);

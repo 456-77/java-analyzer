@@ -200,26 +200,39 @@ pub(crate) enum Shape<'a> {
 }
 
 /// `x.name` 里的 `name` 在 `x` 的类型上有没有；类型不知道时为 `None`。
-fn has_instance_member(db: &dyn hir::Db, ty: &Ty, name: &str) -> Option<bool> {
+fn has_instance_member(
+    db: &dyn hir::Db,
+    platform: hir::Platform,
+    ty: &Ty,
+    name: &str,
+) -> Option<bool> {
     match ty {
         Ty::Unknown => None,
         Ty::Primitive(_) | Ty::Void | Ty::Null => Some(false),
         Ty::Array(_) => Some(
             matches!(name, "length" | "clone")
-                || !lookup_methods(db, &Ty::object(db), name).is_empty(),
+                || !lookup_methods(db, platform, &Ty::object(db, platform), name).is_empty(),
         ),
-        _ => Some(lookup_field(db, ty, name).is_some() || !lookup_methods(db, ty, name).is_empty()),
+        _ => Some(
+            lookup_field(db, platform, ty, name).is_some()
+                || !lookup_methods(db, platform, ty, name).is_empty(),
+        ),
     }
 }
 
 /// `Foo.name` 里的 `name` 是不是 `Foo` 的静态成员、成员类型或 `class` / `this`。
-fn has_static_member(db: &dyn hir::Db, class: ClassId, name: &str) -> bool {
+fn has_static_member(
+    db: &dyn hir::Db,
+    platform: hir::Platform,
+    class: ClassId,
+    name: &str,
+) -> bool {
     if matches!(name, "class" | "this" | "super") {
         return true;
     }
     let ty = Ty::class(class);
-    lookup_field(db, &ty, name).is_some()
-        || !lookup_methods(db, &ty, name).is_empty()
+    lookup_field(db, platform, &ty, name).is_some()
+        || !lookup_methods(db, platform, &ty, name).is_empty()
         || hir::member_type(db, class, name).is_some()
 }
 
@@ -241,7 +254,9 @@ pub(crate) fn following_bonus(ctx: &CompletionContext<'_>, shape: Shape<'_>) -> 
         // `|(...).name`：调用结果上要有 `name`
         (Following::Paren, Shape::Method { ret }) => {
             fits + match (&ctx.next_member, ret) {
-                (Some(name), Some(ret)) => member_fits(has_instance_member(ctx.db, ret, name)),
+                (Some(name), Some(ret)) => {
+                    member_fits(has_instance_member(ctx.db, ctx.platform, ret, name))
+                }
                 _ => 0,
             }
         }
@@ -260,7 +275,7 @@ pub(crate) fn following_bonus(ctx: &CompletionContext<'_>, shape: Shape<'_>) -> 
                 -fits
             } else {
                 match &ctx.next_member {
-                    Some(name) => member_fits(has_instance_member(ctx.db, ty, name)),
+                    Some(name) => member_fits(has_instance_member(ctx.db, ctx.platform, ty, name)),
                     None => 0,
                 }
             }
@@ -275,7 +290,9 @@ pub(crate) fn following_bonus(ctx: &CompletionContext<'_>, shape: Shape<'_>) -> 
             }
         }
         (Following::Dot, Shape::Class(class)) => match (&ctx.next_member, class) {
-            (Some(name), Some(class)) => member_fits(Some(has_static_member(ctx.db, class, name))),
+            (Some(name), Some(class)) => {
+                member_fits(Some(has_static_member(ctx.db, ctx.platform, class, name)))
+            }
             _ => 0,
         },
     }
@@ -324,12 +341,12 @@ impl Completions {
         if *ty == Ty::Void {
             return -score::EXPECTED_TYPE;
         }
-        if ty.is_unknown() || *expected == Ty::object(ctx.db) {
+        if ty.is_unknown() || *expected == Ty::object(ctx.db, ctx.platform) {
             return 0;
         }
         if ty == expected {
             score::EXPECTED_TYPE + score::EXACT_TYPE
-        } else if is_assignable(ctx.db, ty, expected) {
+        } else if is_assignable(ctx.db, ctx.platform, ty, expected) {
             score::EXPECTED_TYPE
         } else {
             0
@@ -514,7 +531,7 @@ impl Completions {
         if m.is_constructor || !Self::matches(ctx, &m.name) {
             return;
         }
-        let ret = method.ret_ty(db);
+        let ret = method.ret_ty(db, ctx.platform);
         // `Object` 的方法不因为返回类型合适而提前：它们总是排在接收者自己的成员后面
         let from_object = &*method.id.class.binary_name(db) == "java/lang/Object";
         let bonus = if from_object {

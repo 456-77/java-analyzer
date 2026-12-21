@@ -976,10 +976,11 @@ fn hierarchy_is_resolved_tracked(
 /// 按需 import 和模块导入都解析得了：只有这样，解析不了的简单名才确定是错的。
 #[salsa::tracked]
 fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
+    let platform = hir::Platform::of_file(db, file);
     let tree = hir::item_tree(db, file);
     let on_demand_ok = tree.imports.iter().filter(|i| i.is_on_demand).all(|i| {
         package_exists(db, &i.segments.join("/"))
-            || resolve_qualified_class(db, &i.segments).is_some()
+            || resolve_qualified_class(db, platform, &i.segments).is_some()
     });
     on_demand_ok
         && tree
@@ -1309,6 +1310,7 @@ fn unresolved_qualified_names(
     known: &FxHashSet<String>,
     anchor: &SyntaxNode,
 ) -> Option<Diagnostic> {
+    let platform = hir::Platform::of_file(db, file);
     enum Prefix {
         Class(hir::ClassId),
         /// 包名，以及它是不是已知的包（`java` 这样只有子包的前缀不一定登记过）
@@ -1342,7 +1344,7 @@ fn unresolved_qualified_names(
             },
             Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
-                if let Some(class) = hir::lookup_class(db, &qualified) {
+                if let Some(class) = hir::lookup_class(db, platform, &qualified) {
                     Prefix::Class(class)
                 } else if package_exists(db, &qualified) {
                     Prefix::Package(qualified, true)
@@ -1445,6 +1447,7 @@ fn import_diagnostics(
     config: &DiagnosticsConfig,
     out: &mut Vec<Diagnostic>,
 ) {
+    let platform = hir::Platform::of_file(db, file);
     let cu = base_db::parse(db, file).tree();
     let used = used_identifiers_in_file(db, file);
     let mut seen: FxHashSet<(bool, bool, String)> = FxHashSet::default();
@@ -1606,7 +1609,14 @@ fn import_diagnostics(
             if let Some(class) =
                 hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
             {
-                static_import_member(db, class, last.as_str(), name.syntax().text_range(), out);
+                static_import_member(
+                    db,
+                    platform,
+                    class,
+                    last.as_str(),
+                    name.syntax().text_range(),
+                    out,
+                );
             }
         }
 
@@ -1784,6 +1794,7 @@ fn member_range(node: &SyntaxNode) -> TextRange {
 /// 拿不准时宁可放过。
 fn static_import_member(
     db: &dyn Db,
+    platform: hir::Platform,
     class: hir::ClassId,
     member: &str,
     range: TextRange,
@@ -1795,12 +1806,12 @@ fn static_import_member(
     let receiver = hir::Ty::class(class);
     let mut found = false;
     let mut is_static = false;
-    if let Some(field) = hir::lookup_field(db, &receiver, member) {
+    if let Some(field) = hir::lookup_field(db, platform, &receiver, member) {
         found = true;
         // 拿不到修饰符时从宽当成静态
         is_static |= hir::field_flags(db, field.id).is_none_or(|flags| flags.is_static());
     }
-    let methods = hir::lookup_methods(db, &receiver, member);
+    let methods = hir::lookup_methods(db, platform, &receiver, member);
     if !methods.is_empty() {
         found = true;
         is_static |= methods.iter().any(|method| {
@@ -2191,6 +2202,7 @@ fn compute_diagnostics(
     config: &DiagnosticsConfig,
     split: Split,
 ) -> Vec<Diagnostic> {
+    let platform = hir::Platform::of_file(db, file);
     let mut res = timing::timed("syntax_diagnostics", || syntax_diagnostics(db, file));
     let syntax_ok = res.is_empty();
 
@@ -2200,7 +2212,7 @@ fn compute_diagnostics(
         .get(file.file_id(db))
         .is_some_and(|entry| matches!(entry.kind, FileKind::Workspace { .. }));
     // 没有 JDK 时连 `String` 都解析不了，语义诊断没有意义
-    let has_jdk = hir::lookup_class(db, "java/lang/Object").is_some();
+    let has_jdk = hir::lookup_class(db, platform, "java/lang/Object").is_some();
 
     // 各个整文件检查共用一次体节点定位和同一份语义缓存。
     let view = std::cell::LazyCell::new(|| View::file(db, file));

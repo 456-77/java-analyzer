@@ -37,7 +37,7 @@ pub struct LibraryMember {
 
 /// 类型擦除之后的简单名：`java/util/Map$Entry` → `Entry`，数组加 `[]`。
 /// 源码文本里只能按写出来的名字比较，所以 class 文件这一侧也只取简单名。
-pub(crate) fn erased_type_key(db: &dyn Db, ty: &Ty) -> Option<SmolStr> {
+pub(crate) fn erased_type_key(db: &dyn Db, platform: hir::Platform, ty: &Ty) -> Option<SmolStr> {
     fn key(db: &dyn Db, ty: &Ty) -> Option<String> {
         Some(match ty {
             Ty::Primitive(p) => p.name().to_owned(),
@@ -46,7 +46,7 @@ pub(crate) fn erased_type_key(db: &dyn Db, ty: &Ty) -> Option<SmolStr> {
             _ => return None,
         })
     }
-    key(db, &ty.erasure(db)).map(SmolStr::from)
+    key(db, &ty.erasure(db, platform)).map(SmolStr::from)
 }
 
 /// 二进制名的最后一段：去掉包名、外层类，以及编译器加在局部类名前面的序号。
@@ -230,6 +230,7 @@ fn collect_imports(
 /// 反编译方法体时从类路径读 class 文件。
 struct StubEnv<'a> {
     db: &'a dyn Db,
+    platform: hir::Platform,
     class_path: &'a classfile::ClassPath,
     container: Option<u32>,
 }
@@ -246,7 +247,7 @@ impl decompiler::ClassEnv for StubEnv<'_> {
     }
 
     fn is_generic(&self, binary_name: &str) -> bool {
-        lookup_class(self.db, binary_name)
+        lookup_class(self.db, self.platform, binary_name)
             .and_then(|c| class_data(self.db, c))
             .is_some_and(|d| !d.type_params.is_empty())
     }
@@ -347,6 +348,7 @@ fn constant_initializer(db: &dyn Db, id: FieldId, field: &hir::FieldData) -> Opt
 
 fn render_class(
     db: &dyn Db,
+    platform: hir::Platform,
     class: ClassId,
     indent: usize,
     out: &mut String,
@@ -464,7 +466,9 @@ fn render_class(
             b.annotate_params(&m.parameter_annotations, &mut params);
         }
         out.push_str(&inner);
-        out.push_str(&method_signature_with_params(db, id, &subst, &params));
+        out.push_str(&method_signature_with_params(
+            db, platform, id, &subst, &params,
+        ));
         let has_body = !method.flags.is_abstract()
             && !method.flags.contains(hir::Modifiers::NATIVE)
             && data.kind != ClassKind::Annotation;
@@ -519,7 +523,7 @@ fn render_class(
                 .is_some_and(|d| d.outer.as_deref() == Some(&*data.binary_name))
             {
                 out.push('\n');
-                render_class(db, nested, indent + 1, out, bodies.as_deref_mut());
+                render_class(db, platform, nested, indent + 1, out, bodies.as_deref_mut());
             }
         }
     }
@@ -548,6 +552,7 @@ fn nested_names(db: &dyn Db, class: ClassId, out: &mut Vec<String>) {
 /// 方法体从字节码反编译，反编译不了的方法退回空方法体。
 pub(crate) fn class_stub(
     db: &dyn Db,
+    platform: hir::Platform,
     binary_name: &str,
     container: Option<u32>,
     decompile: bool,
@@ -557,8 +562,10 @@ pub(crate) fn class_stub(
         .and_then(|c| {
             hir::class_in_origin(db, outermost, hir::ClassOrigin::Binary { container: c })
         })
-        .or_else(|| hir::binary_class(db, outermost))
-        .or_else(|| lookup_class(db, outermost))?;
+        .or_else(|| hir::binary_class(db, platform, outermost))
+        .or_else(|| lookup_class(db, platform, outermost))?;
+    // 找到类以后按它自己的平台渲染
+    let platform = hir::Platform::of_class(db, class);
     let data = class_data(db, class)?;
     let package = data.package();
     // 签名里的类型按简单名渲染，所以要把别的包里的类 import 进来
@@ -580,13 +587,14 @@ pub(crate) fn class_stub(
         BodyDecompiler {
             env: StubEnv {
                 db,
+                platform,
                 class_path: workspace(db).class_path(db),
                 container,
             },
             names,
         }
     });
-    render_class(db, class, 0, &mut body, bodies.as_mut());
+    render_class(db, platform, class, 0, &mut body, bodies.as_mut());
     // 方法体里用到的类
     if let Some(b) = &bodies {
         imports.extend(b.names.imports().cloned());

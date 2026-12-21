@@ -330,9 +330,10 @@ fn reaches(graph: &ModuleGraph, from: &str, target: &str) -> bool {
 /// 解析 `uses` / `provides` 里的类型：优先按文件看得到的副本，找不到时再按全名找
 /// （类存在但模块不可读的情况留给可读性检查，而不是报成不存在）。
 fn resolve_type(db: &dyn Db, file: SourceFile, name: &ast::QualifiedName) -> Option<ClassId> {
+    let platform = hir::Platform::of_file(db, file);
     let segments = name.segments();
     hir::resolve_qualified_class_visible(db, file, &segments)
-        .or_else(|| hir::resolve_qualified_class(db, &segments))
+        .or_else(|| hir::resolve_qualified_class(db, platform, &segments))
 }
 
 fn unresolved_type(name: &ast::QualifiedName, out: &mut Vec<Diagnostic>) {
@@ -382,6 +383,7 @@ fn check_provides(
     provides: &ast::ProvidesDirective,
     out: &mut Vec<Diagnostic>,
 ) {
+    let platform = hir::Platform::of_file(db, file);
     let Some(service_name) = provides.service() else {
         return;
     };
@@ -400,12 +402,13 @@ fn check_provides(
             unresolved_type(&provider_name, out);
             continue;
         };
-        check_provider(db, service, provider, &provider_name, out);
+        check_provider(db, platform, service, provider, &provider_name, out);
     }
 }
 
 fn check_provider(
     db: &dyn Db,
+    platform: hir::Platform,
     service: ClassId,
     provider: ClassId,
     name: &ast::QualifiedName,
@@ -446,7 +449,7 @@ fn check_provider(
                 idx,
             },
         );
-        if !hir::is_subtype(db, &sig.ret, &hir::Ty::class(service)) {
+        if !hir::is_subtype(db, platform, &sig.ret, &hir::Ty::class(service)) {
             out.push(Diagnostic {
                 range,
                 message: base_db::tr!(

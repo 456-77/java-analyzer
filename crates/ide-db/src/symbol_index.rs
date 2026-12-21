@@ -720,12 +720,16 @@ fn static_member_library_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
     let workspace_files = workspace_source_files(db);
     let workspace_set: rustc_hash::FxHashSet<SourceFile> =
         workspace_files.iter().copied().collect();
-    let mut seen_paths: rustc_hash::FxHashSet<Vec<SmolStr>> = rustc_hash::FxHashSet::default();
+    // 同一条路径在不同平台上可能解析到不同的类，按平台分开去重
+    let mut seen_paths: rustc_hash::FxHashMap<hir::Platform, rustc_hash::FxHashSet<Vec<SmolStr>>> =
+        rustc_hash::FxHashMap::default();
     let mut classes: rustc_hash::FxHashSet<ClassId> = rustc_hash::FxHashSet::default();
     for file in workspace_files.iter() {
+        let platform = hir::Platform::of_file(db, *file);
+        let seen_paths = seen_paths.entry(platform).or_default();
         for path in file_imported_class_paths(db, *file).iter() {
             if !seen_paths.contains(path) {
-                classes.extend(hir::resolve_qualified_class(db, path));
+                classes.extend(hir::resolve_qualified_class(db, platform, path));
                 seen_paths.insert(path.clone());
             }
         }
@@ -733,7 +737,7 @@ fn static_member_library_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
     classes.extend(
         WELL_KNOWN_STATIC_HOLDERS
             .iter()
-            .filter_map(|name| hir::lookup_class(db, name)),
+            .filter_map(|name| hir::lookup_class(db, hir::Platform::of_workspace(db), name)),
     );
     let mut classes: Vec<ClassId> = classes
         .into_iter()

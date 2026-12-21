@@ -99,6 +99,8 @@ pub struct EventMarker {
 /// 一个发布处或一个监听器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Endpoint {
+    /// 发布处或监听器所在文件的平台；配对时事件类型按发布处的平台算
+    platform: hir::Platform,
     range: TextRange,
     name: SmolStr,
     /// `OrderService.place`
@@ -118,8 +120,8 @@ type ClassAttributes = FxHashMap<SmolStr, Vec<Ty>>;
 type AliasOverrides = FxHashMap<(ClassId, SmolStr), Vec<Ty>>;
 
 /// `ty` 的父类型（含自身）里二进制名是 `name` 的那个，带类型实参。
-fn super_named(db: &dyn Db, ty: &Ty, name: &str) -> Option<Ty> {
-    all_super_tys(db, ty).into_iter().find(|sup| {
+fn super_named(db: &dyn Db, platform: hir::Platform, ty: &Ty, name: &str) -> Option<Ty> {
+    all_super_tys(db, platform, ty).into_iter().find(|sup| {
         sup.as_class()
             .is_some_and(|class| class.binary_name(db) == name)
     })
@@ -207,7 +209,7 @@ fn meta_annotations(
             .flat_map(|found| found.class.iter())
             .filter_map(|annotation| {
                 Some((
-                    lookup_class(db, &annotation.name)?,
+                    lookup_class(db, hir::Platform::of_class(db, class), &annotation.name)?,
                     ClassAttributes::default(),
                 ))
             })
@@ -350,35 +352,35 @@ fn is_annotated_with(
 
 /// 监听器返回值里会被发布的事件类型：`CompletionStage` 和响应式流取一层结果，再把数组、集合
 /// 拆成元素。每种只拆一层，嵌套在里面的原样当作事件发布。
-fn republished_type(db: &dyn Db, ty: Ty) -> Option<Ty> {
+fn republished_type(db: &dyn Db, platform: hir::Platform, ty: Ty) -> Option<Ty> {
     let wrapper = FUTURES
         .iter()
         .chain(&["org/reactivestreams/Publisher"])
-        .find_map(|name| super_named(db, &ty, name));
+        .find_map(|name| super_named(db, platform, &ty, name));
     let ty = match wrapper {
-        Some(wrapper) => wrapper.type_args().first()?.upper_bound(db),
+        Some(wrapper) => wrapper.type_args().first()?.upper_bound(db, platform),
         None => ty,
     };
     if let Ty::Array(element) = ty {
         return Some((*element).clone());
     }
-    match super_named(db, &ty, "java/util/Collection") {
-        Some(collection) => Some(collection.type_args().first()?.upper_bound(db)),
+    match super_named(db, platform, &ty, "java/util/Collection") {
+        Some(collection) => Some(collection.type_args().first()?.upper_bound(db, platform)),
         None => Some(ty),
     }
 }
 
 /// 可以拿来配对的事件类型。
-fn event_type(db: &dyn Db, ty: Ty) -> Option<Ty> {
-    let ty = ty.boxed(db);
+fn event_type(db: &dyn Db, platform: hir::Platform, ty: Ty) -> Option<Ty> {
+    let ty = ty.boxed(db, platform);
     (ty.is_reference() && ty != Ty::Null && !ty.contains_unknown()).then_some(ty)
 }
 
 /// 发布的事件类型，运行时拿不到的类型实参换成 `?`：具体的泛型类没有实现
 /// `ResolvableTypeProvider` 时 Spring 只看得到擦除后的类，监听 `Created<Person>` 的收不到
 /// `new Created<Person>(..)`。原始类型和类型变量实参同样不知道是什么。
-fn published_type(db: &dyn Db, ty: Ty) -> Option<Ty> {
-    let ty = event_type(db, ty)?;
+fn published_type(db: &dyn Db, platform: hir::Platform, ty: Ty) -> Option<Ty> {
+    let ty = event_type(db, platform, ty)?;
     let Ty::Class(class, args) = &ty else {
         return Some(ty);
     };
@@ -389,7 +391,7 @@ fn published_type(db: &dyn Db, ty: Ty) -> Option<Ty> {
     }
     let erased = !data.is_interface()
         && !data.flags.contains(hir::Modifiers::ABSTRACT)
-        && super_named(db, &ty, RESOLVABLE_TYPE_PROVIDER).is_none();
+        && super_named(db, platform, &ty, RESOLVABLE_TYPE_PROVIDER).is_none();
     let unknown = Ty::Wildcard(hir::Wildcard::Unbounded);
     let args = (0..own.max(args.len()))
         .map(|i| match args.get(i) {
@@ -401,13 +403,13 @@ fn published_type(db: &dyn Db, ty: Ty) -> Option<Ty> {
 }
 
 /// 监听的类型。没有上界的类型变量要看子类才知道收什么，不配对。
-fn listened_type(db: &dyn Db, ty: Ty) -> Option<Ty> {
-    let ty = event_type(db, ty)?;
+fn listened_type(db: &dyn Db, platform: hir::Platform, ty: Ty) -> Option<Ty> {
+    let ty = event_type(db, platform, ty)?;
     if !matches!(ty, Ty::TypeParam(_)) {
         return Some(ty);
     }
-    let bound = ty.erasure(db);
-    (bound != Ty::object(db) && !bound.contains_unknown()).then_some(bound)
+    let bound = ty.erasure(db, platform);
+    (bound != Ty::object(db, platform) && !bound.contains_unknown()).then_some(bound)
 }
 
 /// `节点` 所在的位置：`OrderService.place`，不在方法里时是类名。局部类、匿名类和 lambda 里的
@@ -458,8 +460,22 @@ impl Collector<'_> {
                 class.binary_name(db).as_str(),
                 "java/lang/Object" | APPLICATION_EVENT
             )
-        }) && (super_named(db, &Ty::class(method.class), PUBLISHER).is_some()
-            || receiver().is_some_and(|ty| super_named(db, &ty, PUBLISHER).is_some()))
+        }) && (super_named(
+            db,
+            hir::Platform::of_file(self.db, self.file),
+            &Ty::class(method.class),
+            PUBLISHER,
+        )
+        .is_some()
+            || receiver().is_some_and(|ty| {
+                super_named(
+                    db,
+                    hir::Platform::of_file(self.db, self.file),
+                    &ty,
+                    PUBLISHER,
+                )
+                .is_some()
+            }))
     }
 
     /// `verify(publisher)`、`then(publisher).should()` 这样的 Mockito 调用。
@@ -486,15 +502,18 @@ impl Collector<'_> {
             .filter_map(|decl| self.sema.class_of_decl(self.file, &decl))
             .map(|class| hir::this_ty(self.db, class))
             .find(|ty| {
-                all_super_tys(self.db, ty)
+                all_super_tys(self.db, hir::Platform::of_file(self.db, self.file), ty)
                     .iter()
                     .any(|sup| sup.as_class() == Some(method.class))
             })
     }
 
     fn publisher(&mut self, name: &ast::NameRef, ty: Option<Ty>) {
-        if let Some(ty) = ty.and_then(|ty| published_type(self.db, ty)) {
+        if let Some(ty) = ty
+            .and_then(|ty| published_type(self.db, hir::Platform::of_file(self.db, self.file), ty))
+        {
             self.out.publishers.push(Endpoint {
+                platform: hir::Platform::of_file(self.db, self.file),
                 range: name.syntax().text_range(),
                 name: name.text(),
                 label: owner_label(name.syntax()),
@@ -548,10 +567,19 @@ impl Collector<'_> {
         let ty = self
             .sema
             .type_of_expr(self.file, &expr)
-            .and_then(|target| hir::functional_method(self.db, &target))
-            .and_then(|method| match method.param_tys(self.db).as_slice() {
-                [param] | [_, param] => Some(param.wildcard_bound(self.db)),
-                _ => None,
+            .and_then(|target| {
+                hir::functional_method(self.db, hir::Platform::of_file(self.db, self.file), &target)
+            })
+            .and_then(|method| {
+                match method
+                    .param_tys(self.db, hir::Platform::of_file(self.db, self.file))
+                    .as_slice()
+                {
+                    [param] | [_, param] => Some(
+                        param.wildcard_bound(self.db, hir::Platform::of_file(self.db, self.file)),
+                    ),
+                    _ => None,
+                }
             });
         self.publisher(&name, ty);
     }
@@ -560,12 +588,13 @@ impl Collector<'_> {
         let range = name.syntax().text_range();
         let types: Vec<Ty> = types
             .into_iter()
-            .filter_map(|ty| listened_type(self.db, ty))
+            .filter_map(|ty| listened_type(self.db, hir::Platform::of_file(self.db, self.file), ty))
             .collect();
         if types.is_empty() || self.out.listeners.iter().any(|l| l.range == range) {
             return false;
         }
         self.out.listeners.push(Endpoint {
+            platform: hir::Platform::of_file(self.db, self.file),
             range,
             name: name.text(),
             label,
@@ -627,7 +656,8 @@ impl Collector<'_> {
         {
             return;
         }
-        if let Some(event) = application_listener_event(db, &ret) {
+        if let Some(event) = application_listener_event(db, hir::Platform::of_file(db, file), &ret)
+        {
             self.listener(&name, owner_label(name.syntax()), vec![event]);
         }
     }
@@ -655,6 +685,7 @@ impl Collector<'_> {
                             class_data(self.db, class).is_some_and(|data| data.is_source)
                                 && application_listener_event(
                                     self.db,
+                                    hir::Platform::of_file(self.db, self.file),
                                     &hir::this_ty(self.db, class),
                                 )
                                 .is_some()
@@ -676,10 +707,10 @@ impl Collector<'_> {
         let ret = self.sema.resolve_type(file, &ret);
         let future = FUTURES
             .iter()
-            .any(|name| super_named(db, &ret, name).is_some());
-        let Some(ty) = event_type(db, ret)
-            .and_then(|ty| republished_type(db, ty))
-            .and_then(|ty| published_type(db, ty))
+            .any(|name| super_named(db, hir::Platform::of_file(db, file), &ret, name).is_some());
+        let Some(ty) = event_type(db, hir::Platform::of_file(db, file), ret)
+            .and_then(|ty| republished_type(db, hir::Platform::of_file(db, file), ty))
+            .and_then(|ty| published_type(db, hir::Platform::of_file(db, file), ty))
         else {
             return;
         };
@@ -699,6 +730,7 @@ impl Collector<'_> {
             return;
         }
         self.out.publishers.push(Endpoint {
+            platform: hir::Platform::of_file(self.db, self.file),
             range: name.syntax().text_range(),
             name: name.text(),
             label: owner_label(name.syntax()),
@@ -718,10 +750,12 @@ impl Collector<'_> {
             return;
         };
         let this = hir::this_ty(db, class);
-        let Some(event) = application_listener_event(db, &this) else {
+        let Some(event) =
+            application_listener_event(db, hir::Platform::of_file(self.db, self.file), &this)
+        else {
             return;
         };
-        let erased = event.erasure(db);
+        let erased = event.erasure(db, hir::Platform::of_file(self.db, self.file));
         let own = body
             .syntax()
             .children()
@@ -740,7 +774,10 @@ impl Collector<'_> {
                         .name()
                         .is_some_and(|n| n.text() == "onApplicationEvent")
                     && param.ty().is_some_and(|ty| {
-                        self.sema.resolve_type(self.file, &ty).erasure(db) == erased
+                        self.sema
+                            .resolve_type(self.file, &ty)
+                            .erasure(db, hir::Platform::of_file(self.db, self.file))
+                            == erased
                     })
             });
         if let Some(name) = own.and_then(|method| method.name()) {
@@ -754,18 +791,28 @@ impl Collector<'_> {
             return;
         }
         // 继承来的方法已经在父类里有标记
-        let inherited = all_super_tys(db, &this).into_iter().skip(1).any(|sup| {
-            sup.as_class()
-                .filter(|sup| {
-                    class_data(db, *sup).is_some_and(|data| {
-                        data.is_source
-                            && data
-                                .methods_named("onApplicationEvent")
-                                .any(|(_, method)| method.has_body)
+        let inherited = all_super_tys(db, hir::Platform::of_file(self.db, self.file), &this)
+            .into_iter()
+            .skip(1)
+            .any(|sup| {
+                sup.as_class()
+                    .filter(|sup| {
+                        class_data(db, *sup).is_some_and(|data| {
+                            data.is_source
+                                && data
+                                    .methods_named("onApplicationEvent")
+                                    .any(|(_, method)| method.has_body)
+                        })
                     })
-                })
-                .is_some_and(|sup| application_listener_event(db, &hir::this_ty(db, sup)).is_some())
-        });
+                    .is_some_and(|sup| {
+                        application_listener_event(
+                            db,
+                            hir::Platform::of_file(self.db, self.file),
+                            &hir::this_ty(db, sup),
+                        )
+                        .is_some()
+                    })
+            });
         if !inherited {
             let label = class_name.text().to_string();
             self.listener(&class_name, label, vec![event]);
@@ -775,14 +822,14 @@ impl Collector<'_> {
 
 /// `ApplicationListener<E>` 的 `E`。原始类型、通配符、类型变量和运行时自己决定收哪些事件的
 /// 监听器没有。
-fn application_listener_event(db: &dyn Db, ty: &Ty) -> Option<Ty> {
+fn application_listener_event(db: &dyn Db, platform: hir::Platform, ty: &Ty) -> Option<Ty> {
     if DYNAMIC_LISTENERS
         .iter()
-        .any(|name| super_named(db, ty, name).is_some())
+        .any(|name| super_named(db, platform, ty, name).is_some())
     {
         return None;
     }
-    let listener = super_named(db, ty, APPLICATION_LISTENER)?;
+    let listener = super_named(db, platform, ty, APPLICATION_LISTENER)?;
     let event = listener.type_args().first()?.clone();
     (!matches!(event, Ty::TypeParam(_) | Ty::Wildcard(_))).then_some(event)
 }
@@ -870,26 +917,26 @@ fn workspace_events(db: &dyn Db) -> Arc<Vec<(FileId, Arc<FileEvents>)>> {
 }
 
 /// 发布的事件 `event` 会不会送到监听 `listened` 的监听器。
-fn receives(db: &dyn Db, event: &Ty, listened: &Ty) -> bool {
-    if is_subtype(db, event, listened) {
+fn receives(db: &dyn Db, platform: hir::Platform, event: &Ty, listened: &Ty) -> bool {
+    if is_subtype(db, platform, event, listened) {
         return true;
     }
-    if super_named(db, event, APPLICATION_EVENT).is_some() {
+    if super_named(db, platform, event, APPLICATION_EVENT).is_some() {
         // 直接发布的 `PayloadApplicationEvent<T>`：监听 `T` 的也收得到，但监听的是
         // `ApplicationEvent` 的子类时 Spring 只看包装本身
-        return super_named(db, listened, APPLICATION_EVENT).is_none()
-            && super_named(db, event, PAYLOAD_EVENT)
-                .and_then(|event| Some(event.type_args().first()?.upper_bound(db)))
-                .is_some_and(|payload| is_subtype(db, &payload, listened));
+        return super_named(db, platform, listened, APPLICATION_EVENT).is_none()
+            && super_named(db, platform, event, PAYLOAD_EVENT)
+                .and_then(|event| Some(event.type_args().first()?.upper_bound(db, platform)))
+                .is_some_and(|payload| is_subtype(db, platform, &payload, listened));
     }
-    lookup_class(db, PAYLOAD_EVENT).is_some_and(|payload| {
+    lookup_class(db, platform, PAYLOAD_EVENT).is_some_and(|payload| {
         // 类型变量按上界算：`PayloadApplicationEvent<T>` 会和任何实参相容
         let event = match event {
-            Ty::TypeParam(_) => event.erasure(db),
+            Ty::TypeParam(_) => event.erasure(db, platform),
             _ => event.clone(),
         };
         let event = Ty::class_with_args(payload, vec![event]);
-        is_subtype(db, &event, listened)
+        is_subtype(db, platform, &event, listened)
     })
 }
 
@@ -917,8 +964,9 @@ fn same_application(db: &dyn Db, publisher: FileId, listener: FileId) -> bool {
 /// salsa 按文件缓存，两次编辑之间的重复请求直接复用结果。
 #[salsa::tracked]
 pub(crate) fn event_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<EventMarker>> {
+    let platform = hir::Platform::of_file(db, file);
     // 类路径上没有 Spring 的工程不扫描
-    if lookup_class(db, PUBLISHER).is_none() {
+    if lookup_class(db, platform, PUBLISHER).is_none() {
         return Arc::default();
     }
     let file_id = file.file_id(db);
@@ -973,7 +1021,7 @@ pub(crate) fn event_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<EventMarke
                         listener
                             .types
                             .iter()
-                            .any(|listened| receives(db, event, listened))
+                            .any(|listened| receives(db, publisher.platform, event, listened))
                     })
                 })
                 .map(|(file_id, other)| EventMarkerTarget {

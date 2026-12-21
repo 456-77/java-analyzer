@@ -551,8 +551,12 @@ fn join_key(prefix: &str, name: &str) -> String {
 }
 
 /// 类型的形状、值的类，以及（是可以展开的源码类时）要展开的类。
-fn classify(db: &dyn Db, ty: &Ty) -> (Shape, Option<String>, Option<ClassId>) {
-    let lookup = |name: &str| hir::lookup_class(db, name);
+fn classify(
+    db: &dyn Db,
+    platform: hir::Platform,
+    ty: &Ty,
+) -> (Shape, Option<String>, Option<ClassId>) {
+    let lookup = |name: &str| hir::lookup_class(db, platform, name);
     match ty {
         Ty::Primitive(p) => (Shape::Scalar, Some(p.boxed_class().to_owned()), None),
         Ty::Array(element) => (Shape::List, element_class(db, element), None),
@@ -629,6 +633,8 @@ fn collect_class(
         let Some(owner_data) = hir::class_data(db, owner) else {
             continue;
         };
+        // 成员的类型按声明它们的类归类
+        let platform = hir::Platform::of_class(db, owner);
         let owner_type = owner.binary_name(db).replace('/', ".");
         // 源码类按字段（含记录组件），依赖库里的类按 setter
         let mut members: Vec<(String, Ty, PropertyDecl)> = Vec::new();
@@ -679,7 +685,7 @@ fn collect_class(
         }
         for (name, ty, decl) in members {
             let key = join_key(prefix, &to_dashed(&name));
-            let (shape, value_type, nested) = classify(db, &ty);
+            let (shape, value_type, nested) = classify(db, platform, &ty);
             if let Some(nested) = nested {
                 collect_class(db, nested, &key, stack, out);
                 continue;
@@ -838,7 +844,17 @@ impl MetadataSet {
 }
 
 /// 配置项可以取的值：提示里列出的、布尔、枚举常量（kebab-case 小写）。
-pub fn value_candidates(db: &dyn Db, property: &PropertyMeta) -> Vec<ValueHint> {
+pub fn value_candidates(
+    db: &dyn Db,
+    platform: hir::Platform,
+    property: &PropertyMeta,
+) -> Vec<ValueHint> {
+    // 有 Java 声明时，值的类在声明它的类里解析
+    let platform = match &property.decl {
+        Some(PropertyDecl::Field(field)) => hir::Platform::of_class(db, field.class),
+        Some(PropertyDecl::Setter(method)) => hir::Platform::of_class(db, method.class),
+        None => platform,
+    };
     let mut res = property.hints.clone();
     let mut push = |value: String, description: Option<String>| {
         if !res.iter().any(|h| h.value.eq_ignore_ascii_case(&value)) {
@@ -854,7 +870,7 @@ pub fn value_candidates(db: &dyn Db, property: &PropertyMeta) -> Vec<ValueHint> 
             push("false".to_owned(), None);
         }
         name => {
-            let class = hir::lookup_class(db, name);
+            let class = hir::lookup_class(db, platform, name);
             if let Some(data) = class.and_then(|c| hir::class_data(db, c)) {
                 if data.kind == ClassKind::Enum {
                     for field in data.fields.iter().filter(|f| f.is_enum_constant()) {

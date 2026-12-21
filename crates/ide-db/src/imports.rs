@@ -370,10 +370,14 @@ fn editorconfig_setting(db: &dyn Db, file: SourceFile, property: &str) -> Option
 }
 
 /// 类 `class` 通过 `import static 类.*` 能带进来的名字：静态字段、静态方法（含继承来的）和成员类型。
-fn static_member_names(db: &dyn Db, class: ClassId) -> rustc_hash::FxHashSet<String> {
+fn static_member_names(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+) -> rustc_hash::FxHashSet<String> {
     let this = hir::Ty::class(class);
     let mut names = rustc_hash::FxHashSet::default();
-    for field in hir::all_fields(db, &this) {
+    for field in hir::all_fields(db, platform, &this) {
         if let Some(f) = class_data(db, field.id.class)
             .and_then(|d| d.fields.get(field.id.idx as usize).cloned())
         {
@@ -382,7 +386,7 @@ fn static_member_names(db: &dyn Db, class: ClassId) -> rustc_hash::FxHashSet<Str
             }
         }
     }
-    for method in hir::all_methods(db, &this) {
+    for method in hir::all_methods(db, platform, &this) {
         if let Some(m) = class_data(db, method.id.class)
             .and_then(|d| d.methods.get(method.id.idx as usize).cloned())
         {
@@ -410,6 +414,7 @@ pub fn apply_static_on_demand_threshold(
     used: &rustc_hash::FxHashSet<String>,
     threshold: usize,
 ) -> Vec<(String, bool, String)> {
+    let platform = hir::Platform::of_file(db, file);
     use rustc_hash::{FxHashMap, FxHashSet};
     let threshold = threshold.max(1);
     let resolve = |dotted: &str| -> Option<ClassId> {
@@ -450,7 +455,7 @@ pub fn apply_static_on_demand_threshold(
     let mut members = |class: ClassId| -> FxHashSet<String> {
         members_of
             .entry(class)
-            .or_insert_with(|| static_member_names(db, class))
+            .or_insert_with(|| static_member_names(db, platform, class))
             .clone()
     };
     let single_names: FxHashSet<String> = singles

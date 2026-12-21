@@ -78,14 +78,15 @@ struct Checker<'a> {
 impl<'a> Checker<'a> {
     fn new(view: &'a View<'a>) -> Option<Checker<'a>> {
         let db = view.db;
-        let throwable = lookup_class(db, "java/lang/Throwable")?;
+        let throwable = lookup_class(db, view.platform, "java/lang/Throwable")?;
         Some(Checker {
             db,
             view,
             throwable: Ty::class(throwable),
-            exception: lookup_class(db, "java/lang/Exception").map(Ty::class),
-            runtime_exception: lookup_class(db, "java/lang/RuntimeException").map(Ty::class),
-            error: lookup_class(db, "java/lang/Error").map(Ty::class),
+            exception: lookup_class(db, view.platform, "java/lang/Exception").map(Ty::class),
+            runtime_exception: lookup_class(db, view.platform, "java/lang/RuntimeException")
+                .map(Ty::class),
+            error: lookup_class(db, view.platform, "java/lang/Error").map(Ty::class),
             covers: RefCell::default(),
             resolved: RefCell::default(),
             checked: RefCell::default(),
@@ -211,15 +212,15 @@ impl<'a> Checker<'a> {
         }
         let checked =
             (!ty.contains_unknown() && hierarchy_is_resolved(self.db, *class)).then(|| {
-                is_subtype(self.db, ty, &self.throwable)
+                is_subtype(self.db, self.view.platform, ty, &self.throwable)
                     && !self
                         .runtime_exception
                         .as_ref()
-                        .is_some_and(|rt| is_subtype(self.db, ty, rt))
+                        .is_some_and(|rt| is_subtype(self.db, self.view.platform, ty, rt))
                     && !self
                         .error
                         .as_ref()
-                        .is_some_and(|err| is_subtype(self.db, ty, err))
+                        .is_some_and(|err| is_subtype(self.db, self.view.platform, ty, err))
             });
         self.checked.borrow_mut().insert(ty.clone(), checked);
         checked
@@ -237,7 +238,7 @@ impl<'a> Checker<'a> {
             let resolved = self.resolve_type(&alt);
             if resolved.contains_unknown() {
                 covers = None;
-            } else if is_subtype(self.db, thrown, &resolved) {
+            } else if is_subtype(self.db, self.view.platform, thrown, &resolved) {
                 covers = Some(true);
                 break;
             }
@@ -368,11 +369,9 @@ impl<'a> Checker<'a> {
                 // lambda 体里的异常由函数式接口方法的 `throws` 决定
                 SyntaxKind::LAMBDA_EXPR => {
                     let declared = self.lambda_throws(&ancestor, result)?;
-                    return Some(
-                        declared
-                            .iter()
-                            .any(|declared| is_subtype(self.db, thrown, declared)),
-                    );
+                    return Some(declared.iter().any(|declared| {
+                        is_subtype(self.db, self.view.platform, thrown, declared)
+                    }));
                 }
                 SyntaxKind::TRY_STMT => {
                     let try_stmt = ast::TryStmt::cast(ancestor.clone())?;
@@ -497,7 +496,8 @@ impl<'a> Checker<'a> {
         for declared in throws {
             if declared.contains_unknown() {
                 unsure = true;
-            } else if !matches!(declared, Ty::TypeParam(_)) && is_subtype(self.db, thrown, declared)
+            } else if !matches!(declared, Ty::TypeParam(_))
+                && is_subtype(self.db, self.view.platform, thrown, declared)
             {
                 return Some(true);
             }
@@ -593,7 +593,7 @@ impl Checker<'_> {
         if target.contains_unknown() {
             return None;
         }
-        let method = hir::functional_method(self.db, target)?;
+        let method = hir::functional_method(self.db, self.view.platform, target)?;
         let sig = method_sig(self.db, method.id);
         if sig
             .throws
@@ -709,7 +709,7 @@ impl Checker<'_> {
                 if ty.contains_unknown() {
                     return None;
                 }
-                let candidates: Vec<_> = lookup_methods(self.db, ty, "close")
+                let candidates: Vec<_> = lookup_methods(self.db, self.view.platform, ty, "close")
                     .into_iter()
                     .filter(|candidate| method_sig(self.db, candidate.id).params.is_empty())
                     .collect();
@@ -1119,9 +1119,9 @@ impl Checker<'_> {
                 continue;
             }
             for alt in &alternatives {
-                let ty = if is_subtype(self.db, &thrown, alt) {
+                let ty = if is_subtype(self.db, self.view.platform, &thrown, alt) {
                     thrown.clone()
-                } else if is_subtype(self.db, alt, &thrown) {
+                } else if is_subtype(self.db, self.view.platform, alt, &thrown) {
                     alt.clone()
                 } else {
                     continue;
@@ -1239,15 +1239,17 @@ impl Checker<'_> {
                         break 'catches;
                     };
                     // 已经被前面的 catch 接住：javac 报的是另一个错误
-                    let already = caught.iter().any(|c| is_subtype(self.db, &exc, c));
+                    let already = caught
+                        .iter()
+                        .any(|c| is_subtype(self.db, self.view.platform, &exc, c));
                     caught.push(exc.clone());
                     if already || !checked || self.is_exception_or_throwable(&exc) {
                         continue;
                     }
-                    let may_throw = thrown
-                        .types
-                        .iter()
-                        .any(|t| is_subtype(self.db, t, &exc) || is_subtype(self.db, &exc, t));
+                    let may_throw = thrown.types.iter().any(|t| {
+                        is_subtype(self.db, self.view.platform, t, &exc)
+                            || is_subtype(self.db, self.view.platform, &exc, t)
+                    });
                     if !may_throw {
                         out.push((alt.syntax().text_range(), exc));
                     }
@@ -1274,10 +1276,13 @@ impl Checker<'_> {
                         break 'catches;
                     }
                     // 不是 Throwable 的 catch 参数，javac 报的是类型错误，不是 already caught
-                    if !is_subtype(self.db, &exc, &self.throwable) {
+                    if !is_subtype(self.db, self.view.platform, &exc, &self.throwable) {
                         continue;
                     }
-                    if earlier.iter().any(|c| is_subtype(self.db, &exc, c)) {
+                    if earlier
+                        .iter()
+                        .any(|c| is_subtype(self.db, self.view.platform, &exc, c))
+                    {
                         out.push((alt.syntax().text_range(), exc.clone()));
                     }
                     current.push(exc);
@@ -1502,7 +1507,8 @@ impl Checker<'_> {
                 continue;
             }
             let name = name_ref.text();
-            let candidates = lookup_methods(self.db, &Ty::class(receiver), &name);
+            let candidates =
+                lookup_methods(self.db, self.view.platform, &Ty::class(receiver), &name);
             // 查找结果按代换后的形参去重，原始类型、通配符下父类的另一个重载可能被并掉，
             // 所以要整条继承链上只声明过这一个同名方法
             let same_name = std::iter::once(receiver)
@@ -1524,7 +1530,7 @@ impl Checker<'_> {
                 if self.checkedness(&thrown) == Some(true)
                     && !declared
                         .iter()
-                        .any(|declared| is_subtype(self.db, &thrown, declared))
+                        .any(|declared| is_subtype(self.db, self.view.platform, &thrown, declared))
                 {
                     out.push((node.text_range(), name.to_string(), thrown));
                 }
@@ -1710,7 +1716,7 @@ fn redundant_throws_in(view: &View<'_>) -> Vec<RedundantThrows> {
         }
         // 覆写父类型的方法
         if !method_data.is_constructor {
-            let overrides = hir::all_super_tys(db, &Ty::class(method.class))
+            let overrides = hir::all_super_tys(db, view.platform, &Ty::class(method.class))
                 .iter()
                 .filter_map(|t| t.as_class())
                 .filter(|c| *c != method.class)
@@ -1764,10 +1770,10 @@ fn redundant_throws_in(view: &View<'_>) -> Vec<RedundantThrows> {
             }
             // 抛出的异常是它的子类型，或者它是抛出异常的子类型（`throws IOException`
             // 而调用声明了 `Exception`，这时另有"未处理异常"的错误）都算用到了
-            let used = escaping
-                .types
-                .iter()
-                .any(|t| is_subtype(db, t, &resolved) || is_subtype(db, &resolved, t));
+            let used = escaping.types.iter().any(|t| {
+                is_subtype(db, view.platform, t, &resolved)
+                    || is_subtype(db, view.platform, &resolved, t)
+            });
             if !used {
                 out.push(RedundantThrows {
                     range: ty.syntax().text_range(),

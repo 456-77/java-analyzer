@@ -575,14 +575,15 @@ class Chi$0ld extends Base {}
 "#,
     );
     let base = source(&fx, "/p/Base.java");
-    let child_id = hir::lookup_class(&fx.db, "p/Child").unwrap();
+    let child_id =
+        hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "p/Child").unwrap();
     let (_, file_id, offset) = fx.position();
     let items =
         crate::hierarchy::prepare_type_hierarchy(&fx.db, crate::FilePosition { file_id, offset })
             .unwrap();
     let key = items[0].key.clone().unwrap();
     let supertypes = move |db: &RootDatabase| -> Vec<String> {
-        crate::hierarchy::supertypes(db, &key)
+        crate::hierarchy::supertypes(db, hir::Platform::of_workspace(db), &key)
             .into_iter()
             .map(|n| n.name.to_string())
             .collect()
@@ -998,8 +999,8 @@ package q;
 public interface Base {}
 "#,
     );
-    let tree = hir::lookup_class(&fx.db, "p/Tree").unwrap();
-    let base = hir::lookup_class(&fx.db, "q/Base").unwrap();
+    let tree = hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "p/Tree").unwrap();
+    let base = hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "q/Base").unwrap();
     assert!(hir::all_supers(&fx.db, tree).contains(&base));
 
     let file = source(&fx, "/p/Tree.java");
@@ -1036,10 +1037,10 @@ package q;
 public interface Right {}
 "#,
     );
-    let a = hir::lookup_class(&fx.db, "p/A").unwrap();
-    let b = hir::lookup_class(&fx.db, "p/B").unwrap();
-    let left = hir::lookup_class(&fx.db, "q/Left").unwrap();
-    let right = hir::lookup_class(&fx.db, "q/Right").unwrap();
+    let a = hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "p/A").unwrap();
+    let b = hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "p/B").unwrap();
+    let left = hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "q/Left").unwrap();
+    let right = hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "q/Right").unwrap();
     assert!(hir::all_supers(&fx.db, b).contains(&right));
     assert!(hir::all_supers(&fx.db, a).contains(&left));
 

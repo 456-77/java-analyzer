@@ -633,6 +633,7 @@ impl<'db> Semantics<'db> {
         file: SourceFile,
         name_ref: &ast::NameRef,
     ) -> Option<Definition> {
+        let platform = hir_def::Platform::of_file(self.db, file);
         let node = name_ref.syntax();
         node.ancestors()
             .find(|n| n.kind() == SyntaxKind::ANNOTATION_ARG_LIST)?;
@@ -643,7 +644,7 @@ impl<'db> Semantics<'db> {
             SyntaxKind::FIELD_ACCESS => {
                 let qualifier = parent.children().find(|c| c != node)?;
                 let qualifier = self.annotation_qualifier(file, &qualifier)?;
-                self.annotation_member(&qualifier, &name)
+                self.annotation_member(platform, &qualifier, &name)
             }
             _ => None,
         }
@@ -651,6 +652,7 @@ impl<'db> Semantics<'db> {
 
     /// 限定名 `a.b.C.FIELD` 里 `.` 前面的部分：类或包。
     fn annotation_qualifier(&self, file: SourceFile, expr: &SyntaxNode) -> Option<Definition> {
+        let platform = hir_def::Platform::of_file(self.db, file);
         let def = match expr.kind() {
             SyntaxKind::NAME_EXPR => {
                 let name_ref = expr.children().find_map(ast::NameRef::cast)?;
@@ -661,7 +663,7 @@ impl<'db> Semantics<'db> {
                 let qualifier = children.next()?;
                 let name_ref = children.find_map(ast::NameRef::cast)?;
                 let qualifier = self.annotation_qualifier(file, &qualifier)?;
-                self.annotation_member(&qualifier, &name_ref.text())?
+                self.annotation_member(platform, &qualifier, &name_ref.text())?
             }
             _ => return None,
         };
@@ -669,11 +671,16 @@ impl<'db> Semantics<'db> {
     }
 
     /// 类的字段或成员类、包里的类或子包。
-    fn annotation_member(&self, qualifier: &Definition, name: &str) -> Option<Definition> {
+    fn annotation_member(
+        &self,
+        platform: hir_def::Platform,
+        qualifier: &Definition,
+        name: &str,
+    ) -> Option<Definition> {
         let db = self.db;
         match qualifier {
             Definition::Class(class) => {
-                if let Some(field) = lookup_field(db, &Ty::class(*class), name) {
+                if let Some(field) = lookup_field(db, platform, &Ty::class(*class), name) {
                     return Some(Definition::Field(field.id));
                 }
                 member_type(db, *class, name).map(Definition::Class)
@@ -681,7 +688,7 @@ impl<'db> Semantics<'db> {
             Definition::Package(package) => {
                 let mut segments: Vec<Name> = package.split('/').map(Name::new).collect();
                 segments.push(Name::new(name));
-                if let Some(class) = resolve_qualified_class(db, &segments) {
+                if let Some(class) = resolve_qualified_class(db, platform, &segments) {
                     return Some(Definition::Class(class));
                 }
                 let package = segments.join("/");
@@ -699,10 +706,11 @@ impl<'db> Semantics<'db> {
         name: &str,
     ) -> Option<Definition> {
         let db = self.db;
+        let platform = hir_def::Platform::of_file(db, file);
         let scope = self.type_scope(file, node);
         let mut class = scope.class;
         while let Some(current) = class {
-            if let Some(field) = lookup_field(db, &Ty::class(current), name) {
+            if let Some(field) = lookup_field(db, platform, &Ty::class(current), name) {
                 return Some(Definition::Field(field.id));
             }
             class = hir_def::outer_class(db, current);
@@ -721,11 +729,11 @@ impl<'db> Semantics<'db> {
                 }
             };
             let Some(owner) = resolve_qualified_class_visible(db, file, prefix)
-                .or_else(|| resolve_qualified_class(db, prefix))
+                .or_else(|| resolve_qualified_class(db, platform, prefix))
             else {
                 continue;
             };
-            if let Some(field) = lookup_field(db, &Ty::class(owner), name) {
+            if let Some(field) = lookup_field(db, platform, &Ty::class(owner), name) {
                 return Some(Definition::Field(field.id));
             }
         }
@@ -744,12 +752,13 @@ impl<'db> Semantics<'db> {
         segments: &[Name],
     ) -> Option<Definition> {
         let db = self.db;
+        let platform = hir_def::Platform::of_file(db, file);
         // 模块名不是包或类
         if import.is_module() {
             return None;
         }
         if let Some(class) = resolve_qualified_class_visible(db, file, segments)
-            .or_else(|| resolve_qualified_class(db, segments))
+            .or_else(|| resolve_qualified_class(db, platform, segments))
         {
             return Some(Definition::Class(class));
         }
@@ -762,12 +771,12 @@ impl<'db> Semantics<'db> {
         if import.is_static() && !import.is_on_demand() && full.len() == segments.len() {
             let (member, prefix) = segments.split_last()?;
             let class = resolve_qualified_class_visible(db, file, prefix)
-                .or_else(|| resolve_qualified_class(db, prefix))?;
+                .or_else(|| resolve_qualified_class(db, platform, prefix))?;
             let ty = Ty::class(class);
-            if let Some(field) = lookup_field(db, &ty, member) {
+            if let Some(field) = lookup_field(db, platform, &ty, member) {
                 return Some(Definition::Field(field.id));
             }
-            if let Some(method) = lookup_methods(db, &ty, member).into_iter().next() {
+            if let Some(method) = lookup_methods(db, platform, &ty, member).into_iter().next() {
                 return Some(Definition::Method(method.id));
             }
             if let Some(nested) = member_type(db, class, member) {
@@ -856,7 +865,11 @@ impl<'db> Semantics<'db> {
     }
 
     /// 给定二进制名（可能来自外部输入）查类。
-    pub fn class_by_binary_name(&self, binary_name: &str) -> Option<ClassId> {
-        lookup_class(self.db, binary_name)
+    pub fn class_by_binary_name(
+        &self,
+        platform: hir_def::Platform,
+        binary_name: &str,
+    ) -> Option<ClassId> {
+        lookup_class(self.db, platform, binary_name)
     }
 }

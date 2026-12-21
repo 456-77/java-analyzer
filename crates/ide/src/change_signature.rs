@@ -624,22 +624,31 @@ fn loosely_same(a: &Ty, b: &Ty) -> bool {
     }
 }
 
-fn assignable(db: &dyn Db, from: Option<&Ty>, to: &Ty) -> bool {
+fn assignable(db: &dyn Db, platform: hir::Platform, from: Option<&Ty>, to: &Ty) -> bool {
     match from {
         None | Some(Ty::Unknown) => true,
         Some(Ty::Null) => !matches!(to, Ty::Primitive(_)),
-        Some(from) => is_assignable(db, from, to) || is_assignable(db, &from.erasure(db), to),
+        Some(from) => {
+            is_assignable(db, platform, from, to)
+                || is_assignable(db, platform, &from.erasure(db, platform), to)
+        }
     }
 }
 
 /// 实参（类型推断不出来的为 `None`，按相容处理）能否匹配这组形参。
-fn applicable(db: &dyn Db, params: &[Ty], varargs: bool, args: &[Option<Ty>]) -> bool {
+fn applicable(
+    db: &dyn Db,
+    platform: hir::Platform,
+    params: &[Ty],
+    varargs: bool,
+    args: &[Option<Ty>],
+) -> bool {
     let n = params.len();
     let fixed = args.len() == n
         && args
             .iter()
             .zip(params)
-            .all(|(arg, param)| assignable(db, arg.as_ref(), param));
+            .all(|(arg, param)| assignable(db, platform, arg.as_ref(), param));
     if fixed {
         return true;
     }
@@ -652,16 +661,16 @@ fn applicable(db: &dyn Db, params: &[Ty], varargs: bool, args: &[Option<Ty>]) ->
     };
     args.iter().enumerate().all(|(idx, arg)| {
         let param = if idx + 1 < n { &params[idx] } else { &element };
-        assignable(db, arg.as_ref(), param)
+        assignable(db, platform, arg.as_ref(), param)
     })
 }
 
 /// 形参 `a` 是否至少和 `b` 一样具体（逐个可以赋给对方）。
-fn at_least_as_specific(db: &dyn Db, a: &[Ty], b: &[Ty]) -> bool {
+fn at_least_as_specific(db: &dyn Db, platform: hir::Platform, a: &[Ty], b: &[Ty]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|(x, y)| is_assignable(db, x, y) || loosely_same(x, y))
+            .all(|(x, y)| is_assignable(db, platform, x, y) || loosely_same(x, y))
 }
 
 fn classes_of(ty: &Ty, out: &mut Vec<ClassId>) {
@@ -1836,7 +1845,8 @@ impl<'a> Refactoring<'a> {
                 let Some(ty) = self.sema.type_of_expr(file, &expr) else {
                     continue;
                 };
-                let Some(sam) = hir::functional_method(db, &ty) else {
+                let Some(sam) = hir::functional_method(db, hir::Platform::of_file(db, file), &ty)
+                else {
                     continue;
                 };
                 if self.family.contains(&sam.id) {
@@ -2039,6 +2049,7 @@ impl<'a> Refactoring<'a> {
         parent: &SyntaxNode,
     ) -> Result<(), String> {
         let db = self.db;
+        let platform = hir::Platform::of_file(db, file);
         match parent.kind() {
             SyntaxKind::METHOD_CALL => {
                 let Some(call) = ast::MethodCall::cast(parent.clone()) else {
@@ -2055,7 +2066,8 @@ impl<'a> Refactoring<'a> {
                     Some(Definition::Method(target)) if self.family.contains(&target) => true,
                     _ => match self.receiver_ty(file, &call) {
                         Some(receiver) => {
-                            let candidates = hir::lookup_methods(db, &receiver, &self.old.name);
+                            let candidates =
+                                hir::lookup_methods(db, platform, &receiver, &self.old.name);
                             self.old_wins(file, &args, &candidates)
                         }
                         None => false,
@@ -2089,7 +2101,7 @@ impl<'a> Refactoring<'a> {
                                 (None, Some(ty)) => Some(self.sema.resolve_type(file, &ty)),
                                 _ => None,
                             };
-                        receiver.is_some_and(|ty| self.relates(&ty))
+                        receiver.is_some_and(|ty| self.relates(platform, &ty))
                     }
                 };
                 if !ours {
@@ -2123,11 +2135,11 @@ impl<'a> Refactoring<'a> {
                 let class = qualified.qualifier().and_then(|q| {
                     let segments: Vec<SmolStr> = q.segments();
                     hir::resolve_qualified_class_visible(db, file, &segments)
-                        .or_else(|| hir::resolve_qualified_class(db, &segments))
+                        .or_else(|| hir::resolve_qualified_class(db, platform, &segments))
                 });
                 // 同名的其它方法（重载）还要用这条 import 时不改
                 let others = class.is_some_and(|c| {
-                    hir::lookup_methods(db, &Ty::class(c), &self.old.name)
+                    hir::lookup_methods(db, platform, &Ty::class(c), &self.old.name)
                         .iter()
                         .any(|m| !self.family.contains(&m.id))
                 });
@@ -2313,9 +2325,9 @@ impl<'a> Refactoring<'a> {
             .any(|f| hir::is_subclass_of(self.db, class, *f))
     }
 
-    fn relates(&self, ty: &Ty) -> bool {
+    fn relates(&self, platform: hir::Platform, ty: &Ty) -> bool {
         let mut classes = Vec::new();
-        classes_of(&ty.upper_bound(self.db), &mut classes);
+        classes_of(&ty.upper_bound(self.db, platform), &mut classes);
         classes.into_iter().any(|c| self.relates_class(c))
     }
 
@@ -2349,9 +2361,10 @@ impl<'a> Refactoring<'a> {
     /// 在修改之前，这个调用在哪个类型里找名字为旧名字的方法。和覆写链无关时为 `None`。
     fn receiver_ty(&self, file: SourceFile, call: &ast::MethodCall) -> Option<Ty> {
         let db = self.db;
+        let platform = hir::Platform::of_file(db, file);
         if let Some(receiver) = call.receiver() {
             let ty = self.expr_receiver_ty(file, &receiver)?;
-            return self.relates(&ty).then_some(ty);
+            return self.relates(platform, &ty).then_some(ty);
         }
         // 不带限定：由内向外第一个有这个名字的方法的类
         let mut class = self.sema.enclosing_class(file, call.syntax());
@@ -2360,7 +2373,7 @@ impl<'a> Refactoring<'a> {
             if self.relates_class(current) {
                 return Some(ty);
             }
-            if !hir::lookup_methods(db, &ty, &self.old.name).is_empty() {
+            if !hir::lookup_methods(db, platform, &ty, &self.old.name).is_empty() {
                 return None;
             }
             class = hir::outer_class(db, current)
@@ -2378,7 +2391,7 @@ impl<'a> Refactoring<'a> {
                 return None;
             };
             let class = hir::resolve_qualified_class_visible(db, file, qualifier)
-                .or_else(|| hir::resolve_qualified_class(db, qualifier))?;
+                .or_else(|| hir::resolve_qualified_class(db, platform, qualifier))?;
             self.relates_class(class).then(|| Ty::class(class))
         })
     }
@@ -2400,8 +2413,9 @@ impl<'a> Refactoring<'a> {
         candidates: &[hir::MethodCandidate],
     ) -> bool {
         let db = self.db;
+        let platform = hir::Platform::of_file(db, file);
         let arg_tys = self.arg_types(file, args);
-        if !applicable(db, &self.old_tys, self.old.is_varargs(), &arg_tys) {
+        if !applicable(db, platform, &self.old_tys, self.old.is_varargs(), &arg_tys) {
             return false;
         }
         !candidates.iter().any(|candidate| {
@@ -2409,9 +2423,9 @@ impl<'a> Refactoring<'a> {
                 return false;
             }
             let sig = method_sig(db, candidate.id);
-            let params = candidate.param_tys(db);
-            applicable(db, &params, sig.varargs, &arg_tys)
-                && !at_least_as_specific(db, &self.old_tys, &params)
+            let params = candidate.param_tys(db, platform);
+            applicable(db, platform, &params, sig.varargs, &arg_tys)
+                && !at_least_as_specific(db, platform, &self.old_tys, &params)
         })
     }
 
@@ -2613,6 +2627,7 @@ impl<'a> Refactoring<'a> {
     /// 新增形参在调用处传什么：作用域里同名、类型相容的变量，否则是类型的默认值。
     fn argument_for(&self, file: SourceFile, call: &SyntaxNode, j: usize) -> String {
         let db = self.db;
+        let platform = hir::Platform::of_file(db, file);
         let name = &self.new.params[j].name;
         let ty = &self.new_tys[j];
         let offset = call.text_range().start();
@@ -2637,15 +2652,15 @@ impl<'a> Refactoring<'a> {
             let found = result.locals().iter().any(|local| {
                 local.name == name.as_str()
                     && local_in_scope(&root, local, offset)
-                    && assignable(db, Some(&local.ty), ty)
+                    && assignable(db, platform, Some(&local.ty), ty)
             });
             if found {
                 return name.clone();
             }
         }
         if let Some(class) = self.sema.enclosing_class(file, call) {
-            if let Some(field) = hir::lookup_field(db, &hir::this_ty(db, class), name) {
-                if assignable(db, Some(&field.ty), ty) {
+            if let Some(field) = hir::lookup_field(db, platform, &hir::this_ty(db, class), name) {
+                if assignable(db, platform, Some(&field.ty), ty) {
                     return name.clone();
                 }
             }

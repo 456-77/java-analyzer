@@ -845,7 +845,9 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
     // 补全项的文档不带这一行
     let (_, def) = crate::navigation::definition_at(&fx.db, main.source, offset.into()).unwrap();
     assert_eq!(
-        hover::hover_for_definition(&fx.db, &def).docs.as_deref(),
+        hover::hover_for_definition(&fx.db, hir::Platform::of_workspace(&fx.db), &def)
+            .docs
+            .as_deref(),
         Some("Order operations."),
     );
 }
@@ -999,13 +1001,13 @@ class Dot extends Circle {}
     );
     let items = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
     let key = items[0].key.clone().unwrap();
-    let supers: Vec<_> = hierarchy::supertypes(&fx.db, &key)
+    let supers: Vec<_> = hierarchy::supertypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
         .into_iter()
         .map(|n| n.name.to_string())
         .collect();
     assert!(supers.contains(&"Shape".to_owned()), "{supers:?}");
     assert!(supers.contains(&"Object".to_owned()), "{supers:?}");
-    let subs: Vec<_> = hierarchy::subtypes(&fx.db, &key)
+    let subs: Vec<_> = hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
         .into_iter()
         .map(|n| n.name.to_string())
         .collect();
@@ -1026,8 +1028,9 @@ class Unrelated {}
     let key = items[0].key.clone().unwrap();
     // 先建好索引；之后的子类型请求不应再逐个类查父类型。
     let _ = hir::source_direct_subtypes(&fx.db);
-    let (subs, executions) =
-        ide_db::record_executions(&fx.db, || hierarchy::subtypes(&fx.db, &key));
+    let (subs, executions) = ide_db::record_executions(&fx.db, || {
+        hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
+    });
     let names: Vec<_> = subs.into_iter().map(|n| n.name.to_string()).collect();
     assert_eq!(names, ["Circle", "Square"]);
     assert_eq!(
@@ -1054,7 +1057,7 @@ class Main {
     );
     let items = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
     let key = items[0].key.clone().unwrap();
-    let mut subs: Vec<_> = hierarchy::subtypes(&fx.db, &key)
+    let mut subs: Vec<_> = hierarchy::subtypes(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
         .into_iter()
         .map(|n| n.name.to_string())
         .collect();
@@ -1063,10 +1066,14 @@ class Main {
     // 枚举常量的类体是枚举的子类
     let fx = fixture("enum Ki$0nd { ROUND { }, FLAT }");
     let kind = hierarchy::prepare_type_hierarchy(&fx.db, position(&fx)).unwrap();
-    let subs: Vec<_> = hierarchy::subtypes(&fx.db, kind[0].key.as_ref().unwrap())
-        .into_iter()
-        .map(|n| n.name.to_string())
-        .collect();
+    let subs: Vec<_> = hierarchy::subtypes(
+        &fx.db,
+        hir::Platform::of_workspace(&fx.db),
+        kind[0].key.as_ref().unwrap(),
+    )
+    .into_iter()
+    .map(|n| n.name.to_string())
+    .collect();
     assert_eq!(subs, ["ROUND {…}"]);
 }
 
@@ -1084,11 +1091,11 @@ class Main {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     let key = items[0].key.clone().unwrap();
 
-    let incoming = hierarchy::incoming_calls(&fx.db, &key);
+    let incoming = hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key);
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0].target.name, "top");
 
-    let outgoing = hierarchy::outgoing_calls(&fx.db, &key);
+    let outgoing = hierarchy::outgoing_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key);
     assert_eq!(outgoing.len(), 1);
     assert_eq!(outgoing[0].target.name, "leaf");
     assert_eq!(outgoing[0].ranges.len(), 2);
@@ -1109,10 +1116,11 @@ class Main {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     assert_eq!(items[0].name, "count");
     let key = items[0].key.clone().unwrap();
-    let mut incoming: Vec<(String, usize)> = hierarchy::incoming_calls(&fx.db, &key)
-        .into_iter()
-        .map(|c| (c.target.name.to_string(), c.ranges.len()))
-        .collect();
+    let mut incoming: Vec<(String, usize)> =
+        hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
+            .into_iter()
+            .map(|c| (c.target.name.to_string(), c.ranges.len()))
+            .collect();
     incoming.sort();
     assert_eq!(incoming, [("read".to_owned(), 1), ("write".to_owned(), 2)]);
 }
@@ -1136,10 +1144,11 @@ class Use {
     let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
     assert_eq!(items[0].name, "Foo");
     let key = items[0].key.clone().unwrap();
-    let mut incoming: Vec<String> = hierarchy::incoming_calls(&fx.db, &key)
-        .into_iter()
-        .map(|c| c.target.name.to_string())
-        .collect();
+    let mut incoming: Vec<String> =
+        hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
+            .into_iter()
+            .map(|c| c.target.name.to_string())
+            .collect();
     incoming.sort();
     assert_eq!(incoming, ["make", "supplier"]);
 }
@@ -1154,7 +1163,7 @@ class Use { Foo make() { return new Foo(1); } }
     );
     let items = hierarchy::prepare_call_hierarchy(&one.db, position(&one)).unwrap();
     let key = items[0].key.clone().unwrap();
-    let incoming = hierarchy::incoming_calls(&one.db, &key);
+    let incoming = hierarchy::incoming_calls(&one.db, hir::Platform::of_workspace(&one.db), &key);
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0].target.name, "make");
 
@@ -3031,16 +3040,22 @@ fn assist_extract_variable_with_lambda_parameters() {
     // A lambda parameter used inside the statement is scoped to its lambda, which moves together
     // with the extracted expression.
     let source = "import java.util.List;\nclass Main {\n    static void use(long a, int b) {}\n    void f(List<String> names) {\n        names.stream().filter(n -> n.isEmpty()).count();\n        use(names.stream().filter(m -> m.isEmpty()).count(), 1);\n    }\n}\n";
-    let text =
-        assist_on_selection(source, "names.stream().filter(n -> n.isEmpty()).count()", "extract_variable")
-            .unwrap();
+    let text = assist_on_selection(
+        source,
+        "names.stream().filter(n -> n.isEmpty()).count()",
+        "extract_variable",
+    )
+    .unwrap();
     assert!(
         text.contains("        long count = names.stream().filter(n -> n.isEmpty()).count();\n"),
         "{text}"
     );
-    let text =
-        assist_on_selection(source, "names.stream().filter(m -> m.isEmpty()).count()", "extract_variable")
-            .unwrap();
+    let text = assist_on_selection(
+        source,
+        "names.stream().filter(m -> m.isEmpty()).count()",
+        "extract_variable",
+    )
+    .unwrap();
     assert!(
         text.contains("        long count = names.stream().filter(m -> m.isEmpty()).count();\n        use(count, 1);\n"),
         "{text}"
@@ -3865,7 +3880,8 @@ class Main {}
         };
         ws.set_files(&mut fx.db).to(Arc::new(files));
         ws.set_project(&mut fx.db).to(Arc::new(project));
-        let class = hir::lookup_class(&fx.db, "core/Fixtures").unwrap();
+        let class = hir::lookup_class(&fx.db, hir::Platform::of_workspace(&fx.db), "core/Fixtures")
+            .unwrap();
         let main = fx.file_by_path("/app/src/main/java/app/Main.java").source;
         hir::is_visible_from(&fx.db, Some(main), class)
     };
@@ -4146,13 +4162,22 @@ class App {}
     assert_eq!(hir::outer_class(db, inner), Some(beta));
     assert_ne!(Some(inner), hir::nested_class(db, alpha, "Inner"));
     // 协议数据里的类标识能还原成同一份
-    assert_eq!(hir::class_by_key(db, &beta.key(db)), Some(beta));
-    assert_eq!(hir::class_by_key(db, &alpha.key(db)), Some(alpha));
+    assert_eq!(
+        hir::class_by_key(db, hir::Platform::of_workspace(db), &beta.key(db)),
+        Some(beta)
+    );
+    assert_eq!(
+        hir::class_by_key(db, hir::Platform::of_workspace(db), &alpha.key(db)),
+        Some(alpha)
+    );
     // 声明节点对应的类是所在文件里的那一份
     let beta_file = file("/beta/src/main/java/com/acme/Config.java");
     assert_eq!(hir::class_in_file(db, beta_file, "com/acme/Config"), beta);
     // 不看上下文的全局查找取主副本
-    assert_eq!(hir::lookup_class(db, "com/acme/Config"), Some(alpha));
+    assert_eq!(
+        hir::lookup_class(db, hir::Platform::of_workspace(db), "com/acme/Config"),
+        Some(alpha)
+    );
 }
 
 #[test]

@@ -534,7 +534,7 @@ pub(super) fn add_cast(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if expected.contains_unknown()
         || actual.contains_unknown()
         || matches!(expected, Ty::Void)
-        || hir::is_assignable(ctx.db, &actual, &expected)
+        || hir::is_assignable(ctx.db, ctx.platform(), &actual, &expected)
     {
         return;
     }
@@ -542,7 +542,7 @@ pub(super) fn add_cast(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let castable = (numeric(&actual) && numeric(&expected))
         || (!actual.is_primitive()
             && !expected.is_primitive()
-            && is_subtype(ctx.db, &expected, &actual));
+            && is_subtype(ctx.db, ctx.platform(), &expected, &actual));
     if !castable {
         return;
     }

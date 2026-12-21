@@ -43,10 +43,16 @@ fn body_expr(lambda: &ast::LambdaExpr) -> Option<ast::Expr> {
 }
 
 /// `class` 里名为 `name` 的方法同时有能接收 `arity` 个实参的静态和实例重载。
-fn ambiguous(db: &dyn Db, class: hir::ClassId, name: &str, arity: usize) -> bool {
+fn ambiguous(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: hir::ClassId,
+    name: &str,
+    arity: usize,
+) -> bool {
     let mut statics = false;
     let mut instances = false;
-    for candidate in hir::all_methods(db, &hir::this_ty(db, class)) {
+    for candidate in hir::all_methods(db, platform, &hir::this_ty(db, class)) {
         let Some(method) = hir::method_data(db, candidate.id) else {
             continue;
         };
@@ -63,7 +69,12 @@ fn ambiguous(db: &dyn Db, class: hir::ClassId, name: &str, arity: usize) -> bool
     statics && instances
 }
 
-fn convertible(db: &dyn Db, result: &InferenceResult, lambda: &ast::LambdaExpr) -> Option<()> {
+fn convertible(
+    db: &dyn Db,
+    platform: hir::Platform,
+    result: &InferenceResult,
+    lambda: &ast::LambdaExpr,
+) -> Option<()> {
     let params = param_names(lambda)?;
     match body_expr(lambda)? {
         ast::Expr::NewExpr(new) => {
@@ -98,7 +109,8 @@ fn convertible(db: &dyn Db, result: &InferenceResult, lambda: &ast::LambdaExpr) 
                         else {
                             return None;
                         };
-                        (!ambiguous(db, *class, name.text().as_str(), params.len())).then_some(())
+                        (!ambiguous(db, platform, *class, name.text().as_str(), params.len()))
+                            .then_some(())
                     } else {
                         let stable = match &receiver {
                             ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => true,
@@ -115,7 +127,13 @@ fn convertible(db: &dyn Db, result: &InferenceResult, lambda: &ast::LambdaExpr) 
                             return None;
                         }
                         if method_data.flags.is_static()
-                            && ambiguous(db, method.class, name.text().as_str(), params.len())
+                            && ambiguous(
+                                db,
+                                platform,
+                                method.class,
+                                name.text().as_str(),
+                                params.len(),
+                            )
                         {
                             return None;
                         }
@@ -140,7 +158,7 @@ pub(crate) fn lambdas_to_method_refs(view: &View<'_>, out: &mut Vec<Diagnostic>)
         }
         let result = body.result(view);
         for lambda in node.descendants().filter_map(ast::LambdaExpr::cast) {
-            if convertible(db, &result, &lambda).is_none() {
+            if convertible(db, view.platform, &result, &lambda).is_none() {
                 continue;
             }
             // 标在形参和箭头上（换成方法引用的操作在这里提供）

@@ -127,7 +127,11 @@ fn anonymous_class_label(
 }
 
 /// 把定义变成跳转目标。包没有位置，返回 `None`。
-pub(crate) fn to_nav(db: &dyn Db, def: &Definition) -> Option<NavigationTarget> {
+pub(crate) fn to_nav(
+    db: &dyn Db,
+    platform: hir::Platform,
+    def: &Definition,
+) -> Option<NavigationTarget> {
     let name = def.name(db)?;
     let kind = SymbolKind::of_definition(db, def);
     let container = container_name(db, def);
@@ -135,7 +139,7 @@ pub(crate) fn to_nav(db: &dyn Db, def: &Definition) -> Option<NavigationTarget> 
     let key = def_key(db, def);
     let detail = match def {
         Definition::Package(_) => None,
-        _ => Some(ide_db::render::definition_signature(db, def)),
+        _ => Some(ide_db::render::definition_signature(db, platform, def)),
     };
     let target = |file, full_range, focus_range| NavigationTarget {
         file,
@@ -181,7 +185,7 @@ pub(crate) fn to_nav(db: &dyn Db, def: &Definition) -> Option<NavigationTarget> 
             let params = method_sig(db, *method)
                 .params
                 .iter()
-                .map(|ty| erased_type_key(db, ty))
+                .map(|ty| erased_type_key(db, platform, ty))
                 .collect();
             let member = LibraryMember {
                 name: name.clone(),
@@ -267,6 +271,7 @@ fn var_type(
     file: SourceFile,
     name_ref: &ast::NameRef,
 ) -> Option<Definition> {
+    let platform = hir::Platform::of_file(db, file);
     if name_ref.text() != "var" {
         return None;
     }
@@ -291,7 +296,7 @@ fn var_type(
     };
     let ty = hir::infer(db, local.body).local(local.id).ty.clone();
     let mut classes = Vec::new();
-    classes_of_ty(&ty.upper_bound(db), &mut classes);
+    classes_of_ty(&ty.upper_bound(db, platform), &mut classes);
     classes.first().map(|class| Definition::Class(*class))
 }
 
@@ -337,7 +342,9 @@ pub(crate) fn goto_definition(
         return Some(found);
     }
     let (range, def) = definition_at(db, file, position.offset)?;
-    let targets: Vec<NavigationTarget> = to_nav(db, &def).into_iter().collect();
+    let targets: Vec<NavigationTarget> = to_nav(db, crate::platform_at(db, position.file_id), &def)
+        .into_iter()
+        .collect();
     Some(RangeInfo {
         range,
         info: targets,
@@ -377,7 +384,13 @@ pub(crate) fn goto_declaration(
     let (range, def) = definition_at(db, file, position.offset)?;
     if let Definition::Method(method) = &def {
         if let Some(sup) = super_methods(db, *method).into_iter().next() {
-            let targets: Vec<_> = to_nav(db, &Definition::Method(sup)).into_iter().collect();
+            let targets: Vec<_> = to_nav(
+                db,
+                crate::platform_at(db, position.file_id),
+                &Definition::Method(sup),
+            )
+            .into_iter()
+            .collect();
             if !targets.is_empty() {
                 return Some(RangeInfo {
                     range,
@@ -388,7 +401,9 @@ pub(crate) fn goto_declaration(
     }
     Some(RangeInfo {
         range,
-        info: to_nav(db, &def).into_iter().collect(),
+        info: to_nav(db, crate::platform_at(db, position.file_id), &def)
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -428,10 +443,19 @@ pub(crate) fn goto_type_definition(
         (None, Definition::Package(_)) => return None,
     };
     let mut classes = Vec::new();
-    classes_of_ty(&ty.upper_bound(db), &mut classes);
+    classes_of_ty(
+        &ty.upper_bound(db, crate::platform_at(db, position.file_id)),
+        &mut classes,
+    );
     let targets: Vec<NavigationTarget> = classes
         .into_iter()
-        .filter_map(|class| to_nav(db, &Definition::Class(class)))
+        .filter_map(|class| {
+            to_nav(
+                db,
+                crate::platform_at(db, position.file_id),
+                &Definition::Class(class),
+            )
+        })
         .collect();
     Some(RangeInfo {
         range,
@@ -633,7 +657,11 @@ pub(crate) fn goto_implementation(
                     }
                     library_left -= 1;
                 }
-                targets.extend(to_nav(db, &Definition::Class(sub)));
+                targets.extend(to_nav(
+                    db,
+                    crate::platform_at(db, position.file_id),
+                    &Definition::Class(sub),
+                ));
             }
             targets.extend(diamond_anonymous_navs(db, *class, false));
         }
@@ -651,7 +679,11 @@ pub(crate) fn goto_implementation(
                 for (idx, _) in data.methods_named(&name) {
                     let candidate = Definition::Method(MethodId { class: sub, idx });
                     if refers_to(db, &candidate, &def) {
-                        targets.extend(to_nav(db, &candidate));
+                        targets.extend(to_nav(
+                            db,
+                            crate::platform_at(db, position.file_id),
+                            &candidate,
+                        ));
                         if !data.is_source {
                             library_left = library_left.saturating_sub(1);
                         }
@@ -686,13 +718,13 @@ pub(crate) fn goto_implementation(
             if targets.is_empty()
                 && ide_db::definition_flags(db, &def).contains(hir::Modifiers::DEFAULT)
             {
-                targets.extend(to_nav(db, &def));
+                targets.extend(to_nav(db, crate::platform_at(db, position.file_id), &def));
             }
         }
         // Spring 注入点（字段、构造器形参 …）的"实现"是注入进来的 Bean 定义
         _ => match crate::beans::injected_beans(db, &def) {
             Some(beans) if !beans.is_empty() => targets.extend(beans),
-            _ => targets.extend(to_nav(db, &def)),
+            _ => targets.extend(to_nav(db, crate::platform_at(db, position.file_id), &def)),
         },
     }
     Some(RangeInfo {
@@ -703,6 +735,7 @@ pub(crate) fn goto_implementation(
 
 pub(crate) fn workspace_symbols(
     db: &dyn Db,
+    platform: hir::Platform,
     query: &str,
     limit: usize,
     mut library_limit: usize,
@@ -722,7 +755,7 @@ pub(crate) fn workspace_symbols(
                     hir::class_decl_file(db, *class)?;
                 }
             }
-            let nav = to_nav(db, &symbol.entry.def)?;
+            let nav = to_nav(db, platform, &symbol.entry.def)?;
             if matches!(nav.file, NavFile::Library { .. }) {
                 library_limit = library_limit.checked_sub(1)?;
             }

@@ -26,8 +26,11 @@ fn is_interface(db: &dyn Db, class: ClassId) -> bool {
 }
 
 /// 两个类型的对象不可能相同（强制转换会是编译错误）。
-fn inconvertible(db: &dyn Db, a: &Ty, b: &Ty) -> bool {
-    let (Some(a), Some(b)) = (a.boxed(db).as_class(), b.boxed(db).as_class()) else {
+fn inconvertible(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
+    let (Some(a), Some(b)) = (
+        a.boxed(db, platform).as_class(),
+        b.boxed(db, platform).as_class(),
+    ) else {
         return false;
     };
     if is_subclass_of(db, a, b) || is_subclass_of(db, b, a) {
@@ -48,16 +51,23 @@ fn class_named(db: &dyn Db, class: ClassId) -> String {
 }
 
 /// 接收者类型在 `target` 上的第 `index` 个类型实参（通配符取上界）。
-fn type_arg(db: &dyn Db, ty: &Ty, target: &str, index: usize) -> Option<Ty> {
-    let target = hir::lookup_class(db, target)?;
-    match hir::find_super(db, ty, target)? {
-        Ty::Class(_, args) => args.get(index).map(|a| a.wildcard_bound(db)),
+fn type_arg(
+    db: &dyn Db,
+    platform: hir::Platform,
+    ty: &Ty,
+    target: &str,
+    index: usize,
+) -> Option<Ty> {
+    let target = hir::lookup_class(db, platform, target)?;
+    match hir::find_super(db, platform, ty, target)? {
+        Ty::Class(_, args) => args.get(index).map(|a| a.wildcard_bound(db, platform)),
         _ => None,
     }
 }
 
 fn check_call(
     db: &dyn Db,
+    platform: hir::Platform,
     result: &InferenceResult,
     call: &ast::MethodCall,
     out: &mut Vec<Diagnostic>,
@@ -88,8 +98,11 @@ fn check_call(
         _ => None,
     };
     if let Some((a, b, at)) = equals_pair {
-        if inconvertible(db, &a, &b) {
-            let (a, b) = (a.boxed(db).display(db), b.boxed(db).display(db));
+        if inconvertible(db, platform, &a, &b) {
+            let (a, b) = (
+                a.boxed(db, platform).display(db),
+                b.boxed(db, platform).display(db),
+            );
             out.push(Diagnostic {
                 range: at.syntax().text_range(),
                 message: base_db::tr!(
@@ -114,18 +127,22 @@ fn check_call(
     let receiver_ty = type_of(&call.receiver()?)?;
     let expected = match method_name.as_str() {
         "contains" | "remove" | "indexOf" | "lastIndexOf" if args.len() == 1 => {
-            type_arg(db, &receiver_ty, "java/util/Collection", 0)
+            type_arg(db, platform, &receiver_ty, "java/util/Collection", 0)
         }
-        "get" | "containsKey" if args.len() == 1 => type_arg(db, &receiver_ty, "java/util/Map", 0),
+        "get" | "containsKey" if args.len() == 1 => {
+            type_arg(db, platform, &receiver_ty, "java/util/Map", 0)
+        }
         "remove" | "getOrDefault" if args.len() == 2 => {
-            type_arg(db, &receiver_ty, "java/util/Map", 0)
+            type_arg(db, platform, &receiver_ty, "java/util/Map", 0)
         }
-        "containsValue" if args.len() == 1 => type_arg(db, &receiver_ty, "java/util/Map", 1),
+        "containsValue" if args.len() == 1 => {
+            type_arg(db, platform, &receiver_ty, "java/util/Map", 1)
+        }
         _ => None,
     }?;
     let actual = type_of(first)?;
-    if inconvertible(db, &expected, &actual) {
-        let (expected, actual) = (expected.display(db), actual.boxed(db).display(db));
+    if inconvertible(db, platform, &expected, &actual) {
+        let (expected, actual) = (expected.display(db), actual.boxed(db, platform).display(db));
         out.push(Diagnostic {
             range: first.syntax().text_range(),
             message: base_db::tr!(
@@ -145,7 +162,7 @@ pub(crate) fn suspicious_calls(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
         let result = body.result(view);
         for call in body.node.descendants().filter_map(ast::MethodCall::cast) {
-            check_call(db, &result, &call, out);
+            check_call(db, view.platform, &result, &call, out);
         }
     }
 }

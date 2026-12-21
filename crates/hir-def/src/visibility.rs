@@ -25,7 +25,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     class_in_origin, has_copies, lookup_class, package_classes, package_exists, source_class_index,
-    ClassId, ClassOrigin,
+    ClassId, ClassOrigin, Platform,
 };
 
 /// 定长位集，下标是模块号或类路径容器号。
@@ -259,7 +259,7 @@ pub fn package_visible_from(db: &dyn Db, from: SourceFile, package: &str) -> boo
     names.is_empty()
         || names.iter().any(|name| {
             let binary = format!("{package}/{name}");
-            lookup_class(db, &binary)
+            lookup_class(db, Platform::of_file(db, from), &binary)
                 .is_none_or(|_| lookup_class_from(db, Some(from), &binary).is_some())
         })
 }
@@ -302,7 +302,7 @@ pub fn lookup_class_from(
                 .and_then(|c| {
                     class_in_origin(db, binary_name, ClassOrigin::Binary { container: c })
                 })
-                .or_else(|| crate::binary_class(db, binary_name)),
+                .or_else(|| crate::binary_class(db, Platform::of_file(db, from), binary_name)),
             _ => None,
         };
         return Some(declared.or_else(library).unwrap_or(primary));

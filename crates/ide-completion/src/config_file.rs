@@ -71,6 +71,7 @@ fn type_detail(meta: Option<&PropertyMeta>, file: Option<&SmolStr>) -> Option<St
 
 pub(crate) fn complete(
     db: &dyn Db,
+    platform: hir::Platform,
     resource: &ResourceFile,
     offset: TextSize,
     config: &CompletionConfig,
@@ -104,7 +105,9 @@ pub(crate) fn complete(
                 properties_keys(db, resource, &set, range, &typed, has_separator, config)
             }
         }
-        ConfigCursor::Value { key, range } => values(db, resource, &set, &key, range, offset),
+        ConfigCursor::Value { key, range } => {
+            values(db, platform, resource, &set, &key, range, offset)
+        }
     }
 }
 
@@ -626,6 +629,7 @@ struct Segment<'a> {
 
 fn values(
     db: &dyn Db,
+    platform: hir::Platform,
     resource: &ResourceFile,
     set: &MetadataSet,
     key: &str,
@@ -662,7 +666,7 @@ fn values(
             TextSize::from(end as u32),
         );
     }
-    let items = spring_metadata::value_candidates(db, property)
+    let items = spring_metadata::value_candidates(db, platform, property)
         .into_iter()
         .map(|hint| CompletionItem {
             label: hint.value.clone(),

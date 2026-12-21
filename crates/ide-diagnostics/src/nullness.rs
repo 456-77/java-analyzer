@@ -667,14 +667,19 @@ impl<'a> Ctx<'a> {
     /// `method` 的签名是不是 `candidate`（祖先里的同名方法）按继承关系代换后的子签名。
     fn overrides(&self, method: MethodId, candidate: MethodId) -> bool {
         let db = self.db;
-        let Some(Ty::Class(_, args)) =
-            hir::find_super(db, &hir::this_ty(db, method.class), candidate.class)
-        else {
+        // 比较的是两个声明的签名：在 `method` 的声明所在的平台里看
+        let platform = hir::Platform::of_class(db, method.class);
+        let Some(Ty::Class(_, args)) = hir::find_super(
+            db,
+            platform,
+            &hir::this_ty(db, method.class),
+            candidate.class,
+        ) else {
             return false;
         };
         let sig = hir::method_sig(db, method);
         let candidate_sig = hir::method_sig(db, candidate);
-        let mut subst = Subst::for_class(db, candidate.class, &args);
+        let mut subst = Subst::for_class(db, platform, candidate.class, &args);
         for idx in 0..candidate_sig.n_type_params {
             subst.set(
                 TypeParamId {
@@ -693,8 +698,8 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .zip(&candidate_sig.params)
                 .all(|(own, theirs)| {
-                    let own = own.erasure(db);
-                    is_known(&own) && own == theirs.subst(&subst).erasure(db)
+                    let own = own.erasure(db, platform);
+                    is_known(&own) && own == theirs.subst(&subst).erasure(db, platform)
                 })
     }
 

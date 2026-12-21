@@ -127,6 +127,14 @@ pub use crate::{
 
 pub type Cancellable<T> = Result<T, Cancelled>;
 
+/// 请求所在文件的平台；文件不在数据库里时用工作区的。
+pub(crate) fn platform_at(db: &dyn hir::Db, file_id: FileId) -> hir::Platform {
+    base_db::source_file(db, file_id).map_or_else(
+        || hir::Platform::of_workspace(db),
+        |file| hir::Platform::of_file(db, file),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FilePosition {
     pub file_id: FileId,
@@ -642,7 +650,15 @@ impl Analysis {
         self.with_db(|db| match Self::file(db, position.file_id) {
             Some(file) => ide_completion::completions(db, file, position.offset, config),
             None => Self::config_file(db, position.file_id)
-                .map(|r| ide_completion::config_file_completions(db, &r, position.offset, config))
+                .map(|r| {
+                    ide_completion::config_file_completions(
+                        db,
+                        config_file::platform_of(db, &r),
+                        &r,
+                        position.offset,
+                        config,
+                    )
+                })
                 .unwrap_or_default(),
         })
     }
@@ -653,8 +669,12 @@ impl Analysis {
             if let DefKey::ConfigKey { key } = key {
                 return config_file::resolve_key(db, key);
             }
-            let def = ide_completion::resolve_definition(db, key)?;
-            Some(hover::hover_for_definition(db, &def))
+            let def = ide_completion::resolve_definition(db, hir::Platform::of_workspace(db), key)?;
+            Some(hover::hover_for_definition(
+                db,
+                hir::Platform::of_workspace(db),
+                &def,
+            ))
         })
     }
 
@@ -670,7 +690,12 @@ impl Analysis {
         position: FilePosition,
     ) -> Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
-            Some(r) => config_file::goto_definition(db, &r, position.offset),
+            Some(r) => config_file::goto_definition(
+                db,
+                config_file::platform_of(db, &r),
+                &r,
+                position.offset,
+            ),
             None => navigation::goto_definition(db, position),
         })
     }
@@ -756,7 +781,15 @@ impl Analysis {
         limit: usize,
         library_limit: usize,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| navigation::workspace_symbols(db, query, limit, library_limit))
+        self.with_db(|db| {
+            navigation::workspace_symbols(
+                db,
+                hir::Platform::of_workspace(db),
+                query,
+                limit,
+                library_limit,
+            )
+        })
     }
 
     pub fn file_structure(&self, file_id: FileId) -> Cancellable<Vec<StructureNode>> {
@@ -830,11 +863,11 @@ impl Analysis {
     }
 
     pub fn incoming_calls(&self, key: &DefKey) -> Cancellable<Vec<CallItem>> {
-        self.with_db(|db| hierarchy::incoming_calls(db, key))
+        self.with_db(|db| hierarchy::incoming_calls(db, hir::Platform::of_workspace(db), key))
     }
 
     pub fn outgoing_calls(&self, key: &DefKey) -> Cancellable<Vec<CallItem>> {
-        self.with_db(|db| hierarchy::outgoing_calls(db, key))
+        self.with_db(|db| hierarchy::outgoing_calls(db, hir::Platform::of_workspace(db), key))
     }
 
     pub fn prepare_type_hierarchy(
@@ -845,11 +878,11 @@ impl Analysis {
     }
 
     pub fn supertypes(&self, key: &DefKey) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| hierarchy::supertypes(db, key))
+        self.with_db(|db| hierarchy::supertypes(db, hir::Platform::of_workspace(db), key))
     }
 
     pub fn subtypes(&self, key: &DefKey) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| hierarchy::subtypes(db, key))
+        self.with_db(|db| hierarchy::subtypes(db, hir::Platform::of_workspace(db), key))
     }
 
     /// Pull Members Up 对话框：类、可以上移的成员和父类型。
@@ -1280,7 +1313,15 @@ impl Analysis {
         container: Option<u32>,
         decompile: bool,
     ) -> Cancellable<Option<String>> {
-        self.with_db(|db| library::class_stub(db, binary_name, container, decompile))
+        self.with_db(|db| {
+            library::class_stub(
+                db,
+                hir::Platform::of_workspace(db),
+                binary_name,
+                container,
+                decompile,
+            )
+        })
     }
 
     /// 不在类路径上的 class 文件的桩代码（同 [`Analysis::class_stub`]）：`container` 接在类路径

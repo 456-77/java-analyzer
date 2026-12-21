@@ -34,7 +34,11 @@ pub(crate) fn prepare_call_hierarchy(
         Definition::Class(class) => class_call_target(db, class)?,
         _ => return None,
     };
-    Some(to_nav(db, &def).into_iter().collect())
+    Some(
+        to_nav(db, crate::platform_at(db, position.file_id), &def)
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// 在类上打开调用层级：类里只写了一个构造器时就是它；一个都没写（默认构造器、record 的规范构造器、
@@ -77,7 +81,11 @@ fn creates_instance(node: &syntax::SyntaxNode) -> bool {
     false
 }
 
-fn group(db: &dyn Db, edges: Vec<(Definition, TextRange)>) -> Vec<CallItem> {
+fn group(
+    db: &dyn Db,
+    platform: hir::Platform,
+    edges: Vec<(Definition, TextRange)>,
+) -> Vec<CallItem> {
     let mut grouped: Vec<(Definition, Vec<TextRange>)> = Vec::new();
     for (def, range) in edges {
         match grouped.iter_mut().find(|(existing, _)| *existing == def) {
@@ -90,15 +98,15 @@ fn group(db: &dyn Db, edges: Vec<(Definition, TextRange)>) -> Vec<CallItem> {
         .filter_map(|(def, mut ranges)| {
             ranges.sort_by_key(|r| r.start());
             Some(CallItem {
-                target: to_nav(db, &def)?,
+                target: to_nav(db, platform, &def)?,
                 ranges,
             })
         })
         .collect()
 }
 
-pub(crate) fn incoming_calls(db: &dyn Db, key: &DefKey) -> Vec<CallItem> {
-    let Some(def) = ide_completion::resolve_definition(db, key) else {
+pub(crate) fn incoming_calls(db: &dyn Db, platform: hir::Platform, key: &DefKey) -> Vec<CallItem> {
+    let Some(def) = ide_completion::resolve_definition(db, platform, key) else {
         return Vec::new();
     };
     let sema = Semantics::new(db);
@@ -139,11 +147,12 @@ pub(crate) fn incoming_calls(db: &dyn Db, key: &DefKey) -> Vec<CallItem> {
             edges.push((caller, reference.range));
         }
     }
-    group(db, edges)
+    group(db, platform, edges)
 }
 
-pub(crate) fn outgoing_calls(db: &dyn Db, key: &DefKey) -> Vec<CallItem> {
-    let Some(Definition::Method(method)) = ide_completion::resolve_definition(db, key) else {
+pub(crate) fn outgoing_calls(db: &dyn Db, platform: hir::Platform, key: &DefKey) -> Vec<CallItem> {
+    let Some(Definition::Method(method)) = ide_completion::resolve_definition(db, platform, key)
+    else {
         return Vec::new();
     };
     let result = hir::infer(db, BodyId::Method(method));
@@ -155,11 +164,11 @@ pub(crate) fn outgoing_calls(db: &dyn Db, key: &DefKey) -> Vec<CallItem> {
         })
         .collect();
     edges.sort_by_key(|(_, range)| range.start());
-    group(db, edges)
+    group(db, platform, edges)
 }
 
-fn key_class(db: &dyn Db, key: &DefKey) -> Option<ClassId> {
-    match ide_completion::resolve_definition(db, key)? {
+fn key_class(db: &dyn Db, platform: hir::Platform, key: &DefKey) -> Option<ClassId> {
+    match ide_completion::resolve_definition(db, platform, key)? {
         Definition::Class(class) => Some(class),
         _ => None,
     }
@@ -177,21 +186,37 @@ pub(crate) fn prepare_type_hierarchy(
         Definition::Field(_) | Definition::Method(_) => def.container_class()?,
         _ => return None,
     };
-    Some(to_nav(db, &Definition::Class(class)).into_iter().collect())
+    Some(
+        to_nav(
+            db,
+            crate::platform_at(db, position.file_id),
+            &Definition::Class(class),
+        )
+        .into_iter()
+        .collect(),
+    )
 }
 
-pub(crate) fn supertypes(db: &dyn Db, key: &DefKey) -> Vec<NavigationTarget> {
-    let Some(class) = key_class(db, key) else {
+pub(crate) fn supertypes(
+    db: &dyn Db,
+    platform: hir::Platform,
+    key: &DefKey,
+) -> Vec<NavigationTarget> {
+    let Some(class) = key_class(db, platform, key) else {
         return Vec::new();
     };
     direct_supers(db, class)
         .iter()
-        .filter_map(|sup| to_nav(db, &Definition::Class(*sup)))
+        .filter_map(|sup| to_nav(db, platform, &Definition::Class(*sup)))
         .collect()
 }
 
-pub(crate) fn subtypes(db: &dyn Db, key: &DefKey) -> Vec<NavigationTarget> {
-    let Some(class) = key_class(db, key) else {
+pub(crate) fn subtypes(
+    db: &dyn Db,
+    platform: hir::Platform,
+    key: &DefKey,
+) -> Vec<NavigationTarget> {
+    let Some(class) = key_class(db, platform, key) else {
         return Vec::new();
     };
     let mut res = Vec::new();
@@ -200,7 +225,7 @@ pub(crate) fn subtypes(db: &dyn Db, key: &DefKey) -> Vec<NavigationTarget> {
     for candidate in source_direct_subtypes(db).get(&class).into_iter().flatten() {
         // 局部类和匿名类也列出（匿名类用 `new X() {…}` 当名字）
         if *candidate != class {
-            res.extend(to_nav(db, &Definition::Class(*candidate)));
+            res.extend(to_nav(db, platform, &Definition::Class(*candidate)));
         }
     }
     res.extend(crate::navigation::diamond_anonymous_navs(db, class, true));
@@ -212,7 +237,7 @@ pub(crate) fn subtypes(db: &dyn Db, key: &DefKey) -> Vec<NavigationTarget> {
         let candidate = ClassId::from_binary_name(db, &summary.name);
         // 被源码遮蔽的同名类已经在上面处理过
         if class_data(db, candidate).is_some_and(|d| !d.is_source) {
-            res.extend(to_nav(db, &Definition::Class(candidate)));
+            res.extend(to_nav(db, platform, &Definition::Class(candidate)));
         }
     }
     res

@@ -250,7 +250,7 @@ pub(crate) fn introduce_parameter_object_edit(
     } else {
         format!("{}/{class_name}", package.replace('.', "/"))
     };
-    if hir::lookup_class(db, &binary).is_some() {
+    if hir::lookup_class(db, crate::platform_at(db, position.file_id), &binary).is_some() {
         return Err(fail(base_db::tr!(
             "`{0}` 已经存在",
             "`{0}` already exists",

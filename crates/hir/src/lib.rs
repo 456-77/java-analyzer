@@ -26,7 +26,7 @@ pub use hir_def::{
     BinaryAnnotation, ClassData, ClassHeader, ClassId, ClassKind, ClassOrigin, FieldConstant,
     FieldData, FieldId, FieldRef, FileScope, GenericOwner, Import, ItemTree, MethodData, MethodId,
     MethodRef, Modifiers, ModuleDeclData, ModuleGraph, ModuleInfo, Name, NullAnnotation, ParamData,
-    PrimitiveType, TypeNs, TypeParamId, TypeRef, TypeScope, Visibility,
+    Platform, PrimitiveType, TypeNs, TypeParamId, TypeRef, TypeScope, Visibility,
 };
 pub use hir_ty::{
     all_fields, all_fields_matching, all_methods, all_methods_matching, all_super_tys, body_member,

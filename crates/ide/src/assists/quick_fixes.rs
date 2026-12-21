@@ -333,7 +333,7 @@ pub(super) fn create_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     } else {
         format!("{}/{name}", package.replace('.', "/"))
     };
-    if hir::lookup_class(ctx.db, &binary).is_some() {
+    if hir::lookup_class(ctx.db, ctx.platform(), &binary).is_some() {
         return;
     }
     let type_params = match type_args {
@@ -898,7 +898,7 @@ pub(super) fn change_type_to_match(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
     let declared = ctx.sema.resolve_type(ctx.file, &written);
-    if declared.contains_unknown() || hir::is_assignable(db, &value_ty, &declared) {
+    if declared.contains_unknown() || hir::is_assignable(db, ctx.platform(), &value_ty, &declared) {
         return;
     }
     let mut edits = vec![TextEdit::replace(
@@ -980,7 +980,7 @@ pub(super) fn make_class_abstract(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if data.flags.is_abstract() || data.flags.contains(Modifiers::FINAL) {
         return;
     }
-    let unimplemented = hir::all_methods(db, &hir::this_ty(db, class))
+    let unimplemented = hir::all_methods(db, ctx.platform(), &hir::this_ty(db, class))
         .into_iter()
         .filter(|c| c.id.class != class)
         .any(|c| {
@@ -1292,7 +1292,7 @@ pub(super) fn fix_array_misuse(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     else {
         return;
     };
-    let Some(arrays) = hir::lookup_class(ctx.db, "java/util/Arrays") else {
+    let Some(arrays) = hir::lookup_class(ctx.db, ctx.platform(), "java/util/Arrays") else {
         return;
     };
     let import = import_for(ctx, &Ty::class(arrays), expr.syntax());

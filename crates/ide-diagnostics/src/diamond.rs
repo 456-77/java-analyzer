@@ -55,13 +55,13 @@ fn redundant_type_args(
         return None;
     };
     if target_args.is_empty()
-        || hir::find_super(db, actual, *target_class).as_ref() != Some(&wanted)
+        || hir::find_super(db, view.platform, actual, *target_class).as_ref() != Some(&wanted)
     {
         return None;
     }
     // 每个类型参数都能从目标类型推出来
     let generic = hir::this_ty(db, *class);
-    let generic_super = hir::find_super(db, &generic, *target_class)?;
+    let generic_super = hir::find_super(db, view.platform, &generic, *target_class)?;
     let determined = generic
         .type_args()
         .iter()

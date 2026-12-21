@@ -159,7 +159,11 @@ fn plain_paragraph(markdown: &str) -> bool {
         && !markdown.lines().any(block_start)
 }
 
-pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult {
+pub(crate) fn hover_for_definition(
+    db: &dyn Db,
+    platform: hir::Platform,
+    def: &Definition,
+) -> HoverResult {
     let container = match def {
         Definition::Class(class) => {
             let name = class.binary_name(db);
@@ -178,7 +182,7 @@ pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult
         }),
         _ => None,
     };
-    let mut signature = definition_signature(db, def);
+    let mut signature = definition_signature(db, platform, def);
     // 常量变量带上值：`static final int MAX = 100`
     let constant = match def {
         Definition::Field(field) => hir::field_constant(db, *field),
@@ -245,6 +249,7 @@ fn instantiated_signature(
     offset: syntax::TextSize,
     method: MethodId,
 ) -> Option<String> {
+    let platform = hir::Platform::of_file(db, file);
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     let token = pick_ident_token(&root, offset)?;
@@ -310,7 +315,7 @@ fn instantiated_signature(
             });
         }
     }
-    let rendered = ide_db::render::method_signature(db, method, &subst);
+    let rendered = ide_db::render::method_signature(db, platform, method, &subst);
     if subst.is_empty() {
         return None;
     }
@@ -448,7 +453,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
         return Some(found);
     }
     if let Some((range, def)) = definition_at(db, file, position.offset) {
-        let mut info = hover_for_definition(db, &def);
+        let mut info = hover_for_definition(db, crate::platform_at(db, position.file_id), &def);
         // 调用处：签名换成代入了接收者和推断出的类型实参之后的样子，声明的签名放在下面
         if let Definition::Method(method) = def {
             if let Some(instantiated) = instantiated_signature(db, file, position.offset, method)

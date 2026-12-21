@@ -221,9 +221,13 @@ fn referenced_classes(ctx: &CompletionContext<'_>, ty: &[SmolStr]) -> Vec<ClassI
 }
 
 /// 方法在文档引用里的形参列表：`int, java.util.List, String...`。
-fn doc_signature(db: &dyn hir::Db, id: hir::MethodId) -> Vec<String> {
+fn doc_signature(db: &dyn hir::Db, platform: hir::Platform, id: hir::MethodId) -> Vec<String> {
     let sig = method_sig(db, id);
-    let mut params: Vec<String> = sig.params.iter().map(|ty| doc_param_type(db, ty)).collect();
+    let mut params: Vec<String> = sig
+        .params
+        .iter()
+        .map(|ty| doc_param_type(db, platform, ty))
+        .collect();
     if sig.varargs {
         if let Some(last) = params.last_mut() {
             if let Some(element) = last.strip_suffix("[]") {
@@ -255,7 +259,7 @@ pub(crate) fn javadoc_overload_params(
             })
             .unwrap_or_default()
     } else {
-        all_methods(db, &Ty::class(class))
+        all_methods(db, ctx.platform, &Ty::class(class))
             .into_iter()
             .map(|m| m.id)
             .collect()
@@ -275,7 +279,7 @@ pub(crate) fn javadoc_overload_params(
         {
             continue;
         }
-        let list = doc_signature(db, id).join(", ");
+        let list = doc_signature(db, ctx.platform, id).join(", ");
         if list.is_empty() || !Completions::matches(ctx, &list) || !seen.insert(list.clone()) {
             continue;
         }
@@ -312,7 +316,7 @@ pub(crate) fn javadoc_members(acc: &mut Completions, ctx: &CompletionContext<'_>
     for (depth, &class) in classes.iter().enumerate() {
         let base = score::MEMBER - depth as i32 * 3;
         let this = Ty::class(class);
-        for field in all_fields(db, &this) {
+        for field in all_fields(db, ctx.platform, &this) {
             let Some(data) = class_data(db, field.id.class) else {
                 continue;
             };
@@ -349,7 +353,7 @@ pub(crate) fn javadoc_members(acc: &mut Completions, ctx: &CompletionContext<'_>
                 }),
             });
         }
-        let methods = all_methods(db, &this)
+        let methods = all_methods(db, ctx.platform, &this)
             .into_iter()
             .map(|m| m.id)
             .filter(|m| {
@@ -384,7 +388,7 @@ pub(crate) fn javadoc_members(acc: &mut Completions, ctx: &CompletionContext<'_>
                 continue;
             }
             let sig = method_sig(db, id);
-            let signature = format!("({})", doc_signature(db, id).join(", "));
+            let signature = format!("({})", doc_signature(db, ctx.platform, id).join(", "));
             if !seen.insert(format!("{name}{signature}")) {
                 continue;
             }
