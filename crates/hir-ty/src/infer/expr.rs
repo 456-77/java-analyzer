@@ -3421,6 +3421,9 @@ impl InferCtx<'_> {
                     if !matches!(arg, ast::Expr::MethodCall(_)) && !is_diamond_new_expr(arg) {
                         continue;
                     }
+                    if !is_retargetable(arg) {
+                        continue;
+                    }
                     let formal = call.formal_param_ty(idx);
                     if formal.contains_unknown()
                         || formal
@@ -3428,8 +3431,23 @@ impl InferCtx<'_> {
                     {
                         continue;
                     }
+                    if matches!(
+                        &args[idx],
+                        Arg::Ty(first)
+                            if !first.contains_unknown()
+                                && !crate::subtype::involves_raw(db, first)
+                                && is_subtype(db, first, &formal)
+                    ) {
+                        continue;
+                    }
+                    let with_lambda = contains_lambda(arg);
+                    if with_lambda && self.retarget_depth >= MAX_LAMBDA_RETARGET_DEPTH {
+                        continue;
+                    }
                     let declared_target = std::mem::replace(&mut self.declared_target, true);
+                    self.retarget_depth += u32::from(with_lambda);
                     let ty = self.infer_expr(arg, Some(&formal));
+                    self.retarget_depth -= u32::from(with_lambda);
                     self.declared_target = declared_target;
                     if ty.is_unknown() || ty.contains_unknown() {
                         continue;

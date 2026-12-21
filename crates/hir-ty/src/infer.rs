@@ -980,9 +980,33 @@ impl<'a> InferCtx<'a> {
     }
 
     fn declare(&mut self, name: &ast::Name, ty: Ty, kind: LocalKind) -> LocalId {
-        let id = self.result.locals.len() as LocalId;
         let text = name.text();
         let decl_range = name.syntax().text_range();
+        // 方法和变量是两个名字空间：方法以 `名字()` 为键，
+        // 这样同名的字段和方法（`boolean hasNext; boolean hasNext()`）互不覆盖
+        let scope_key = |name: Name| {
+            if kind == LocalKind::LocalClassMethod {
+                Name::from(format!("{name}()"))
+            } else {
+                name
+            }
+        };
+        // 实参带 lambda 等表达式在目标类型下重推时，会再次声明同一个语法位置：
+        // 原地更新并复用原有 LocalId，避免在 locals 里留下没有引用的孤儿条目
+        if let Some(&existing) = self.result.local_decls.get(&decl_range) {
+            self.result.locals[existing as usize] = LocalData {
+                name: text.clone(),
+                ty,
+                decl_range,
+                kind,
+            };
+            self.uncertain_locals.remove(&existing);
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(scope_key(text), existing);
+            }
+            return existing;
+        }
+        let id = self.result.locals.len() as LocalId;
         // 局部变量不能遮蔽同一个方法体里的另一个局部变量或形参（JLS §6.4）。
         // 模式变量也是局部变量（JLS §6.3、§14.30），但它的作用域取决于控制流：
         // 只在真正可见时才和别的声明算重名。
@@ -1038,15 +1062,8 @@ impl<'a> InferCtx<'a> {
             kind,
         });
         self.result.local_decls.insert(decl_range, id);
-        // 方法和变量是两个名字空间：方法以 `名字()` 为键，
-        // 这样同名的字段和方法（`boolean hasNext; boolean hasNext()`）互不覆盖
-        let key = if kind == LocalKind::LocalClassMethod {
-            Name::from(format!("{text}()"))
-        } else {
-            text
-        };
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(key, id);
+            scope.insert(scope_key(text), id);
         }
         id
     }

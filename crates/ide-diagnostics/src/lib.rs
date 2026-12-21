@@ -7121,6 +7121,57 @@ class Main {
     }
 
     #[test]
+    fn locals_in_lambda_arguments_are_not_reported_unused_when_retargeted() {
+        let diags = check(
+            r#"
+import java.util.Collection;
+import java.util.List;
+import java.util.function.Function;
+
+class Converters {
+    static <T, E> List<E> toList(Collection<T> items, Function<T, E> mapper) {
+        return null;
+    }
+}
+
+class Box<T> {
+    Box(T v) {}
+}
+
+class Detail {
+    String name;
+    void setName(String name) { this.name = name; }
+}
+
+class Main {
+    void setDetails(List<Detail> details) {}
+    void takeBoxes(List<Box<Number>> boxes) {}
+
+    void f(List<String> items) {
+        setDetails(Converters.toList(items, item -> {
+            Detail detail = new Detail();
+            detail.setName(item);
+            return detail;
+        }));
+        // 第一遍返回 List<Box<Integer>> 不是 List<Box<Number>> 的子类型，会触发第二遍重推
+        takeBoxes(Converters.toList(items, item -> {
+            int used = item.length();
+            int dead = used;
+            return new Box<>(used);
+        }));
+    }
+}
+"#,
+        );
+        let unused: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnusedLocal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unused, ["dead"], "{diags:?}");
+    }
+
+    #[test]
     fn reports_unresolved_name() {
         let diags = check("class Main { int f() { return missing; } }");
         assert!(
