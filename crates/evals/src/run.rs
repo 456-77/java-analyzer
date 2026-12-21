@@ -1337,6 +1337,91 @@ impl Checker<'_> {
                     (Ok(change), false) => self.check_text(&self.apply(&change), checks),
                 }
             }
+            Expectation::InvertBoolean {
+                at,
+                new_name,
+                checks,
+                fails,
+            } => {
+                let position = self.position(at)?;
+                let info = self
+                    .analysis
+                    .invert_boolean_info(position)
+                    .map_err(|_| CANCELLED)?;
+                if info.is_none() {
+                    return if *fails {
+                        Ok(())
+                    } else {
+                        Err("这里不支持反转布尔值".to_owned())
+                    };
+                }
+                let result = self
+                    .analysis
+                    .invert_boolean_edit(position, new_name)
+                    .map_err(|_| CANCELLED)?;
+                match (result, fails) {
+                    (Err(_), true) => Ok(()),
+                    (Ok(_), true) => Err("反转布尔值应当被拒绝，但成功了".to_owned()),
+                    (Err(problems), false) => Err(format!(
+                        "反转布尔值被拒绝: {}",
+                        problems
+                            .iter()
+                            .map(|p| p.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )),
+                    (Ok(change), false) => self.check_text(&self.apply(&change), checks),
+                }
+            }
+            Expectation::IntroduceParameterObject {
+                at,
+                record,
+                class_name,
+                parameters,
+                checks,
+                fails,
+            } => {
+                let position = self.position(at)?;
+                let info = self
+                    .analysis
+                    .introduce_parameter_object_info(position)
+                    .map_err(|_| CANCELLED)?;
+                if info.is_none() {
+                    return if *fails {
+                        Ok(())
+                    } else {
+                        Err("这里不支持引入参数对象".to_owned())
+                    };
+                }
+                let request = ide::IntroduceParameterObjectRequest {
+                    parameters: parameters.clone(),
+                    class_name: class_name.clone(),
+                    package: None,
+                    kind: if *record {
+                        ide::IntroduceParameterObjectKind::Record
+                    } else {
+                        ide::IntroduceParameterObjectKind::Class
+                    },
+                    parameter_name: None,
+                };
+                let result = self
+                    .analysis
+                    .introduce_parameter_object_edit(position, &request)
+                    .map_err(|_| CANCELLED)?;
+                match (result, fails) {
+                    (Err(_), true) => Ok(()),
+                    (Ok(_), true) => Err("引入参数对象应当被拒绝，但成功了".to_owned()),
+                    (Err(problems), false) => Err(format!(
+                        "引入参数对象被拒绝: {}",
+                        problems
+                            .iter()
+                            .map(|p| p.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )),
+                    (Ok(change), false) => self.check_text(&self.apply(&change), checks),
+                }
+            }
             Expectation::ExtractSuperclass {
                 at,
                 name,

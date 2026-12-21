@@ -2,7 +2,8 @@
 //!
 //! 和其它代码操作一样，只在能确定不改变语义时才提供；拿不准就不出现在列表里。
 
-use hir::{class_data, ClassId, Definition, LocalDef, LocalKind, Ty};
+use base_db::SourceFile;
+use hir::{class_data, ClassId, Definition, LocalDef, LocalKind, PrimitiveType, Semantics, Ty};
 use ide_db::{
     search::{find_references, has_reference_in_file, references_in_file, Reference},
     TextEdit,
@@ -1097,7 +1098,49 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
 // 反转 if
 // ---------------------------------------------------------------------------
 
-pub(super) fn negate(expr: &ast::Expr) -> String {
+/// Equality is always safe to complement. Relational comparisons may be unordered
+/// (float/double, including boxed operands after unboxing), so only complement
+/// them when both original operands are proven integral. Unknown types are not
+/// enough evidence: retaining a logical negation preserves Java semantics.
+pub(super) fn flipped_comparison(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    binary: &ast::BinaryExpr,
+) -> Option<&'static str> {
+    let op = binary.op_kind()?;
+    match op {
+        SyntaxKind::EQ_EQ => return Some("!="),
+        SyntaxKind::NEQ => return Some("=="),
+        SyntaxKind::LT | SyntaxKind::GT | SyntaxKind::LT_EQ | SyntaxKind::GT_EQ => {}
+        _ => return None,
+    }
+    let integral = |expr: &ast::Expr| {
+        sema.type_of_expr(file, expr)
+            .and_then(|ty| ty.unboxed(sema.db))
+            .is_some_and(|primitive| {
+                matches!(
+                    primitive,
+                    PrimitiveType::Byte
+                        | PrimitiveType::Short
+                        | PrimitiveType::Char
+                        | PrimitiveType::Int
+                        | PrimitiveType::Long
+                )
+            })
+    };
+    if !integral(&binary.lhs()?) || !integral(&binary.rhs()?) {
+        return None;
+    }
+    match op {
+        SyntaxKind::LT => Some(">="),
+        SyntaxKind::GT => Some("<="),
+        SyntaxKind::LT_EQ => Some(">"),
+        SyntaxKind::GT_EQ => Some("<"),
+        _ => None,
+    }
+}
+
+pub(super) fn negate(sema: &Semantics<'_>, file: SourceFile, expr: &ast::Expr) -> String {
     match expr {
         ast::Expr::UnaryExpr(unary)
             if unary
@@ -1115,15 +1158,7 @@ pub(super) fn negate(expr: &ast::Expr) -> String {
             }
         }
         ast::Expr::BinaryExpr(binary) => {
-            let flipped = match binary.op_kind() {
-                Some(SyntaxKind::EQ_EQ) => Some("!="),
-                Some(SyntaxKind::NEQ) => Some("=="),
-                Some(SyntaxKind::LT) => Some(">="),
-                Some(SyntaxKind::GT) => Some("<="),
-                Some(SyntaxKind::LT_EQ) => Some(">"),
-                Some(SyntaxKind::GT_EQ) => Some("<"),
-                _ => None,
-            };
+            let flipped = flipped_comparison(sema, file, binary);
             if let (Some(op), Some(lhs), Some(rhs)) = (flipped, binary.lhs(), binary.rhs()) {
                 return format!("{} {op} {}", lhs.syntax().text(), rhs.syntax().text());
             }
@@ -1179,7 +1214,10 @@ pub(super) fn invert_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         other => other,
     };
     let edits = vec![
-        TextEdit::replace(condition.syntax().text_range(), negate(&condition)),
+        TextEdit::replace(
+            condition.syntax().text_range(),
+            negate(&ctx.sema, ctx.file, &condition),
+        ),
         TextEdit::replace(
             then_branch.syntax().text_range(),
             else_branch.syntax().text().to_string(),

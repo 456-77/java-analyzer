@@ -1516,8 +1516,8 @@ fn flatten_chain(expr: &ast::Expr, op: SyntaxKind, out: &mut Vec<ast::Expr>) {
 }
 
 /// 取反一个操作数，结果要接到 `joiner` 连起来的表达式里。
-fn negate_operand(expr: &ast::Expr, joiner: SyntaxKind) -> String {
-    let text = super::refactor::negate(expr);
+fn negate_operand(ctx: &AssistCtx<'_>, expr: &ast::Expr, joiner: SyntaxKind) -> String {
+    let text = super::refactor::negate(&ctx.sema, ctx.file, expr);
     // `!(a || b)` 取反得到 `a || b`，接到 `&&` 里要保留括号
     if let ast::Expr::UnaryExpr(unary) = expr {
         if let Some(ast::Expr::ParenExpr(paren)) = unary.operand() {
@@ -1571,7 +1571,7 @@ pub(super) fn demorgan(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     let joined = operands
         .iter()
-        .map(|e| negate_operand(e, other))
+        .map(|e| negate_operand(ctx, e, other))
         .collect::<Vec<_>>()
         .join(&format!(" {other_text} "));
     // 外面是 `!(…)`：去掉这层取反

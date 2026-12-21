@@ -3471,6 +3471,55 @@ fn assist_invert_if() {
     );
 }
 
+/// Relational comparisons cannot be complemented for floating-point values:
+/// either operand may be NaN, even if the other operand is integral.
+#[test]
+fn assist_invert_if_preserves_nan_comparisons() {
+    for (lhs, rhs, operator, expected) in [
+        ("double", "double", "<", "!(a < b)"),
+        ("float", "float", ">", "!(a > b)"),
+        ("double", "int", "<=", "!(a <= b)"),
+        ("long", "float", ">=", "!(a >= b)"),
+        ("Double", "Float", "<", "!(a < b)"),
+        ("Float", "int", ">", "!(a > b)"),
+        ("Integer", "Double", ">=", "!(a >= b)"),
+        ("MissingType", "int", "<", "!(a < b)"),
+        ("int", "long", "<", "a >= b"),
+        ("char", "short", ">", "a <= b"),
+        ("Integer", "Long", "<=", "a > b"),
+        ("Character", "int", "<=", "a > b"),
+        ("Long", "int", ">=", "a < b"),
+        ("double", "float", "==", "a != b"),
+        ("double", "double", "!=", "a == b"),
+    ] {
+        let fx = fixture(&format!(
+            "class Main {{ int f({lhs} a, {rhs} b) {{ i$0f (a {operator} b) {{ return 1; }} else {{ return 2; }} }} }}"
+        ));
+        let text = assist(&fx, "invert_if").unwrap();
+        assert!(
+            text.contains(&format!(
+                "if ({expected}) {{ return 2; }} else {{ return 1; }}"
+            )),
+            "{lhs} {operator} {rhs}: {text}"
+        );
+    }
+}
+
+#[test]
+fn shared_negation_preserves_nan_in_demorgan_and_simplification() {
+    let fx = fixture(
+        "class Main { boolean f(double x, int y, long a, int b) { return x < y &$0& a >= b; } }",
+    );
+    let text = assist(&fx, "demorgan").unwrap();
+    assert!(text.contains("return !(!(x < y) || a < b);"), "{text}");
+    let fx = fixture("class Main { boolean f(double x, int y) { return (x < y) == fal$0se; } }");
+    let text = assist(&fx, "simplify").unwrap();
+    assert!(text.contains("return !(x < y);"), "{text}");
+    let fx = fixture("class Main { boolean f(Float x, double y) { i$0f (x >= y) return false; else return true; } }");
+    let text = assist(&fx, "simplify").unwrap();
+    assert!(text.contains("return !(x >= y);"), "{text}");
+}
+
 #[test]
 fn code_lens_counts_references_and_implementations() {
     let fx = fixture(

@@ -7,8 +7,8 @@
 //! 编辑协议是两步：`info` 返回符号、建议的新名字和问题；`edit` 按对话框里的名字重新计算，
 //! 服务器不保存状态。
 
-use base_db::Db;
-use hir::{class_data, ClassKind, Definition, LocalKind, Modifiers, Ty};
+use base_db::{Db, SourceFile};
+use hir::{class_data, ClassKind, Definition, LocalKind, Modifiers, Semantics, Ty};
 use ide_db::{search::find_references, TextEdit};
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -280,7 +280,7 @@ impl FileEdits {
     }
 
     /// 取反后的表达式文本；表达式里已有的修改都算进去。
-    fn negated(&self, expr: &ast::Expr) -> String {
+    fn negated(&self, sema: &Semantics<'_>, source: SourceFile, expr: &ast::Expr) -> String {
         let range = expr.syntax().text_range();
         if let Some(read) = self.reads.get(&range) {
             // 读到的地方已经变成了 `!y`，取反正好抵消
@@ -289,7 +289,7 @@ impl FileEdits {
         match expr {
             ast::Expr::ParenExpr(paren) => {
                 if let Some(inner) = paren.expr() {
-                    return self.negated(&inner);
+                    return self.negated(sema, source, &inner);
                 }
             }
             ast::Expr::UnaryExpr(unary) if is_bang(unary) => {
@@ -308,15 +308,7 @@ impl FileEdits {
                 _ => {}
             },
             ast::Expr::BinaryExpr(binary) => {
-                let flipped = match binary.op_kind() {
-                    Some(SyntaxKind::EQ_EQ) => Some("!="),
-                    Some(SyntaxKind::NEQ) => Some("=="),
-                    Some(SyntaxKind::LT) => Some(">="),
-                    Some(SyntaxKind::GT) => Some("<="),
-                    Some(SyntaxKind::LT_EQ) => Some(">"),
-                    Some(SyntaxKind::GT_EQ) => Some("<"),
-                    _ => None,
-                };
+                let flipped = super::refactor::flipped_comparison(sema, source, binary);
                 if let (Some(op), Some(lhs), Some(rhs)) = (flipped, binary.lhs(), binary.rhs()) {
                     return format!(
                         "{} {op} {}",
@@ -579,7 +571,10 @@ impl Inverter<'_> {
         self.values
             .sort_by_key(|(file_id, range)| (range.len(), *file_id, range.start()));
         self.values.dedup();
+        let db = self.db;
+        let sema = Semantics::new(db);
         for (file_id, range) in std::mem::take(&mut self.values) {
+            let source = base_db::source_file(db, file_id).expect("edited file exists");
             let file = self.file(file_id);
             // 单个名字的表达式和它的 `NameRef` 范围相同，要找的是表达式
             let expr = file
@@ -591,7 +586,7 @@ impl Inverter<'_> {
             let Some(expr) = expr else {
                 continue;
             };
-            let text = file.negated(&expr);
+            let text = file.negated(&sema, source, &expr);
             file.insert(range, text);
         }
         let mut edits: Vec<(FileId, Vec<TextEdit>)> = self

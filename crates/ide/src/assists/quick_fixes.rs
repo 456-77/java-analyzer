@@ -1059,9 +1059,9 @@ pub(super) fn simplify(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             continue;
         };
         let fix = match diagnostic.code {
-            DiagnosticCode::PointlessBoolean => simplify_boolean(&node),
+            DiagnosticCode::PointlessBoolean => simplify_boolean(ctx, &node),
             DiagnosticCode::UseIsEmpty => use_is_empty(&node),
-            DiagnosticCode::RedundantIf => simplify_if(&node),
+            DiagnosticCode::RedundantIf => simplify_if(ctx, &node),
             DiagnosticCode::RedundantCast => remove_cast(&node),
             DiagnosticCode::FieldMayBeFinal => make_field_final(&node),
             DiagnosticCode::RedundantModifier => remove_modifier(&ctx.root, diagnostic.range),
@@ -1137,7 +1137,7 @@ fn make_field_final(node: &SyntaxNode) -> Option<(TextRange, String, String)> {
     ))
 }
 
-fn simplify_boolean(node: &SyntaxNode) -> Option<(TextRange, String, String)> {
+fn simplify_boolean(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Option<(TextRange, String, String)> {
     let binary = node.ancestors().find_map(ast::BinaryExpr::cast)?;
     let (lhs, rhs) = (binary.lhs()?, binary.rhs()?);
     let (value, other) = match (bool_value(&lhs), bool_value(&rhs)) {
@@ -1149,7 +1149,7 @@ fn simplify_boolean(node: &SyntaxNode) -> Option<(TextRange, String, String)> {
     let text = if value == equal {
         other.syntax().text().to_string()
     } else {
-        negate(&other)
+        negate(&ctx.sema, ctx.file, &other)
     };
     Some((
         binary.syntax().text_range(),
@@ -1191,7 +1191,7 @@ fn use_is_empty(node: &SyntaxNode) -> Option<(TextRange, String, String)> {
     ))
 }
 
-fn simplify_if(node: &SyntaxNode) -> Option<(TextRange, String, String)> {
+fn simplify_if(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Option<(TextRange, String, String)> {
     let if_stmt = node.ancestors().find_map(ast::IfStmt::cast)?;
     let cond = if_stmt.condition()?;
     let then = single_statement(if_stmt.then_branch()?)?;
@@ -1223,7 +1223,7 @@ fn simplify_if(node: &SyntaxNode) -> Option<(TextRange, String, String)> {
     let value = if positive {
         cond.syntax().text().to_string()
     } else {
-        negate(&cond)
+        negate(&ctx.sema, ctx.file, &cond)
     };
     let text = match &then {
         ast::Stmt::ReturnStmt(_) => format!("return {value};"),

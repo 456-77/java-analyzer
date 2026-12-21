@@ -69,6 +69,8 @@ class Account {
 | `diag exact` | The `diag code m` directives account for every error-level diagnostic. |
 | `diag only code` | Diagnostics with this code appear only at marked positions listed by `diag code m`, at any severity. |
 | `rename m newName ; has "text" ; lacks "text"`, `rename m newName ; fails` | Check the edited text or expect rename to fail. |
+| `invert_boolean m newName ; has "text" ; lacks "text"` | Invert a boolean symbol using the dialog's new name, or use `; fails` to expect rejection. |
+| `introduce_parameter_object m record\|class TypeName param1 param2 ; has "text"` | Pack the selected named parameters in declaration order into a record or class; check edits including new files. Use `; fails` to expect rejection. |
 | `extract_superclass m Parent "moved()" "abstract:kept()" ; has "text"` | Extract a superclass using the dialog's member labels. An `abstract:` entry leaves the implementation in the subclass. Use `; fails` to expect rejection. |
 | `assist id m [m2] ; has "text" ; lacks "text"` | Apply a code action at `m` or over `m..m2` and check the result. |
 | `assist id m ; fails` | The code action is offered in a disabled state with a reason. |

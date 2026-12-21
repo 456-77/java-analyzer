@@ -62,6 +62,8 @@
 //! //? diag only 代码             这个代码的诊断（任何级别）只出现在 `diag 代码 m` 列出的位置
 //! //? rename m 新名字 ; has "文本" ; lacks "文本"     重命名后的全部文本满足这些条件
 //! //? rename m 新名字 ; fails    重命名应当被拒绝
+//! //? invert_boolean m 新名字 ; has "文本" ; lacks "文本" ; fails
+//! //? introduce_parameter_object m record|class 类名 参数名... ; has "文本" ; fails
 //! //? extract_superclass m 基类名 "成员标签" "abstract:成员标签" ; has "文本"
 //!                                提取父类：移动成员，或只把抽象声明放进父类
 //! //? assist 标识 m [m2] ; has "文本" ; lacks "文本"  在 m（或 m..m2 选区）应用代码操作
@@ -304,6 +306,20 @@ pub enum Expectation {
     Rename {
         at: String,
         new_name: String,
+        checks: Vec<TextCheck>,
+        fails: bool,
+    },
+    InvertBoolean {
+        at: String,
+        new_name: String,
+        checks: Vec<TextCheck>,
+        fails: bool,
+    },
+    IntroduceParameterObject {
+        at: String,
+        record: bool,
+        class_name: String,
+        parameters: Vec<String>,
         checks: Vec<TextCheck>,
         fails: bool,
     },
@@ -708,6 +724,42 @@ fn parse_expectation(line: &str) -> Result<Option<Expectation>, String> {
             Expectation::Rename {
                 at: word(arg(1))?,
                 new_name: word(arg(2))?,
+                checks,
+                fails,
+            }
+        }
+        Some("invert_boolean") => {
+            if head.len() != 3 {
+                return Err("格式: invert_boolean 标记 新名字".to_owned());
+            }
+            let (checks, fails) = text_checks(rest)?;
+            Expectation::InvertBoolean {
+                at: word(arg(1))?,
+                new_name: word(arg(2))?,
+                checks,
+                fails,
+            }
+        }
+        Some("introduce_parameter_object") => {
+            if head.len() < 5 {
+                return Err(
+                    "格式: introduce_parameter_object 标记 record|class 类名 参数名...".to_owned(),
+                );
+            }
+            let (checks, fails) = text_checks(rest)?;
+            let record = match arg(2).map(String::as_str) {
+                Some("record") => true,
+                Some("class") => false,
+                _ => return Err("参数对象的种类只能是 record 或 class".to_owned()),
+            };
+            Expectation::IntroduceParameterObject {
+                at: word(arg(1))?,
+                record,
+                class_name: word(arg(3))?,
+                parameters: head[4..]
+                    .iter()
+                    .map(|token| word(Some(token)))
+                    .collect::<Result<_, _>>()?,
                 checks,
                 fails,
             }
@@ -1137,6 +1189,42 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_dialog_refactoring_expectations() {
+        let scenario = parse_scenario(
+            "assists/dialogs",
+            "assists",
+            concat!(
+                "class A { boolean /*@flag*/ready; void /*@method*/f(int x, int y) {} }\n",
+                "//? invert_boolean flag notReady ; has \"boolean notReady\"\n",
+                "//? introduce_parameter_object method class Args x y ; fails\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            scenario.expectations[0].2,
+            Expectation::InvertBoolean {
+                at: "flag".to_owned(),
+                new_name: "notReady".to_owned(),
+                checks: vec![TextCheck::Has("boolean notReady".to_owned())],
+                fails: false,
+            }
+        );
+        assert_eq!(
+            scenario.expectations[1].2,
+            Expectation::IntroduceParameterObject {
+                at: "method".to_owned(),
+                record: false,
+                class_name: "Args".to_owned(),
+                parameters: vec!["x".to_owned(), "y".to_owned()],
+                checks: vec![],
+                fails: true,
+            }
+        );
+        assert!(parse_expectation("introduce_parameter_object method unknown Args x y").is_err());
+        assert!(parse_expectation("invert_boolean flag").is_err());
     }
 
     #[test]

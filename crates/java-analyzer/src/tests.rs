@@ -5954,6 +5954,75 @@ fn invert_boolean_info_and_edit() {
 }
 
 #[test]
+fn invert_boolean_lsp_preserves_nan_semantics() {
+    // The exact transformed source below is executable Java, including NaN,
+    // infinities, signed zero, and boxed/mixed comparisons.
+    let original = r#"public class Compare {
+    public static boolean compare(double x, Float y, int z, int op) {
+        if (op == 0) return x < y;
+        if (op == 1) return x > y;
+        if (op == 2) return x <= z;
+        if (op == 3) return z >= y;
+        if (op == 4) return z < 1;
+        if (op == 5) return x == y;
+        return x != y;
+    }
+    public static void main(String[] args) {
+        for (double x : new double[]{Double.NaN, Double.NEGATIVE_INFINITY, -1.0, -0.0, 0.0, 1.0, Double.POSITIVE_INFINITY}) {
+            for (float y : new float[]{Float.NaN, Float.NEGATIVE_INFINITY, -1.0f, -0.0f, 0.0f, 1.0f, Float.POSITIVE_INFINITY}) {
+                for (int z : new int[]{-1, 0, 1}) {
+                    for (int op = 0; op < 7; op++) {
+                        System.out.println(compare(x, y, z, op));
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let expected = r#"public class Compare {
+    public static boolean notCompare(double x, Float y, int z, int op) {
+        if (op == 0) return !(x < y);
+        if (op == 1) return !(x > y);
+        if (op == 2) return !(x <= z);
+        if (op == 3) return !(z >= y);
+        if (op == 4) return z >= 1;
+        if (op == 5) return x != y;
+        return x == y;
+    }
+    public static void main(String[] args) {
+        for (double x : new double[]{Double.NaN, Double.NEGATIVE_INFINITY, -1.0, -0.0, 0.0, 1.0, Double.POSITIVE_INFINITY}) {
+            for (float y : new float[]{Float.NaN, Float.NEGATIVE_INFINITY, -1.0f, -0.0f, 0.0f, 1.0f, Float.POSITIVE_INFINITY}) {
+                for (int z : new int[]{-1, 0, 1}) {
+                    for (int op = 0; op < 7; op++) {
+                        System.out.println(!notCompare(x, y, z, op));
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let project = TempProject::new(&[("src/Compare.java", original)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Compare.java");
+    client.open(&url, original);
+    let mut params = json!({
+        "textDocument": { "uri": url },
+        "position": { "line": 1, "character": 27 }
+    });
+    let info = client.request_raw("java-analyzer/invertBooleanInfo", params.clone());
+    assert_eq!(info["name"], "compare");
+    assert_eq!(info["problems"], json!([]));
+    params["newName"] = json!("notCompare");
+    let result = client.request_raw("java-analyzer/invertBoolean", params);
+    assert_eq!(result["problems"], json!([]));
+    let transformed = apply_lsp_edits(original, &result["edit"]["changes"][url.as_str()]);
+    assert_eq!(transformed, expected);
+    client.shutdown();
+}
+
+#[test]
 fn introduce_parameter_object_info_and_edit() {
     let project = TempProject::new(&[
         (

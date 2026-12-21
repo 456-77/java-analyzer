@@ -148,6 +148,65 @@ class A {
 }
 
 #[test]
+fn preserves_nan_when_inverting_float_and_boxed_relational_values() {
+    let files = invert(
+        r#"
+class A {
+    boolean less$0(double a, float b, Double c, Float d, int i, Long l) {
+        if (i == 0) return a < b;
+        if (i == 1) return b > a;
+        if (i == 2) return c <= i;
+        if (i == 3) return l >= d;
+        if (i == 4) return i < l;
+        if (i == 5) return a == b;
+        if (i == 6) return a != b;
+        return a < l;
+    }
+    boolean run() { return less(Double.NaN, Float.NaN, Double.NaN, Float.NaN, 0, 1L); }
+}
+"#,
+        "notLess",
+    );
+    let text = text(&files, "/Main.java");
+    for expected in [
+        "return !(a < b);",
+        "return !(b > a);",
+        "return !(c <= i);",
+        "return !(l >= d);",
+        "return i >= l;",
+        "return a != b;",
+        "return a == b;",
+        "return !(a < l);",
+        "return !notLess(Double.NaN, Float.NaN, Double.NaN, Float.NaN, 0, 1L);",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+}
+
+#[test]
+fn unknown_relational_operands_are_negated_conservatively() {
+    let files = invert(
+        "class A { void f(Missing x, int y) { boolean ok$0 = x < y; if (ok) {} } }",
+        "notOk",
+    );
+    assert!(text(&files, "/Main.java").contains("boolean notOk = !(x < y);"));
+}
+
+#[test]
+fn floating_relational_parameter_arguments_are_negated_in_callers() {
+    let files = invert(
+        r#"
+class A {
+    boolean choose(boolean re$0ady) { return ready; }
+    boolean caller(Double x, float y) { return choose(x >= y); }
+}
+"#,
+        "notReady",
+    );
+    assert!(text(&files, "/Main.java").contains("choose(!(x >= y))"));
+}
+
+#[test]
 fn inverts_a_field_with_usages_in_another_file() {
     let files = invert(
         r#"
