@@ -3027,6 +3027,30 @@ fn assist_extract_variable_from_a_whole_statement() {
 }
 
 #[test]
+fn assist_extract_variable_with_lambda_parameters() {
+    // A lambda parameter used inside the statement is scoped to its lambda, which moves together
+    // with the extracted expression.
+    let source = "import java.util.List;\nclass Main {\n    static void use(long a, int b) {}\n    void f(List<String> names) {\n        names.stream().filter(n -> n.isEmpty()).count();\n        use(names.stream().filter(m -> m.isEmpty()).count(), 1);\n    }\n}\n";
+    let text =
+        assist_on_selection(source, "names.stream().filter(n -> n.isEmpty()).count()", "extract_variable")
+            .unwrap();
+    assert!(
+        text.contains("        long count = names.stream().filter(n -> n.isEmpty()).count();\n"),
+        "{text}"
+    );
+    let text =
+        assist_on_selection(source, "names.stream().filter(m -> m.isEmpty()).count()", "extract_variable")
+            .unwrap();
+    assert!(
+        text.contains("        long count = names.stream().filter(m -> m.isEmpty()).count();\n        use(count, 1);\n"),
+        "{text}"
+    );
+    // Inside a lambda body the statement's own earlier declarations still can't be used.
+    let source = "class Main {\n    void f() {\n        Runnable r = () -> {\n            int a = 1, b = a + 1;\n        };\n    }\n}\n";
+    assert!(assist_on_selection(source, "a + 1", "extract_variable").is_none());
+}
+
+#[test]
 fn assist_assign_statement_at_caret_to_a_new_local() {
     // Without a selection, a call or `new` statement under the caret (or right after its `;`)
     // becomes a declaration.

@@ -1039,21 +1039,30 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
     // 用到的局部符号必须在语句之前就已声明（排除 `for` 的循环变量、同一条声明里靠前的变量、
-    // 模式变量、lambda 形参）
+    // 模式变量、lambda 形参）。整条语句变成声明（后缀 `.var`）不移动任何代码，语句内声明的
+    // 局部符号照旧先于使用处，不受此约束。
     let stmt_range = stmt.text_range();
-    let uses_inner_local = expr
-        .syntax()
-        .descendants()
-        .filter_map(ast::NameRef::cast)
-        .any(
-            |name_ref| match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
-                Some(Definition::Local(local)) => {
-                    let decl = hir::infer(ctx.db, local.body).local(local.id).decl_range;
-                    stmt_range.contains_range(decl)
-                }
-                _ => false,
-            },
-        );
+    let uses_inner_local = !whole_statement
+        && expr
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .any(
+                |name_ref| match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
+                    Some(Definition::Local(local)) => {
+                        let decl = hir::infer(ctx.db, local.body).local(local.id).decl_range;
+                        // 声明在提取的表达式内部的 lambda 里（形参、lambda 体的局部变量）：
+                        // 作用域出不了这个 lambda，跟着表达式一起移动，不算未声明
+                        let in_extracted_lambda = expr
+                            .syntax()
+                            .descendants()
+                            .filter(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
+                            .any(|lambda| lambda.text_range().contains_range(decl));
+                        stmt_range.contains_range(decl) && !in_extracted_lambda
+                    }
+                    _ => false,
+                },
+            );
     if uses_inner_local {
         return;
     }
