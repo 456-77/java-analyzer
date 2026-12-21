@@ -73,6 +73,16 @@ impl SourceEncodings {
 /// 也认 Java 自己的别名（`Cp1252`、`MS936` …）。
 pub fn encoding_for_label(label: &str) -> Option<&'static Encoding> {
     let label = label.trim();
+    // Java's UTF-16 charset defaults to big endian in the absence of a BOM;
+    // encoding_rs follows WHATWG, where the "utf-16" label means UTF-16LE.
+    match label.to_ascii_lowercase().as_str() {
+        "utf-16" | "utf16" | "utf_16" | "unicode" | "unicodebig" => {
+            return Some(encoding_rs::UTF_16BE);
+        }
+        "utf_16le" | "unicodelittleunmarked" => return Some(encoding_rs::UTF_16LE),
+        "utf_16be" | "unicodebigunmarked" => return Some(encoding_rs::UTF_16BE),
+        _ => {}
+    }
     if let Some(encoding) = Encoding::for_label(label.as_bytes()) {
         return Some(encoding);
     }
@@ -90,10 +100,15 @@ pub fn encoding_for_label(label: &str) -> Option<&'static Encoding> {
     Encoding::for_label(alias.as_bytes())
 }
 
-/// 把文件内容解码成文本。合法的 UTF-8 总是按 UTF-8 读：不少工程声明了 GBK，文件却只有
-/// ASCII 或者其实是按 UTF-8 存的。否则按 `encoding` 解码，没有给出时按 UTF-8；
-/// 非法字节换成 U+FFFD。
+/// 把文件内容解码成文本。显式 UTF-16 按指定的编码读：ASCII 的 UTF-16 字节也可能是
+/// 合法 UTF-8（含 NUL），不能按 UTF-8 解码。其它编码仍优先合法 UTF-8：不少工程声明了
+/// GBK，文件却只有 ASCII 或者其实按 UTF-8 存的。非法字节换成 U+FFFD。
 pub fn decode(bytes: Vec<u8>, encoding: Option<&'static Encoding>) -> String {
+    if let Some(encoding) = encoding
+        .filter(|encoding| *encoding == encoding_rs::UTF_16LE || *encoding == encoding_rs::UTF_16BE)
+    {
+        return encoding.decode(&bytes).0.into_owned();
+    }
     match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(err) => match encoding {
@@ -422,6 +437,47 @@ mod tests {
         assert_eq!(text("A.java"), SOURCE);
         assert_eq!(text("B.java"), SOURCE);
         assert!(text("C.java").contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn utf16_ascii_source_is_not_mistaken_for_utf8() {
+        let ascii = "package app;\npublic class Entity {}\n";
+        for (encoding, little_endian) in [
+            (encoding_rs::UTF_16LE, true),
+            (encoding_rs::UTF_16BE, false),
+        ] {
+            let bytes: Vec<u8> = ascii
+                .encode_utf16()
+                .flat_map(|unit| {
+                    if little_endian {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    }
+                })
+                .collect();
+            // NUL bytes are legal UTF-8, despite the data being UTF-16.
+            assert!(std::str::from_utf8(&bytes).is_ok());
+            assert_eq!(decode(bytes.clone(), Some(encoding)), ascii);
+            let mut bom = if little_endian {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            bom.extend(bytes);
+            assert_eq!(decode(bom, Some(encoding)), ascii);
+        }
+    }
+
+    #[test]
+    fn java_utf16_defaults_to_big_endian_and_honors_bom() {
+        let encoding = encoding_for_label("UTF-16").unwrap();
+        assert_eq!(encoding, encoding_rs::UTF_16BE);
+        assert_eq!(decode(vec![0, b'A', 0, b'B'], Some(encoding)), "AB");
+        assert_eq!(
+            decode(vec![0xff, 0xfe, b'A', 0, b'B', 0], Some(encoding)),
+            "AB"
+        );
     }
 
     /// 建一个指向 `target` 的目录符号链接。Windows 上先试真符号链接（要开发者模式或

@@ -110,8 +110,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   metadata is not consulted until the Maven fetch fallback runs. Duplicate classes on the class
   path use the first jar's copy for stubs and subtype tables, and Spring configuration files
   resolve types globally. Source files that are not open in the editor are decoded with their
-  module's source encoding, except that a file which is valid UTF-8 is always read as UTF-8 (many
-  projects declare GBK but contain only ASCII or UTF-8); modules without a recognized encoding,
+  module's source encoding. Explicit UTF-16 is honored even when its bytes are valid UTF-8; for
+  other encodings, valid UTF-8 is still preferred (many projects declare GBK but contain only
+  ASCII or UTF-8). Modules without a recognized encoding,
   Spring configuration files, `lombok.config` and `.editorconfig` are read as UTF-8 (invalid bytes
   become U+FFFD). The server never writes workspace files itself, so edits to closed files are
   saved by the editor in the encoding it uses for them.
