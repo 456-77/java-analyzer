@@ -1,7 +1,7 @@
 //! 声明上 javac 在语法分析或进入类时就拒绝、分析器的语法树照样接受的写法：重复的修饰符、没有返回
 //! 类型的方法（名字和所在类型不同的“构造器”）、方法和记录头参数表末尾多余的逗号、不在最后的变长
-//! 参数、接收者参数的类型或名字和所在的类不一致，以及类里既没有方法体也不是 abstract / native
-//! 的方法、有方法体的 native 方法。
+//! 参数、方法和构造器里重名的形参、接收者参数的类型或名字和所在的类不一致，以及类里既没有方法体
+//! 也不是 abstract / native 的方法、有方法体的 native 方法。
 
 use base_db::Db;
 use hir::{class_header, outer_class, ClassId};
@@ -67,6 +67,31 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                     );
                 }
                 let params: Vec<_> = node.children().filter_map(ast::Param::cast).collect();
+                // 方法和构造器的形参不能重名（javac: variable a is already defined in method m），
+                // 没有方法体的方法也一样；记录头的重复组件由类型检查报，接收者参数和 `_` 不算
+                if node
+                    .parent()
+                    .is_some_and(|p| p.kind() != SyntaxKind::RECORD_DECL)
+                {
+                    let mut seen = FxHashSet::default();
+                    let names = params
+                        .iter()
+                        .filter(|p| !ast::support::has_token(p.syntax(), SyntaxKind::THIS_KW))
+                        .filter_map(|p| p.name());
+                    for name in names {
+                        let text = name.text();
+                        if text != "_" && !seen.insert(text.clone()) {
+                            push(
+                                name.syntax().text_range(),
+                                DiagnosticCode::DuplicateVariable,
+                                base_db::tr!(
+                                    "变量 `{text}` 已经在这个方法里定义过",
+                                    "Variable `{text}` is already defined in this method"
+                                ),
+                            );
+                        }
+                    }
+                }
                 let Some((_, init)) = params.split_last() else {
                     continue;
                 };

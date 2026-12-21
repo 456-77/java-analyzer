@@ -15201,6 +15201,51 @@ class Main {
         );
     }
 
+    /// 方法和构造器的形参不能重名，没有方法体的抽象方法和接口方法也一样（javac: variable a is
+    /// already defined in method m）；接收者参数、记录头、不同方法之间的同名不算。
+    #[test]
+    fn duplicate_method_parameters() {
+        let duplicates = |text: &str| -> Vec<String> {
+            check(text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+                .map(|(_, text)| text)
+                .collect()
+        };
+        assert_eq!(
+            duplicates("class Main { void f(int a, String a) {} }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("class Main { Main(int a, int b, long a) {} }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("interface Main { void f(int a, int a); }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("abstract class Main { abstract void f(int a, int... a); }"),
+            ["a"]
+        );
+        assert_eq!(
+            duplicates("class Main { void f(int a, int a, int a) {} }"),
+            ["a", "a"]
+        );
+        assert!(duplicates(
+            "class Outer { class Inner { Inner(Outer Outer.this, int Outer) {} } }"
+        )
+        .is_empty());
+        assert!(duplicates(
+            "class Main { void f(int a) {} void g(int a, int b) { class L { void h(int a, int b) {} } } }"
+        )
+        .is_empty());
+        assert!(duplicates(
+            "record Main(int a, int b) { Main(int a, int b) { this.a = a; this.b = b; } }"
+        )
+        .is_empty());
+    }
+
     /// 模式变量就是局部变量（JLS §6.3、§14.30）：不能遮蔽已有的局部变量，它的作用域里
     /// 也不能再声明同名局部变量；字段、不同 case 分支、不同方法里的同名不算。
     #[test]
