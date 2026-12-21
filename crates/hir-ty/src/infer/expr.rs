@@ -3862,8 +3862,14 @@ impl InferCtx<'_> {
                 _ => None,
             };
             if let Some((produced_ty, mut target)) = produced {
-                // 函数体的结果类型反过来约束方法的类型参数（`map(x -> x.length())` 推出 R）
-                if !matches!(produced_ty, Ty::Void | Ty::Unknown) {
+                // 函数体的结果类型反过来约束方法的类型参数（`map(x -> x.length())` 推出 R）。
+                // 结果类型里还有本次调用没推出来的类型参数时（`toMap(.., (a, b) -> a, ..)` 的
+                // lambda 形参是还没定的 `U`，结果也是 `U`）不提供信息：拿它绑定会把 `U` 定成
+                // 它自己，挡住后面实参给出的真正类型
+                let unresolved = produced_ty.mentions_params_where(&|p| {
+                    call.inference.owners.contains(&p.owner) && !call.inference.bindings.contains(p)
+                });
+                if !matches!(produced_ty, Ty::Void | Ty::Unknown) && !unresolved {
                     if let Some(param) = lower_bounded {
                         call.inference
                             .add_lower_bound(db, self.platform, param, &produced_ty);
@@ -3886,7 +3892,10 @@ impl InferCtx<'_> {
         // （`mapping(Person::getName, Collectors.toSet())` 里的 `toSet()` 要等 `U` 推出来）
         if functional_args {
             self.retarget_args(&mut call, &arg_exprs, &mut arg_tys, expected);
-            // 构造器引用的类型实参可能要等上面的实参定下来（`groupingBy(f, TreeMap::new, toList())`）
+            // 构造器引用的类型实参可能要等上面的实参定下来（`groupingBy(f, TreeMap::new, toList())`），
+            // 或者要等目标类型定下来（`collect(toCollection(ArrayList::new))` 里 `toCollection`
+            // 的 `T` 只能由 `collect` 给的目标类型推出，`C extends Collection<T>` 才知道是
+            // `ArrayList<T>` 的哪个参数化）
             for (idx, arg) in arg_exprs.iter().enumerate() {
                 let ast::Expr::MethodRef(method_ref) = arg else {
                     continue;
@@ -3905,8 +3914,9 @@ impl InferCtx<'_> {
                 let Some(class) = class else {
                     continue;
                 };
+                let targeted = self.with_target_bindings(&call, expected);
                 let produced =
-                    self.parameterize_constructor_ref(&call, idx, Ty::class(class), method_ref);
+                    self.parameterize_constructor_ref(&targeted, idx, Ty::class(class), method_ref);
                 if produced.type_args().is_empty() || produced.contains_unknown() {
                     continue;
                 }
@@ -4653,6 +4663,24 @@ impl InferCtx<'_> {
         exact.then_some(receiver)
     }
 
+    /// `call` 的副本，返回类型按期望类型确定了只能由目标推出的类型参数（和之后
+    /// [`Call::return_ty`] 的做法相同）。只拿来推构造器引用的类型实参，不改动 `call` 本身。
+    #[inline(never)]
+    fn with_target_bindings(&self, call: &Call, expected: Option<&Ty>) -> Call {
+        let mut targeted = call.clone();
+        if let Some(expected) = expected {
+            let ret = call
+                .sig
+                .ret
+                .subst(&call.receiver_subst)
+                .subst(&call.inference.bindings);
+            targeted
+                .inference
+                .unify_with_expected(self.db, self.platform, &ret, expected);
+        }
+        targeted
+    }
+
     /// 泛型类的构造器引用（`TreeMap::new`）没写类型实参：按函数类型的返回类型（或者它是待推断的
     /// 类型参数时按它的上界）推出被构造类的类型实参，像菱形一样。
     fn parameterize_constructor_ref(
@@ -4699,6 +4727,13 @@ impl InferCtx<'_> {
             }
             other => Some(other.clone()),
         };
+        // 想要的类型还依赖本次调用没推出来的类型参数（`C extends Collection<T>` 里的 `T`）：
+        // 对应的类型实参先留作未知，等目标类型或别的实参定下来再改写，不定成原始类型
+        let pending = wanted.as_ref().is_some_and(|wanted| {
+            wanted.mentions_params_where(&|p| {
+                call.inference.owners.contains(&p.owner) && !call.inference.bindings.contains(p)
+            })
+        });
         let class_owner = GenericOwner::Class(*class);
         let generic = this_ty(db, *class);
         let mut inference = crate::method_resolution::Inference::new(vec![class_owner]);
@@ -4724,10 +4759,15 @@ impl InferCtx<'_> {
             }
         }
         // 推不出来的类型实参留作未知（之后还可以改写），一个都推不出来时保持原样
-        let res = generic
+        let mut res = generic
             .subst(&inference.bindings)
             .erase_params_of(class_owner);
-        if mentions_type_param(&res) || res.type_args().iter().all(Ty::is_unknown) {
+        if pending {
+            for owner in &call.inference.owners {
+                res = res.erase_params_of(*owner);
+            }
+        }
+        if mentions_type_param(&res) || (!pending && res.type_args().iter().all(Ty::is_unknown)) {
             return produced;
         }
         res

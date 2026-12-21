@@ -13297,6 +13297,57 @@ class Main {{
         assert_eq!(mismatches.len(), 1, "{diags:?}");
     }
 
+    /// #757：`toMap(k, identity(), (a, b) -> a, LinkedHashMap::new)` 里合并函数的 lambda 形参
+    /// 是还没推出来的 `U`，它的结果也只是 `U`，不能拿来把 `U` 定成它自己；`U` 要由
+    /// `identity()` 推出来，构造器引用才能参数化成 `HashMap<String, User>`。
+    /// `toCollection(ArrayList::new)` 的 `T` 只能由外层 `collect` 的目标类型给出，构造器引用
+    /// 要等它定下来，不能先定成原始类型。
+    #[test]
+    fn constructor_ref_collectors_wait_for_pending_type_arguments() {
+        let diags = check(&format!(
+            r#"
+{INFERENCE_STUBS}
+interface BinaryOperator<T> {{ T apply(T a, T b); }}
+class Colls {{
+    static <T, C extends Collection<T>> Collector<T, ?, C> toCollection(Supplier<C> factory) {{ return null; }}
+    static <T, K, U, M extends Map<K, U>> Collector<T, ?, M> toMap(
+            Function<? super T, ? extends K> keyMapper,
+            Function<? super T, ? extends U> valueMapper,
+            BinaryOperator<U> merge,
+            Supplier<M> mapFactory) {{ return null; }}
+}}
+class Fns {{ static <T> Function<T, T> identity() {{ return null; }} }}
+class User {{ String getName() {{ return ""; }} }}
+class Main {{
+    void m(Flow<User> flow) {{
+        User a = flow.collect(Colls.toCollection(ArrayList::new)).get(0);
+        User b = flow.collect(Colls.toMap(User::getName, Fns.identity(), (x, y) -> x, HashMap::new)).get("");
+        User c = flow.collect(Colls.toMap(User::getName, u -> u, (x, y) -> y, HashMap::new)).get("");
+        HashMap<String, User> d = flow.collect(Colls.toMap(User::getName, Fns.identity(), (x, y) -> x, HashMap::new));
+        String bad1 = flow.collect(Colls.toCollection(ArrayList::new)).get(0);
+        String bad2 = flow.collect(Colls.toMap(User::getName, Fns.identity(), (x, y) -> x, HashMap::new)).get("");
+        HashMap<String, String> bad3 = flow.collect(Colls.toMap(User::getName, Fns.identity(), (x, y) -> x, HashMap::new));
+        System.out.println("" + a + b + c + d + bad1 + bad2 + bad3);
+    }}
+}}
+"#
+        ));
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "flow.collect(Colls.toCollection(ArrayList::new)).get(0)",
+                "flow.collect(Colls.toMap(User::getName, Fns.identity(), (x, y) -> x, HashMap::new)).get(\"\")",
+                "flow.collect(Colls.toMap(User::getName, Fns.identity(), (x, y) -> x, HashMap::new))",
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// A parameter type `Cmp<? super T>` accepts `Cmp<? super Integer>`: the argument only
     /// bounds `T` from above, and that bound is resolved at the end of the call. While
     /// applicability was decided the parameter was still `Cmp<? super T>`, so the fixed-arity
