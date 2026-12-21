@@ -72,6 +72,74 @@ fn matches_char(q: char, c: char) -> bool {
 /// 匹配 `NullPointerException`、`List` 匹配 `ArrayList`。不接受零散的子序列：
 /// `sout` 不匹配 `ClassNotFoundException`，`equ` 不匹配 `requireNonNull`。
 pub fn matches_prefix(prefix: &str, candidate: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if prefix.is_ascii() && candidate.len() <= 64 && candidate.is_ascii() {
+        return matches_ascii_prefix(prefix.as_bytes(), candidate.as_bytes());
+    }
+    matches_prefix_unicode(prefix, candidate)
+}
+
+fn matches_ascii_prefix(prefix: &[u8], candidate: &[u8]) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if prefix.len() > candidate.len() {
+        return false;
+    }
+    let same = |q: u8, c: u8| c == q || c.to_ascii_lowercase() == q;
+    if prefix.iter().zip(candidate).all(|(&q, &c)| same(q, c)) {
+        return true;
+    }
+
+    // Positions represent the character just matched, not the position
+    // after it. Starting a new segment is allowed at any word start after
+    // the earliest previous match; continuing a segment uses the next bit.
+    let mut starts = 1u64;
+    for (i, pair) in candidate.windows(2).enumerate() {
+        let [prev, c] = [pair[0], pair[1]];
+        if matches!(prev, b'_' | b'$' | b'.' | b'/')
+            || (c.is_ascii_uppercase() && !prev.is_ascii_uppercase())
+            || (c.is_ascii_digit() != prev.is_ascii_digit())
+        {
+            starts |= 1u64 << (i + 1);
+        }
+    }
+    let valid = if candidate.len() == 64 {
+        u64::MAX
+    } else {
+        (1u64 << candidate.len()) - 1
+    };
+    let mut allowed = starts;
+    for (i, &q) in prefix.iter().enumerate() {
+        let mut positions = allowed;
+        let mut matched = 0u64;
+        while positions != 0 {
+            let pos = positions.trailing_zeros() as usize;
+            positions &= positions - 1;
+            if same(q, candidate[pos]) {
+                matched |= 1u64 << pos;
+            }
+        }
+        if matched == 0 {
+            return false;
+        }
+        if i + 1 == prefix.len() {
+            return true;
+        }
+        let next = matched << 1;
+        // No longer candidate character follows the final position.
+        if next == 0 {
+            return false;
+        }
+        // Mask the next positions so they cannot index past the end.
+        allowed = (next & valid) | (starts & (u64::MAX << next.trailing_zeros()));
+    }
+    false
+}
+
+fn matches_prefix_unicode(prefix: &str, candidate: &str) -> bool {
     // 绝大多数候选是整段前缀匹配或第一个字符就对不上：不用分配
     let mut rest = candidate.chars();
     if prefix
@@ -190,6 +258,41 @@ mod tests {
             assert!(
                 !matches_prefix(query, candidate),
                 "{query} should not match {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_prefix_bitset_matches_character_dp() {
+        let alphabet = b"abAB19_$./";
+        let mut rng = 0x1234_5678_89ab_cdefu64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..20_000 {
+            let candidate_len = (next() % 68) as usize;
+            let query_len = (next() % 18) as usize;
+            let candidate: String = (0..candidate_len)
+                .map(|_| alphabet[next() as usize % alphabet.len()] as char)
+                .collect();
+            let query: String = (0..query_len)
+                .map(|_| alphabet[next() as usize % alphabet.len()] as char)
+                .collect();
+            assert_eq!(
+                matches_prefix(&query, &candidate),
+                matches_prefix_unicode(&query, &candidate),
+                "{query:?} {candidate:?}"
+            );
+        }
+        let candidate = format!("{}Z", "a".repeat(63));
+        for query in ["Z", "Za", "aZ", "aZZ", "", "A"] {
+            assert_eq!(
+                matches_prefix(query, &candidate),
+                matches_prefix_unicode(query, &candidate),
+                "{query}"
             );
         }
     }

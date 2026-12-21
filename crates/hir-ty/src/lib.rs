@@ -20,8 +20,9 @@ pub use crate::{
         type_param_bounds, FieldSig, MethodSig,
     },
     members::{
-        all_fields, all_methods, constructors, functional_method, is_accessible, is_accessible_via,
-        is_constructor_accessible, lookup_field, lookup_methods, FieldCandidate, MethodCandidate,
+        all_fields, all_fields_matching, all_methods, all_methods_matching, constructors,
+        functional_method, is_accessible, is_accessible_via, is_constructor_accessible,
+        lookup_field, lookup_methods, FieldCandidate, MethodCandidate,
     },
     method_resolution::{resolve_call, Arg, Call, Inference},
     subtype::{

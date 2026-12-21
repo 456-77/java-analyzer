@@ -90,6 +90,72 @@ class Main {
 }
 
 #[test]
+fn filtered_members_match_the_full_enumeration() {
+    // Generic substitution, overrides, overloads, hidden fields and interface
+    // inheritance must survive name prefiltering in the same original order.
+    let fx = fixture(
+        r#"
+interface Source<T> {
+    T getValue();
+    static int getStatic() { return 1; }
+}
+class Parent<T> {
+    T getField;
+    public T getValue() { return getField; }
+    public T getValue(int i) { return getField; }
+    public void unrelated() {}
+}
+class Child extends Parent<String> implements Source<String> {
+    String getField;
+    public String getValue() { return getField; }
+    public int getCount() { return 0; }
+    public void extra() {}
+    void test() { this.get$0 }
+}
+"#,
+    );
+    let db = &fx.db;
+    let child = hir::lookup_class(db, "Child").unwrap();
+    let ty = hir::this_ty(db, child);
+    let full_methods = hir::all_methods(db, &ty);
+    let full_fields = hir::all_fields(db, &ty);
+    for prefix in ["g", "getV", "gV", "getF", "getS", "notPresent", ""] {
+        let keep = |name: &str| ide_db::fuzzy::matches_prefix(prefix, name);
+        let expected_methods: Vec<_> = full_methods
+            .iter()
+            .filter(|m| {
+                keep(&hir::class_data(db, m.id.class).unwrap().methods[m.id.idx as usize].name)
+            })
+            .cloned()
+            .collect();
+        let expected_fields: Vec<_> = full_fields
+            .iter()
+            .filter(|f| {
+                keep(&hir::class_data(db, f.id.class).unwrap().fields[f.id.idx as usize].name)
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            hir::all_methods_matching(db, &ty, keep),
+            expected_methods,
+            "{prefix}"
+        );
+        assert_eq!(
+            hir::all_fields_matching(db, &ty, keep),
+            expected_fields,
+            "{prefix}"
+        );
+    }
+    let (file, _, offset) = fx.position();
+    let items = completions(db, file, offset, &CompletionConfig::default()).items;
+    let values: Vec<_> = items.iter().filter(|i| i.label == "getValue").collect();
+    assert_eq!(values.len(), 2, "{:?}", labels(&items));
+    assert!(values.iter().all(|i| i.detail.as_deref() == Some("String")));
+    assert!(labels(&items).contains(&"getField"));
+    assert!(!labels(&items).contains(&"getStatic"));
+}
+
+#[test]
 fn members_of_local_variable() {
     let items = complete(
         r#"

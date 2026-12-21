@@ -1,10 +1,10 @@
 //! 各种位置上的候选来源：成员访问、表达式、类型、import。
 
 use hir::{
-    all_fields, all_methods, class_data, is_accessible, is_accessible_via, item_tree, lookup_field,
-    lookup_methods, member_type, package_classes, package_exists, resolve_qualified_class,
-    resolve_type_path, subpackages, this_ty, ClassId, Definition, FieldCandidate, LocalData,
-    LocalKind, MethodCandidate, Modifiers, Ty, TypeNs,
+    all_fields, all_fields_matching, all_methods, all_methods_matching, class_data, is_accessible,
+    is_accessible_via, item_tree, lookup_field, lookup_methods, member_type, package_classes,
+    package_exists, resolve_qualified_class, resolve_type_path, subpackages, this_ty, ClassId,
+    Definition, FieldCandidate, LocalData, LocalKind, MethodCandidate, Modifiers, Ty, TypeNs,
 };
 use ide_db::{
     imports::{import_action, importable_name, insert_import, insert_static_import, ImportAction},
@@ -55,6 +55,22 @@ enum MemberFilter {
     Unqualified { static_only: bool },
 }
 
+fn matching_fields(ctx: &CompletionContext<'_>, ty: &Ty) -> Vec<FieldCandidate> {
+    if ctx.prefix.is_empty() {
+        all_fields(ctx.db, ty)
+    } else {
+        all_fields_matching(ctx.db, ty, |name| Completions::matches(ctx, name))
+    }
+}
+
+fn matching_methods(ctx: &CompletionContext<'_>, ty: &Ty) -> Vec<MethodCandidate> {
+    if ctx.prefix.is_empty() {
+        all_methods(ctx.db, ty)
+    } else {
+        all_methods_matching(ctx.db, ty, |name| Completions::matches(ctx, name))
+    }
+}
+
 fn members_of(
     acc: &mut Completions,
     ctx: &CompletionContext<'_>,
@@ -86,14 +102,14 @@ fn members_of(
         MemberFilter::Unqualified { static_only } => is_static || !static_only,
     };
     if !methods_only {
-        for field in all_fields(db, ty) {
+        for field in matching_fields(ctx, ty) {
             let flags = field_flags(ctx, &field);
             if keep(flags.is_static()) && visible(flags, field.id.class) {
                 acc.add_field(ctx, &field, score_for(flags.is_static()));
             }
         }
     }
-    for method in all_methods(db, ty) {
+    for method in matching_methods(ctx, ty) {
         let flags = method_flags(ctx, &method);
         if keep(flags.is_static()) && visible(flags, method.id.class) {
             acc.add_method(ctx, &method, score_for(flags.is_static()), name_only);
@@ -482,13 +498,13 @@ fn static_imports(acc: &mut Completions, ctx: &CompletionContext<'_>) {
         if import.is_on_demand {
             if let Some(class) = resolve_qualified(ctx, &import.segments) {
                 let ty = Ty::class(class);
-                for field in all_fields(db, &ty) {
+                for field in matching_fields(ctx, &ty) {
                     let flags = field_flags(ctx, &field);
                     if flags.is_static() && visible(ctx, flags, field.id.class) {
                         acc.add_field(ctx, &field, score::STATIC_IMPORT);
                     }
                 }
-                for method in all_methods(db, &ty) {
+                for method in matching_methods(ctx, &ty) {
                     let flags = method_flags(ctx, &method);
                     if flags.is_static() && visible(ctx, flags, method.id.class) {
                         acc.add_method(ctx, &method, score::STATIC_IMPORT, false);
@@ -1074,7 +1090,7 @@ pub(crate) fn enum_case_constants(
     if !class_data(db, class).is_some_and(|d| d.kind == hir::ClassKind::Enum) {
         return false;
     }
-    for field in all_fields(db, &Ty::class(class)) {
+    for field in matching_fields(ctx, &Ty::class(class)) {
         let is_constant = class_data(db, field.id.class)
             .and_then(|d| {
                 d.fields
