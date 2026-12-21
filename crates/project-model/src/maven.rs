@@ -1210,6 +1210,59 @@ fn snapshot_base_version(version: &str) -> Option<String> {
 }
 
 impl Resolver {
+    /// Build the reactor index from the effective coordinates, not just the
+    /// raw XML. Maven 3 accepts property expressions in groupId/artifactId
+    /// (with warnings); the effective group can also use inherited properties.
+    /// Keep the ordinary literal-coordinate path cheap for large reactors.
+    fn index_reactor(&mut self, poms: &[PathBuf]) {
+        let mut coordinates = Vec::new();
+        for pom in poms {
+            if let Some(raw) = read_raw_pom(pom) {
+                let coord = Coord {
+                    group: raw
+                        .group
+                        .or_else(|| raw.parent.map(|p| p.group))
+                        .unwrap_or_default(),
+                    artifact: raw.artifact,
+                };
+                self.reactor.insert(coord.clone(), pom.clone());
+                coordinates.push((coord, pom.clone()));
+            }
+        }
+        let needs_interpolation =
+            |coord: &Coord| coord.group.contains("${") || coord.artifact.contains("${");
+        if !coordinates
+            .iter()
+            .any(|(coord, _)| needs_interpolation(coord))
+        {
+            return;
+        }
+
+        // Effective POMs reuse the normal parent/property/profile machinery.
+        // This preliminary read is only for identities, as BOM imports and
+        // dependencies may still be resolved against the provisional index.
+        for (coord, pom) in &mut coordinates {
+            if !needs_interpolation(coord) {
+                continue;
+            }
+            if let Some(effective) = self.effective(pom, 0) {
+                *coord = Coord {
+                    group: effective.group.clone(),
+                    artifact: effective.artifact.clone(),
+                };
+            }
+        }
+        // Preserve the original reactor ordering and duplicate-coordinate
+        // policy; discard all model/relocation/missing-artifact state from
+        // the provisional read before performing real dependency resolution.
+        self.reactor = coordinates.into_iter().collect();
+        self.cache.clear();
+        self.relocations.clear();
+        self.messages.clear();
+        self.missing.clear();
+        self.missing_hits = 0;
+    }
+
     /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本，候选只看本地仓库里的
     /// 版本目录（不读 `maven-metadata*.xml`）：优先取目录里有依赖要用的文件 `{artifact}-{v}{suffix}`
     /// （见 `artifact_suffix`）的最高版本，避免离线或远程仓库不可达时因别的工程留下的纯 pom 目录顶掉已有构件；
@@ -1575,6 +1628,7 @@ impl Resolver {
         }
         eff.version = interpolate(&eff.version, &eff.properties);
         eff.group = interpolate(&eff.group, &eff.properties);
+        eff.artifact = interpolate(&eff.artifact, &eff.properties);
         for prefix in ["project", "pom"] {
             eff.properties
                 .insert(format!("{prefix}.groupId"), eff.group.clone());
@@ -2770,21 +2824,7 @@ fn import_once(
         missing_hits: 0,
         relocations: FxHashMap::default(),
     };
-    for pom in poms {
-        if let Some(raw) = read_raw_pom(pom) {
-            let group = raw
-                .group
-                .or_else(|| raw.parent.map(|p| p.group))
-                .unwrap_or_default();
-            resolver.reactor.insert(
-                Coord {
-                    group,
-                    artifact: raw.artifact,
-                },
-                pom.clone(),
-            );
-        }
-    }
+    resolver.index_reactor(poms);
 
     let module_index: FxHashMap<&Path, ModuleId> = poms
         .iter()
@@ -4889,6 +4929,61 @@ mod tests {
             "{:?}",
             import.messages
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #736: Maven accepts interpolated reactor coordinates (with model warnings).
+    // These must match dependency declarations, not be mistaken for repository jars.
+    #[test]
+    fn interpolated_reactor_coordinates_resolve_managed_dependencies() {
+        let dir = temp_dir("reactor-interpolated-coordinates");
+        let repo = dir.join("repo");
+        write(
+            &dir.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>
+             <packaging>pom</packaging><properties><module.group>fixture</module.group>
+             <module.artifact>api</module.artifact></properties>
+             <modules><module>api</module><module>bom</module><module>app</module></modules></project>",
+        );
+        write(
+            &dir.join("api/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent>
+             <groupId>${module.group}</groupId><artifactId>${module.artifact}</artifactId></project>",
+        );
+        write(
+            &dir.join("bom/pom.xml"),
+            "<project><groupId>${bom.group}</groupId><artifactId>bom</artifactId><version>1</version>
+             <packaging>pom</packaging><properties><bom.group>fixture</bom.group></properties>
+             <dependencyManagement><dependencies><dependency><groupId>fixture</groupId>
+             <artifactId>api</artifactId><version>1</version><scope>provided</scope></dependency>
+             </dependencies></dependencyManagement></project>",
+        );
+        write(
+            &dir.join("app/pom.xml"),
+            "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>
+             <dependencyManagement><dependencies><dependency><groupId>fixture</groupId>
+             <artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope>
+             </dependency></dependencies></dependencyManagement><dependencies><dependency>
+             <groupId>fixture</groupId><artifactId>api</artifactId></dependency></dependencies></project>",
+        );
+        // A stale installed artifact must not hide the sources of a reactor module.
+        write(
+            &repo.join("fixture/api/1/api-1.pom"),
+            &pom("fixture", "api", ""),
+        );
+        write(&repo.join("fixture/api/1/api-1.jar"), "");
+        let mut poms = Vec::new();
+        collect_reactor(&dir.join("pom.xml"), &mut poms);
+        let (import, missing) = import_once(&poms, &repo, None);
+        assert!(missing.is_empty(), "{:?}", import.messages);
+        assert!(import.libraries.is_empty(), "{:?}", import.messages);
+        let module = |name: &str| import.modules.iter().position(|m| m.name == name).unwrap();
+        let api = ModuleId(module("api") as u32);
+        assert!(import.modules[module("app")]
+            .dependencies
+            .iter()
+            .any(|d| d.target == DependencyTarget::Module(api) && d.scope == Scope::Provided));
+        assert!(import.messages.is_empty(), "{:?}", import.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

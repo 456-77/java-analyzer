@@ -715,6 +715,91 @@ fn maven_project_layout_is_recognized() {
     client.shutdown();
 }
 
+/// #736: a full reactor must link dependencies using the evaluated Maven
+/// coordinates, including a BOM and a sibling module with property expressions.
+#[test]
+fn large_maven_reactor_resolves_interpolated_sibling_imports() {
+    let group = "ja.reactor.coordinates";
+    let mut modules = String::from("<module>bom</module><module>api</module>");
+    let mut files = Vec::<(String, String)>::new();
+    let api = "package api; public class Token { public static int value() { return 42; } }";
+    let main =
+        "package app; import api.Token; class Main { int value() { return Token.value(); } }";
+    for i in 0..444 {
+        let module = format!("app-{i:03}");
+        modules.push_str(&format!("<module>{module}</module>"));
+        files.push((format!("{module}/pom.xml"), format!(
+            "<project><groupId>{group}</groupId><artifactId>{module}</artifactId><version>1</version>
+             <dependencyManagement><dependencies><dependency><groupId>{group}</groupId>
+             <artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope>
+             </dependency></dependencies></dependencyManagement><dependencies><dependency>
+             <groupId>{group}</groupId><artifactId>api</artifactId></dependency></dependencies></project>"
+        )));
+        if i == 0 || i == 443 {
+            files.push((format!("{module}/src/main/java/app/Main.java"), main.into()));
+        }
+    }
+    files.extend([
+        ("pom.xml".into(), format!(
+            "<project><groupId>{group}</groupId><artifactId>root</artifactId><version>1</version>
+             <packaging>pom</packaging><modules>{modules}</modules></project>")),
+        ("bom/pom.xml".into(), format!(
+            "<project><groupId>${{module.group}}</groupId><artifactId>bom</artifactId><version>1</version>
+             <packaging>pom</packaging><properties><module.group>{group}</module.group></properties>
+             <dependencyManagement><dependencies><dependency><groupId>{group}</groupId>
+             <artifactId>api</artifactId><version>1</version></dependency></dependencies>
+             </dependencyManagement></project>")),
+        ("api/pom.xml".into(), format!(
+            "<project><groupId>${{module.group}}</groupId><artifactId>${{module.artifact}}</artifactId>
+             <version>1</version><properties><module.group>{group}</module.group>
+             <module.artifact>api</module.artifact></properties></project>")),
+        ("api/src/main/java/api/Token.java".into(), api.into()),
+    ]);
+    let files: Vec<_> = files
+        .iter()
+        .map(|(p, text)| (p.as_str(), text.as_str()))
+        .collect();
+    let project = TempProject::new(&files);
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "textDocument": { "diagnostic": {} } }),
+        json!({ "maven": { "useCli": false } }),
+    );
+    let expected = project.url("api/src/main/java/api/Token.java");
+    for relative in [
+        "app-000/src/main/java/app/Main.java",
+        "app-443/src/main/java/app/Main.java",
+    ] {
+        let uri = project.url(relative);
+        client.open(&uri, main);
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position_of(main, "Token.value", 0, 1),
+        });
+        let mut definition = Value::Null;
+        for () in polling() {
+            definition = client.request_raw("textDocument/definition", params.clone());
+            if definition[0]["uri"] == json!(expected) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(definition[0]["uri"], json!(expected), "{definition}");
+        assert_eq!(
+            definition[0]["range"]["start"],
+            position_of(api, "Token", 0, 0),
+            "{definition}"
+        );
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+        let diagnostics = report["items"].as_array().unwrap();
+        assert!(!diagnostics.iter().any(|d| d["severity"] == 1), "{report}");
+    }
+    client.shutdown();
+}
+
 /// 工作区根目录的 POM 只聚合了一部分子目录：旁边没列进 reactor 的独立 Maven 工程也要导入，
 /// 否则那个工程里的类跳不过去（根 POM 旁边摆着几个独立工程的历史仓库里很常见）。
 #[test]
