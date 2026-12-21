@@ -90,10 +90,12 @@ regardless of its version.
    `<toolchains><jdk><version>` (the lower bound of a range such as `[1.8,9)`), if set.
    Otherwise use the highest language level among all modules, including test sources.
    A workspace shares one JDK.
-2. Use `JAVA_HOME` immediately if it has the exact requested version. Otherwise look in
-   `JAVA_HOME` and the locations below for the lowest version at or above the requested
-   one. Among installations of that version, prefer a full JDK over a JRE.
-3. If no version was requested or all detected versions are too old, use `JAVA_HOME`
+2. The default JDK is a valid `JAVA_HOME`, or the JDK of the first `java` on `PATH` when
+   there is no valid `JAVA_HOME`. Use it immediately if it has the exact requested
+   version. Otherwise look at the default JDK, the JDK on `PATH`, and the locations below
+   for the lowest version at or above the requested one. Among installations of that version, prefer a
+   full JDK over a JRE.
+3. If no version was requested or all detected versions are too old, use the default JDK
    if available, or the highest detected version otherwise.
 
 | Platform | Locations |

@@ -562,7 +562,7 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
         .as_ref()
         .map(|j| j.home.clone())
         .or_else(|| options.jdk_home.clone());
-    // 导入时先用默认的 JDK（显式配置 → `JAVA_HOME` → 最高版本）：Maven 按运行它的 JDK
+    // 导入时先用默认的 JDK（显式配置 → `JAVA_HOME` 或 `PATH` → 最高版本）：Maven 按运行它的 JDK
     // 激活 `<activation><jdk>`，而运行 Maven 的通常就是 `JAVA_HOME`
     let jdk = discover_jdk(jdk_home.as_deref());
     let configured = jdk_home

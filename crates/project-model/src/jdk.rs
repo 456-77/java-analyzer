@@ -89,7 +89,7 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// 按优先级查找 JDK：显式配置 → `JAVA_HOME` → 系统里装的最高版本。
+/// 按优先级查找 JDK：显式配置 → `JAVA_HOME` 或 `PATH` 上的 JDK → 系统里装的最高版本。
 pub fn discover_jdk(configured: Option<&Path>) -> Option<JdkInfo> {
     select_jdk(configured, None)
 }
@@ -97,9 +97,9 @@ pub fn discover_jdk(configured: Option<&Path>) -> Option<JdkInfo> {
 /// 按优先级查找 JDK，`wanted` 是工程要求的版本（语言级别或 Maven toolchain 里写的版本）：
 ///
 /// 1. 显式配置的路径，有效就用它，不管版本；
-/// 2. 有 `wanted` 时，在 `JAVA_HOME` 和系统里装的 JDK 里取版本恰好等于它的，没有就取
-///    不低于它的最低版本；
-/// 3. 都不满足（或者没有 `wanted`）时：`JAVA_HOME` → 系统里装的最高版本。
+/// 2. 有 `wanted` 时，在默认 JDK、`PATH` 上的 JDK 和系统里装的 JDK 里取版本恰好等于它的，没有就取
+///    不低于它的最低版本；默认 JDK 取有效的 `JAVA_HOME`，否则取 `PATH` 上的 JDK。
+/// 3. 都不满足（或者没有 `wanted`）时：默认 JDK → 系统里装的最高版本。
 pub fn select_jdk(configured: Option<&Path>, wanted: Option<u32>) -> Option<JdkInfo> {
     if let Some(home) = configured {
         match inspect(home) {
@@ -108,17 +108,22 @@ pub fn select_jdk(configured: Option<&Path>, wanted: Option<u32>) -> Option<JdkI
         }
     }
     let java_home = std::env::var_os("JAVA_HOME").and_then(|home| inspect(Path::new(&home)));
-    // `JAVA_HOME` 就合适时不用再扫描系统里装的 JDK
-    if let Some(jdk) = &java_home {
-        if wanted.is_none() || wanted == Some(jdk.version) {
-            return java_home;
-        }
+    let matches_wanted = |jdk: &JdkInfo| wanted.is_none() || wanted == Some(jdk.version);
+    // JAVA_HOME 合适时不用查看 PATH 或扫描系统里装的 JDK。
+    if java_home.as_ref().is_some_and(matches_wanted) {
+        return java_home;
     }
-    let installed: Vec<JdkInfo> = candidate_homes()
-        .iter()
-        .filter_map(|home| inspect(home))
+    let path_jdk = path_java_home().and_then(|home| inspect(&home));
+    let default = java_home.or_else(|| path_jdk.clone());
+    if default.as_ref().is_some_and(matches_wanted) {
+        return default;
+    }
+    // JAVA_HOME 不是工程要求的版本时，PATH 上的 JDK 也是版本匹配的候选。
+    let installed = path_jdk
+        .into_iter()
+        .chain(candidate_homes().iter().filter_map(|home| inspect(home)))
         .collect();
-    let chosen = pick_jdk(java_home, installed, wanted);
+    let chosen = pick_jdk(default, installed, wanted);
     if let (Some(jdk), Some(wanted)) = (&chosen, wanted) {
         tracing::info!(
             "工程要求 Java {wanted}，选用 JDK {}: {}",
@@ -194,15 +199,15 @@ fn path_java_home() -> Option<PathBuf> {
 }
 
 /// 在找到的 JDK 里挑一个：有 `wanted` 时取不低于它的最低版本（恰好相等的自然排在最前），
-/// 版本相同时 `JAVA_HOME` 优先、完整的 JDK 优先于 JRE；没有合适的就回到 `JAVA_HOME` →
+/// 版本相同时默认 JDK 优先、完整的 JDK 优先于 JRE；没有合适的就回到默认 JDK →
 /// 最高版本。
 fn pick_jdk(
-    java_home: Option<JdkInfo>,
+    default: Option<JdkInfo>,
     installed: Vec<JdkInfo>,
     wanted: Option<u32>,
 ) -> Option<JdkInfo> {
     if let Some(wanted) = wanted {
-        let fitting = java_home
+        let fitting = default
             .iter()
             .chain(&installed)
             .filter(|jdk| jdk.version >= wanted)
@@ -211,7 +216,7 @@ fn pick_jdk(
             return Some(jdk.clone());
         }
     }
-    java_home.or_else(|| {
+    default.or_else(|| {
         installed
             .into_iter()
             .max_by_key(|jdk| (jdk.version, has_javac(&jdk.home)))
@@ -390,7 +395,15 @@ mod tests {
             std::fs::write(home.join("lib/modules"), b"").unwrap();
         }
         if javac {
-            std::fs::write(home.join("bin/javac"), b"").unwrap();
+            std::fs::write(
+                home.join(if cfg!(windows) {
+                    "bin/javac.exe"
+                } else {
+                    "bin/javac"
+                }),
+                b"",
+            )
+            .unwrap();
         }
         inspect(&home).unwrap()
     }
@@ -471,6 +484,64 @@ mod tests {
         assert_eq!(at_most(None, 17), Some(jdk11.home.clone()));
         assert_eq!(at_most(None, 25), Some(jdk21.home.clone()));
         assert_eq!(pick_at_most(None, 17, Vec::new), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Run in a child process: setting PATH/JAVA_HOME in the test process would race
+    // other tests that discover a JDK in parallel.
+    #[test]
+    fn discovers_path_only_jdk() {
+        const CHILD_HOME: &str = "JAVA_ANALYZER_TEST_PATH_JDK_HOME";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let home = PathBuf::from(home).canonicalize().unwrap();
+            let configured_home =
+                std::env::var_os("JAVA_HOME").and_then(|home| inspect(Path::new(&home)));
+            let chosen = select_jdk(None, None).unwrap();
+            if let Some(configured) = configured_home {
+                assert_eq!(chosen.home, configured.home);
+                assert_eq!(chosen.version, configured.version);
+                let explicit = select_jdk(Some(&configured.home), Some(8)).unwrap();
+                assert_eq!(explicit.home, configured.home);
+            } else {
+                assert_eq!(chosen.home, home);
+                assert_eq!(chosen.version, 8);
+            }
+            let requested = select_jdk(None, Some(8)).unwrap();
+            assert_eq!(requested.version, 8);
+            assert_eq!(requested.home, home);
+            return;
+        }
+
+        let root = temp_root("path-only");
+        let jdk8 = fake_jdk(&root, "jdk8", "1.8.0_502", true);
+        let jdk17 = fake_jdk(&root, "jdk17", "17.0.9", true);
+        std::fs::write(java_executable(&jdk8.home), b"").unwrap();
+        // A PATH-only JDK works with an absent or invalid JAVA_HOME and is also
+        // considered when a valid JAVA_HOME doesn't match the requested version.
+        for java_home in [None, Some(root.join("invalid-jdk")), Some(jdk17.home)] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "jdk::tests::discovers_path_only_jdk",
+                    "--nocapture",
+                ])
+                .env("PATH", jdk8.home.join("bin"))
+                .env(CHILD_HOME, &jdk8.home);
+            if let Some(home) = java_home {
+                command.env("JAVA_HOME", home);
+            } else {
+                command.env_remove("JAVA_HOME");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
