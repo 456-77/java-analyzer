@@ -28,6 +28,8 @@ pub(crate) struct Breakpoint {
     pub condition: Option<String>,
     pub hit_condition: Option<String>,
     pub log_message: Option<String>,
+    /// 只挂起命中的线程（DAP 扩展 `suspendPolicy: "thread"`），默认挂起全部线程
+    pub suspend_thread: bool,
     pub hits: u64,
     /// 已设置的 JDWP 断点请求
     pub requests: Vec<i32>,
@@ -45,6 +47,7 @@ impl Breakpoint {
             condition: None,
             hit_condition: None,
             log_message: None,
+            suspend_thread: false,
             hits: 0,
             requests: Vec::new(),
             actual_line: None,
@@ -438,9 +441,14 @@ fn install_class(vm: &Vm, source: &mut SourceBreakpoints, class: u64) -> Vec<usi
                 method,
                 index,
             };
+            let policy = if bp.suspend_thread {
+                suspend_policy::EVENT_THREAD
+            } else {
+                suspend_policy::ALL
+            };
             match vm.set_event(
                 event_kind::BREAKPOINT,
-                suspend_policy::ALL,
+                policy,
                 &[Modifier::LocationOnly(location)],
             ) {
                 Ok(request) => bp.requests.push(request),
@@ -478,6 +486,7 @@ impl Session {
                     breakpoint.condition = text("condition");
                     breakpoint.hit_condition = text("hitCondition");
                     breakpoint.log_message = text("logMessage");
+                    breakpoint.suspend_thread = text("suspendPolicy").as_deref() == Some("thread");
                     Some(breakpoint)
                 })
                 .collect(),

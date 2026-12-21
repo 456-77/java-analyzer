@@ -1219,7 +1219,11 @@ variable information.
 
 The adapter supports line, conditional, hit-count and exception breakpoints and logpoints.
 Breakpoints can wait for class loading or move to the next executable line. Hit conditions
-include `5`, `>= 5` and `% 5`. A logpoint interpolates expressions inside braces. The
+include `5`, `>= 5` and `% 5`. A logpoint interpolates expressions inside braces. A line
+breakpoint suspends every thread by default; with the extension field
+`"suspendPolicy": "thread"` it suspends only the thread that hit it (`allThreadsStopped:
+false`), other threads keep running, and stepping or continuing that thread leaves the rest
+alone. The
 adapter supports continue, step over, step in, step out and pause, with source for
 workspace files, files where breakpoints were set, and `-sources.jar` archives beside class
 path jars (`sourceReference` for archive entries). Stack frame names include the fully

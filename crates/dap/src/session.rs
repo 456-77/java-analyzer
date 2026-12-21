@@ -149,6 +149,8 @@ struct ActiveStep {
     rearmed: bool,
     /// `restartFrame` 弹出帧后重新进入方法的单步：停下时报 `restart`
     restart: bool,
+    /// 从单独挂起的线程发起：停下时也只挂起这个线程
+    alone: bool,
 }
 
 /// 用户发起单步的位置：栈深和栈顶帧的位置。
@@ -234,6 +236,8 @@ pub struct Session {
     next_handle: i64,
     /// 因为停下（事件或 pause）而挂起全部线程的次数；继续运行时要恢复同样多次
     suspends: u32,
+    /// 单独挂起的线程（`suspendPolicy: "thread"` 的断点或从这样的停下发起的单步停在这里）
+    thread_stops: Vec<u64>,
     /// 收到了 VMStart，目标 JVM 挂起着等 `configurationDone`
     vm_start_pending: bool,
     configured: bool,
@@ -288,6 +292,7 @@ impl Session {
             vars: HashMap::new(),
             next_handle: 0,
             suspends: 0,
+            thread_stops: Vec::new(),
             vm_start_pending: false,
             configured: false,
             last_stopped_thread: None,
@@ -334,9 +339,9 @@ impl Session {
         ))
     }
 
-    /// 程序停在断点、单步、异常或暂停处（全部线程挂起着）。
+    /// 程序停在断点、单步、异常或暂停处（全部线程或单独的线程挂起着）。
     pub(crate) fn is_stopped(&self) -> bool {
-        self.suspends > 0
+        self.suspends > 0 || !self.thread_stops.is_empty()
     }
 
     pub(crate) fn new_handle(&mut self) -> i64 {
@@ -383,7 +388,7 @@ impl Session {
             "setVariable" => self.set_variable(args),
             "evaluate" => self.evaluate(args),
             "completions" => self.completions(args),
-            "continue" => self.continue_(),
+            "continue" => self.continue_(args),
             "next" => self.step(args, StepDepth::Over),
             "stepIn" => self.step(args, StepDepth::Into),
             "stepOut" => self.step(args, StepDepth::Out),
@@ -803,6 +808,7 @@ impl Session {
         self.vm_start_pending = false;
         self.step_request = None;
         self.suspends = 0;
+        self.thread_stops.clear();
         self.abort_exception = None;
         self.pinned.clear();
         for source in self.breakpoints.values_mut() {
@@ -1059,10 +1065,13 @@ impl Session {
         }
 
         if let Some(stop) = stop {
+            let alone = set.suspend_policy == suspend_policy::EVENT_THREAD;
             if set.suspend_policy == suspend_policy::ALL {
                 self.suspends += 1;
+            } else if alone && !self.thread_stops.contains(&stop.thread) {
+                self.thread_stops.push(stop.thread);
             }
-            self.report_stop(stop);
+            self.report_stop(stop, !alone);
         } else if !hold && !stale {
             let result = match set.suspend_policy {
                 suspend_policy::ALL => vm.resume(),
@@ -1128,15 +1137,22 @@ impl Session {
         })
     }
 
-    fn report_stop(&mut self, stop: Stop) {
-        self.clear_step_request();
+    /// `all`：全部线程挂起着；否则只有 `stop.thread` 停下，别的线程进行中的单步留着。
+    fn report_stop(&mut self, stop: Stop, all: bool) {
+        if all
+            || self
+                .step_request
+                .is_some_and(|active| active.thread == stop.thread)
+        {
+            self.clear_step_request();
+        }
         self.invalidate_handles();
         self.last_stopped_thread = Some(stop.thread);
         let thread_id = self.threads.dap(stop.thread);
         let mut body = json!({
             "reason": stop.reason,
             "threadId": thread_id,
-            "allThreadsStopped": true,
+            "allThreadsStopped": all,
         });
         if let Some(description) = stop.description {
             body["description"] = json!(description);
@@ -1180,12 +1196,42 @@ impl Session {
         for object in self.pinned.drain(..) {
             let _ = vm.enable_collection(object);
         }
+        for thread in self.thread_stops.drain(..) {
+            let _ = vm.thread_resume(thread);
+        }
         let times = self.suspends.max(1);
         self.suspends = 0;
         for _ in 0..times {
             vm.resume()?;
         }
         Ok(())
+    }
+
+    /// 只恢复单独挂起的 `thread`，别的停下的线程留着。
+    fn resume_thread(&mut self, thread: u64) -> anyhow::Result<()> {
+        let vm = self.vm()?;
+        self.invalidate_handles();
+        self.thread_stops.retain(|t| *t != thread);
+        if self.thread_stops.is_empty() {
+            for object in self.pinned.drain(..) {
+                let _ = vm.enable_collection(object);
+            }
+        }
+        vm.thread_resume(thread)
+    }
+
+    /// 单步或重新开始帧后让 `thread` 运行：它是单独挂起的就只恢复它，否则恢复全部线程。
+    fn resume_for_step(&mut self, thread: u64) -> anyhow::Result<()> {
+        if self.alone(thread) {
+            self.resume_thread(thread)
+        } else {
+            self.resume_all()
+        }
+    }
+
+    /// `thread` 单独挂起着，而且没有全部线程挂起。
+    fn alone(&self, thread: u64) -> bool {
+        self.suspends == 0 && self.thread_stops.contains(&thread)
     }
 
     // ---------------------------------------------------------------
@@ -1202,7 +1248,15 @@ impl Session {
             .with_context(|| tr!("未知的线程 {id}", "Unknown thread {id}"))
     }
 
-    fn continue_(&mut self) -> anyhow::Result<Value> {
+    fn continue_(&mut self, args: &Value) -> anyhow::Result<Value> {
+        if self.suspends == 0 && !self.thread_stops.is_empty() {
+            // 只有单独挂起的线程：继续请求里的那个
+            let thread = self.thread_arg(args)?;
+            if self.thread_stops.contains(&thread) {
+                self.resume_thread(thread)?;
+            }
+            return Ok(json!({ "allThreadsContinued": false }));
+        }
         self.clear_step_request();
         self.resume_all()?;
         Ok(json!({ "allThreadsContinued": true }))
@@ -1212,7 +1266,12 @@ impl Session {
     fn install_step_request(&mut self, vm: &Vm, step: ActiveStep) -> anyhow::Result<()> {
         self.clear_step_request();
         let modifiers = step_modifiers(step.thread, step.depth, &self.step_filters.step_filters);
-        let request = vm.set_event(event_kind::SINGLE_STEP, suspend_policy::ALL, &modifiers)?;
+        let policy = if step.alone {
+            suspend_policy::EVENT_THREAD
+        } else {
+            suspend_policy::ALL
+        };
+        let request = vm.set_event(event_kind::SINGLE_STEP, policy, &modifiers)?;
         self.step_request = Some(ActiveStep {
             request,
             consumed: false,
@@ -1252,9 +1311,10 @@ impl Session {
                 consumed: false,
                 rearmed: false,
                 restart: false,
+                alone: self.alone(thread),
             },
         )?;
-        self.resume_all()?;
+        self.resume_for_step(thread)?;
         Ok(Value::Null)
     }
 
@@ -1311,9 +1371,10 @@ impl Session {
                 consumed: false,
                 rearmed: false,
                 restart: true,
+                alone: self.alone(frame.thread),
             },
         )?;
-        self.resume_all()?;
+        self.resume_for_step(frame.thread)?;
         Ok(Value::Null)
     }
 
@@ -1342,13 +1403,16 @@ impl Session {
             Ok(thread) => thread,
             Err(_) => self.default_thread(&vm)?,
         };
-        self.report_stop(Stop {
-            reason: "pause",
-            thread,
-            description: None,
-            text: None,
-            hit_breakpoints: Vec::new(),
-        });
+        self.report_stop(
+            Stop {
+                reason: "pause",
+                thread,
+                description: None,
+                text: None,
+                hit_breakpoints: Vec::new(),
+            },
+            true,
+        );
         Ok(Value::Null)
     }
 

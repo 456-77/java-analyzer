@@ -3656,3 +3656,98 @@ fn replaced_exception_event_does_not_stop_at_a_later_exception() {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+const THREADS_JAVA: &str = r#"package demo;
+public class Threads {
+    static volatile int ticks;
+    public static void main(String[] args) throws Exception {
+        Thread worker = new Thread(() -> {
+            while (true) {
+                ticks++;
+                System.out.println("tick " + ticks);
+                try { Thread.sleep(20); } catch (InterruptedException e) { return; }
+            }
+        });
+        worker.setDaemon(true);
+        worker.start();
+        int seen = ticks;
+        int later = seen + 1;
+        System.out.println("done " + later);
+    }
+}
+"#;
+
+impl Client {
+    /// 等程序再输出 `count` 行 `tick`：别的线程在运行。
+    fn wait_ticks(&mut self, count: usize) {
+        let target = self.output.matches("tick ").count() + count;
+        while self.output.matches("tick ").count() < target {
+            let message = self.next();
+            if message["event"] != "output" {
+                self.backlog.push(message);
+            }
+        }
+    }
+}
+
+#[test]
+fn suspend_policy_thread_stops_only_the_hit_thread() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("suspend-policy");
+    let source = dir.join("src/demo/Threads.java");
+    write(&source, THREADS_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Threads",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": 14, "suspendPolicy": "thread"},
+            {"line": 16},
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+
+    // 只挂起命中的线程：worker 线程接着输出
+    let stopped = client.wait_event("stopped");
+    assert_eq!(stopped["reason"], json!("breakpoint"));
+    assert_eq!(stopped["allThreadsStopped"], json!(false), "{stopped}");
+    let main = stopped["threadId"].as_i64().unwrap();
+    let (frame, _, line, _) = client.top_frame(main);
+    assert_eq!(line, 14);
+    client.wait_ticks(3);
+    assert_eq!(client.evaluate(frame, "args.length"), "0");
+
+    // 从单独挂起的线程单步：停下时也只挂起它
+    client.request("next", json!({"threadId": main}));
+    let stopped = client.wait_event("stopped");
+    assert_eq!(stopped["reason"], json!("step"));
+    assert_eq!(stopped["allThreadsStopped"], json!(false), "{stopped}");
+    assert_eq!(client.top_frame(main).2, 15);
+    client.wait_ticks(3);
+
+    // 继续运行只恢复这个线程；默认策略的断点挂起全部线程
+    let resumed = client.request("continue", json!({"threadId": main}));
+    assert_eq!(resumed["allThreadsContinued"], json!(false));
+    let stopped = client.wait_event("stopped");
+    assert_eq!(stopped["reason"], json!("breakpoint"));
+    assert_eq!(stopped["allThreadsStopped"], json!(true), "{stopped}");
+    assert_eq!(client.top_frame(main).2, 16);
+
+    let resumed = client.request("continue", json!({"threadId": main}));
+    assert_eq!(resumed["allThreadsContinued"], json!(true));
+    client.wait_output("done ");
+    client.wait_event("terminated");
+    client.finish();
+}
