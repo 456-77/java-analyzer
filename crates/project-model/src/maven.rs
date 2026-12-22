@@ -105,6 +105,8 @@ struct RawPom {
     version: Option<String>,
     properties: Vec<(String, String)>,
     modules: Vec<String>,
+    /// Maven 4 的 `<subprojects>`：读完 profile 后非空就取代 `modules`
+    subprojects: Vec<String>,
     deps: Vec<RawDep>,
     managed: Vec<RawDep>,
     source_dir: Option<String>,
@@ -187,6 +189,13 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
     if let Some(modules) = node.child("modules") {
         pom.modules
             .extend(modules.children_named("module").map(|m| m.text.clone()));
+    }
+    if let Some(subprojects) = node.child("subprojects") {
+        pom.subprojects.extend(
+            subprojects
+                .children_named("subproject")
+                .map(|m| m.text.clone()),
+        );
     }
     if let Some(deps) = node.child("dependencies") {
         pom.deps
@@ -365,6 +374,7 @@ pub(crate) fn pom_coordinates(path: &Path) -> Option<(String, String)> {
 /// 往往还放着许多不相干的工程也继承它，不能都当成兄弟模块。
 pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
     set_user_properties(&root.join("pom.xml"));
+    let _memo = LocalParentsMemo::start();
     let Some(pom) = read_raw_pom(&root.join("pom.xml")) else {
         return Vec::new();
     };
@@ -520,15 +530,113 @@ fn normalize(path: &Path) -> PathBuf {
     res
 }
 
+/// 按 Maven 4 的规则补全 parent 缺的坐标：`relativePath` 不是空的，就读它指向的本地 POM（没写时是
+/// `..`），写了的 groupId、artifactId、version 都和它对得上时，整组换成它的坐标（groupId、version
+/// 没写的取它自己的 parent 的）。4.1.0 模型里 parent 可以只写 `relativePath`，甚至什么都不写。
+fn infer_parent(pom_path: &Path, parent: &mut RawParent, depth: u32) {
+    let relative = parent.relative_path.as_deref().unwrap_or("..");
+    if relative.is_empty() || depth >= 32 {
+        return;
+    }
+    let target = pom_path.parent().unwrap_or(Path::new(".")).join(relative);
+    // Keyed before touching the file system: a long parent chain asks for the same parent often
+    let key = normalize(&target);
+    let memo = LOCAL_PARENTS.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned()));
+    let coordinates = memo.unwrap_or_else(|| {
+        let local = if target.is_dir() {
+            key.join("pom.xml")
+        } else {
+            key.clone()
+        };
+        let coordinates =
+            read_raw_pom_at(&local, PomRole::Project, Some(depth + 1)).and_then(|found| {
+                let group = found
+                    .group
+                    .or_else(|| found.parent.as_ref().map(|p| p.group.clone()))?;
+                let version = found.version.or_else(|| found.parent.map(|p| p.version))?;
+                // CI 友好的版本号（`${revision}`）：Maven 4 补的是插值后的版本
+                let mut properties: FxHashMap<String, String> =
+                    found.properties.into_iter().collect();
+                USER_PROPERTIES.with(|user| {
+                    properties.extend(user.borrow().iter().map(|(k, v)| (k.clone(), v.clone())))
+                });
+                Some((group, found.artifact, interpolate(&version, &properties)))
+            });
+        LOCAL_PARENTS.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.insert(key, coordinates.clone());
+            }
+        });
+        coordinates
+    });
+    let Some((group, artifact, version)) = coordinates else {
+        return;
+    };
+    let fits = |declared: &str, actual: &str| declared.is_empty() || declared == actual;
+    if fits(&parent.group, &group)
+        && fits(&parent.artifact, &artifact)
+        && fits(&parent.version, &version)
+    {
+        parent.group = group;
+        parent.artifact = artifact;
+        parent.version = version;
+    }
+}
+
+/// 本地父 POM 的 (groupId, artifactId, version)
+type Coordinates = (String, String, String);
+
+thread_local! {
+    /// 一次导入里本地父 POM 的坐标（`infer_parent` 用）：长的 parent 链不用每层重读整条链。
+    /// 导入结束后清掉，下次导入读到改过的 POM
+    static LOCAL_PARENTS: std::cell::RefCell<Option<FxHashMap<PathBuf, Option<Coordinates>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 在它活着的时候记住 [`LOCAL_PARENTS`]；嵌套时由最外层的那个清掉。
+struct LocalParentsMemo {
+    outermost: bool,
+}
+
+impl LocalParentsMemo {
+    fn start() -> Self {
+        let outermost = LOCAL_PARENTS.with(|m| {
+            let mut m = m.borrow_mut();
+            let outermost = m.is_none();
+            if outermost {
+                *m = Some(FxHashMap::default());
+            }
+            outermost
+        });
+        LocalParentsMemo { outermost }
+    }
+}
+
+impl Drop for LocalParentsMemo {
+    fn drop(&mut self) {
+        if self.outermost {
+            LOCAL_PARENTS.with(|m| *m.borrow_mut() = None);
+        }
+    }
+}
+
 fn read_raw_pom(path: &Path) -> Option<RawPom> {
     read_raw_pom_as(path, PomRole::Project)
 }
 
+/// 工作区里的 POM：按 Maven 4 的规则补全 parent 缺的坐标。本地仓库里的 POM 见
+/// [`Resolver::read_raw_pom_as`]。
 fn read_raw_pom_as(path: &Path, role: PomRole) -> Option<RawPom> {
-    parse_raw_pom(path, &xml::read(path)?, role)
+    read_raw_pom_at(path, role, Some(0))
 }
 
-fn parse_raw_pom(path: &Path, content: &str, role: PomRole) -> Option<RawPom> {
+/// `depth`：补全 parent 坐标时往上读了几层本地父 POM（防止互相指向的 POM 无限递归）；
+/// `None` 时不补。
+fn read_raw_pom_at(path: &Path, role: PomRole, depth: Option<u32>) -> Option<RawPom> {
+    parse_raw_pom(path, &xml::read(path)?, role, depth)
+}
+
+fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) -> Option<RawPom> {
     let root = xml::parse(content)?;
     if root.name != "project" {
         return None;
@@ -541,12 +649,21 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole) -> Option<RawPom> {
         ..RawPom::default()
     };
     if let Some(parent) = root.child("parent") {
-        pom.parent = Some(RawParent {
-            group: text(parent, "groupId")?,
-            artifact: text(parent, "artifactId")?,
+        let mut parent = RawParent {
+            group: text(parent, "groupId").unwrap_or_default(),
+            artifact: text(parent, "artifactId").unwrap_or_default(),
             version: text(parent, "version").unwrap_or_default(),
             relative_path: parent.child("relativePath").map(|n| n.text.clone()),
-        });
+        };
+        if let Some(depth) = depth {
+            if parent.group.is_empty() || parent.artifact.is_empty() || parent.version.is_empty() {
+                infer_parent(path, &mut parent, depth);
+            }
+        }
+        if parent.group.is_empty() || parent.artifact.is_empty() {
+            return None;
+        }
+        pom.parent = Some(parent);
     }
     read_common(&root, &mut pom);
     if let Some(relocation) = root.path(&["distributionManagement", "relocation"]) {
@@ -619,6 +736,10 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole) -> Option<RawPom> {
             merge_profile_deps(&mut pom.deps, deps);
             merge_profile_deps(&mut pom.managed, managed);
         }
+    }
+    // 和 Maven 4 一样：激活 profile 之后有 `<subprojects>` 就只用它
+    if !pom.subprojects.is_empty() {
+        pom.modules = std::mem::take(&mut pom.subprojects);
     }
     Some(pom)
 }
@@ -1426,9 +1547,10 @@ impl Resolver {
 
     /// 本地仓库里的 POM（依赖、父 POM、BOM）按 [`xml::read_lossy`] 读，和 Maven 一样：读不进来时
     /// 它带进来的依赖全都没了，也不报缺件。工程自己的 POM 和找工程用的仍照 [`xml::read`]。
+    /// 和 Maven 一样只给工作区里的 POM 补全 parent 缺的坐标，本地仓库里的不补。
     fn read_raw_pom_as(&self, path: &Path, role: PomRole) -> Option<RawPom> {
         if path.starts_with(&self.repo) {
-            parse_raw_pom(path, &xml::read_lossy(path)?, role)
+            parse_raw_pom(path, &xml::read_lossy(path)?, role, None)
         } else {
             read_raw_pom_as(path, role)
         }
@@ -1535,7 +1657,9 @@ impl Resolver {
             if local.is_dir() {
                 local = local.join("pom.xml");
             }
-            let local_matches = !relative.is_empty()
+            // Like Maven, a POM from the repository takes its parent from the repository too
+            let local_matches = !pom_path.starts_with(&self.repo)
+                && !relative.is_empty()
                 && local.is_file()
                 && self
                     .read_raw_pom_as(&local, PomRole::Project)
@@ -2255,6 +2379,7 @@ fn maven_scope_rank(scope: Scope) -> u8 {
 /// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
 pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
     set_user_properties(&root.join("pom.xml"));
+    let _memo = LocalParentsMemo::start();
     let mut poms = Vec::new();
     collect_reactor(&root.join("pom.xml"), &mut poms);
     let mut dirs: Vec<PathBuf> = poms
@@ -2541,6 +2666,7 @@ fn import_with(
 ) -> Option<MavenImport> {
     ACTIVATION_JDK.with(|v| v.set(jdk_version));
     set_user_properties(root_pom);
+    let _memo = LocalParentsMemo::start();
     let start = Instant::now();
     let mut poms = Vec::new();
     collect_reactor(root_pom, &mut poms);
@@ -4956,6 +5082,266 @@ mod tests {
         let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, vec!["g:lib:1", "g:transitive:1"]);
         assert!(import.unresolved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maven 4 的 4.1.0 模型（issue #794）：中间的聚合工程用 `<subprojects>` 列出叶子模块，叶子模块的
+    /// `<parent>` 只写 `relativePath`，坐标从那个本地 POM 补上，受管版本照常继承
+    #[test]
+    fn maven4_nested_subprojects_and_relative_path_only_parent() {
+        let dir = temp_dir("maven4-subprojects");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let model = "<project xmlns=\"http://maven.apache.org/POM/4.1.0\"><modelVersion>4.1.0</modelVersion>";
+        write(
+            &dir.join("pom.xml"),
+            &format!(
+                "{model}<groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+                 <packaging>pom</packaging><subprojects><subproject>group</subproject></subprojects>\
+                 <dependencyManagement><dependencies>{}</dependencies></dependencyManagement></project>",
+                dep("lib", "")
+            ),
+        );
+        write(
+            &dir.join("group/pom.xml"),
+            &format!(
+                "{model}<groupId>g</groupId><artifactId>group</artifactId><version>1</version>\
+                 <packaging>pom</packaging><subprojects><subproject>api</subproject></subprojects></project>"
+            ),
+        );
+        let leaf = dir.join("group/api/pom.xml");
+        write(
+            &leaf,
+            &format!(
+                "{model}<parent><relativePath>../../pom.xml</relativePath></parent>\
+                 <artifactId>api</artifactId><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId></dependency></dependencies></project>"
+            ),
+        );
+        let mut poms = Vec::new();
+        collect_reactor(&dir.join("pom.xml"), &mut poms);
+        assert_eq!(poms.len(), 3, "{poms:?}");
+        assert_eq!(
+            pom_coordinates(&leaf),
+            Some(("g".to_owned(), "api".to_owned()))
+        );
+        let (import, missing) = import_once(&poms, &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        let api = import.modules.iter().find(|m| m.name == "api").unwrap();
+        let libs: Vec<&str> = api
+            .dependencies
+            .iter()
+            .filter_map(|d| match d.target {
+                DependencyTarget::Library(id) => {
+                    Some(import.libraries[id.0 as usize].name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(libs.len(), 1, "{libs:?} {:?}", import.messages);
+        assert!(libs[0].contains("g:lib:1"), "{libs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// parent 缺坐标时照 Maven 4 补全：什么都不写取 `..` 的 POM，groupId、version 可以来自祖父 POM；
+    /// 写了的坐标对不上就不补；互相指向的 POM 不会无限递归
+    #[test]
+    fn maven4_parent_coordinates_inferred_from_local_parent() {
+        let dir = temp_dir("maven4-parent-inference");
+        let model = "<project><modelVersion>4.1.0</modelVersion>";
+        write(
+            &dir.join("pom.xml"),
+            &format!(
+                "{model}<groupId>g</groupId><artifactId>root</artifactId><version>${{revision}}</version>\
+                 <packaging>pom</packaging><properties><revision>7</revision></properties>\
+                 <subprojects><subproject>m</subproject></subprojects></project>"
+            ),
+        );
+        write(
+            &dir.join("m/pom.xml"),
+            &format!(
+                "{model}<parent/><artifactId>m</artifactId><packaging>pom</packaging>\
+                 <subprojects><subproject>a</subproject></subprojects></project>"
+            ),
+        );
+        write(
+            &dir.join("m/a/pom.xml"),
+            &format!("{model}<parent/><artifactId>a</artifactId></project>"),
+        );
+        write(
+            &dir.join("m/other/pom.xml"),
+            &format!(
+                "{model}<parent><groupId>g</groupId><artifactId>elsewhere</artifactId></parent>\
+                 <artifactId>other</artifactId></project>"
+            ),
+        );
+        let parent = |path: &str| {
+            read_raw_pom(&dir.join(path))
+                .and_then(|pom| pom.parent)
+                .map(|p| (p.group, p.artifact, p.version))
+        };
+        let coord = |g: &str, a: &str, v: &str| Some((g.to_owned(), a.to_owned(), v.to_owned()));
+        assert_eq!(parent("m/pom.xml"), coord("g", "root", "7"));
+        assert_eq!(parent("m/a/pom.xml"), coord("g", "m", "7"));
+        // 写了的 artifactId 和 `..` 的 POM 不同：留给仓库解析，不补版本
+        assert_eq!(parent("m/other/pom.xml"), coord("g", "elsewhere", ""));
+        let mut resolver = resolver(dir.join("repo"));
+        let eff = resolver.effective(&dir.join("m/a/pom.xml"), 0).unwrap();
+        assert_eq!((eff.group.as_str(), eff.version.as_str()), ("g", "7"));
+
+        write(
+            &dir.join("loop/x/pom.xml"),
+            &format!("{model}<parent><relativePath>../y</relativePath></parent><artifactId>x</artifactId></project>"),
+        );
+        write(
+            &dir.join("loop/y/pom.xml"),
+            &format!("{model}<parent><relativePath>../x</relativePath></parent><artifactId>y</artifactId></project>"),
+        );
+        assert!(read_raw_pom(&dir.join("loop/x/pom.xml")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maven 4：profile 合并之后有 `<subprojects>` 就只用它，`<modules>` 不算；4.1.0 的聚合工程没列
+    /// 子工程时不扫子目录
+    #[test]
+    fn maven4_subprojects_replace_modules_after_profiles() {
+        let dir = temp_dir("maven4-subprojects-profiles");
+        let child = |name: &str| {
+            format!(
+                "<project><modelVersion>4.1.0</modelVersion><groupId>g</groupId>\
+                 <artifactId>{name}</artifactId><version>1</version></project>"
+            )
+        };
+        write(
+            &dir.join("mixed/pom.xml"),
+            "<project><modelVersion>4.1.0</modelVersion><groupId>g</groupId><artifactId>top</artifactId>\
+             <version>1</version><packaging>pom</packaging><modules><module>legacy</module></modules>\
+             <profiles><profile><id>p</id><activation><activeByDefault>true</activeByDefault>\
+             </activation><subprojects><subproject>real</subproject></subprojects></profile>\
+             </profiles></project>",
+        );
+        write(&dir.join("mixed/legacy/pom.xml"), &child("legacy"));
+        write(&dir.join("mixed/real/pom.xml"), &child("real"));
+        write(
+            &dir.join("unlisted/pom.xml"),
+            "<project><modelVersion>4.1.0</modelVersion><groupId>g</groupId><artifactId>top</artifactId>\
+             <version>1</version><packaging>pom</packaging></project>",
+        );
+        write(&dir.join("unlisted/a/pom.xml"), &child("a"));
+        let reactor = |name: &str| {
+            let mut poms = Vec::new();
+            collect_reactor(&dir.join(name).join("pom.xml"), &mut poms);
+            poms.iter()
+                .map(|p| read_raw_pom(p).unwrap().artifact)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reactor("mixed"), ["top", "real"]);
+        assert_eq!(reactor("unlisted"), ["top"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 本地仓库里的 POM 不补 parent 坐标（Maven 只对工作区的 POM 补）：旁边多放一个只写
+    /// `relativePath` 的 POM，也照旧按坐标从仓库取父 POM
+    #[test]
+    fn repository_poms_do_not_infer_parent_coordinates() {
+        let dir = temp_dir("maven4-repo-no-inference");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let parent_dir = repo.join("g/ancestor/1");
+        write(
+            &parent_dir.join("ancestor-1.pom"),
+            &format!(
+                "<project><groupId>g</groupId><artifactId>ancestor</artifactId><version>1</version>\
+                 <packaging>pom</packaging><dependencies>{}</dependencies></project>",
+                dep("lib", "")
+            ),
+        );
+        let dep_dir = repo.join("g/described/1");
+        write(
+            &dep_dir.join("shadow.pom"),
+            "<project><modelVersion>4.1.0</modelVersion><parent><relativePath>none.pom</relativePath>\
+             </parent><groupId>other</groupId><artifactId>ancestor</artifactId><version>1</version>\
+             <packaging>pom</packaging></project>",
+        );
+        write(&dep_dir.join("none.pom"), &pom("x", "none", ""));
+        write(
+            &dep_dir.join("described-1.pom"),
+            "<project><parent><groupId>g</groupId><artifactId>ancestor</artifactId>\
+             <version>1</version><relativePath>shadow.pom</relativePath></parent>\
+             <artifactId>described</artifactId></project>",
+        );
+        write(&dep_dir.join("described-1.jar"), "");
+        // 仓库里的 POM 用绝对 `relativePath` 指到工作区里只写 `relativePath` 的 POM，也不补
+        install(&repo, "extlib", "");
+        write(
+            &repo.join("g/base/1/base-1.pom"),
+            &format!(
+                "<project><groupId>g</groupId><artifactId>base</artifactId><version>1</version>\
+                 <packaging>pom</packaging><dependencies>{}</dependencies></project>",
+                dep("extlib", "")
+            ),
+        );
+        let outside = dir.join("outside");
+        write(
+            &outside.join("shadow.pom"),
+            "<project><modelVersion>4.1.0</modelVersion><parent><relativePath>none.pom</relativePath>\
+             </parent><groupId>other</groupId><artifactId>base</artifactId><version>1</version>\
+             <packaging>pom</packaging></project>",
+        );
+        write(&outside.join("none.pom"), &pom("x", "none", ""));
+        let external_dir = repo.join("g/external/1");
+        write(
+            &external_dir.join("external-1.pom"),
+            &format!(
+                "<project><parent><groupId>g</groupId><artifactId>base</artifactId>\
+                 <version>1</version><relativePath>{}</relativePath></parent>\
+                 <artifactId>external</artifactId></project>",
+                outside.join("shadow.pom").display()
+            ),
+        );
+        write(&external_dir.join("external-1.jar"), "");
+        // 仓库里只写 `relativePath` 的 parent 不补：这个 POM 读不出来，带不进 thinlib
+        install(&repo, "thinlib", "");
+        write(
+            &repo.join("g/thinbase/1/thinbase-1.pom"),
+            &format!(
+                "<project><groupId>g</groupId><artifactId>thinbase</artifactId><version>1</version>\
+                 <packaging>pom</packaging><dependencies>{}</dependencies></project>",
+                dep("thinlib", "")
+            ),
+        );
+        let thin_dir = repo.join("g/thin/1");
+        write(
+            &thin_dir.join("thin-1.pom"),
+            "<project><modelVersion>4.1.0</modelVersion><parent>\
+             <relativePath>../../thinbase/1/thinbase-1.pom</relativePath></parent>\
+             <artifactId>thin</artifactId></project>",
+        );
+        write(&thin_dir.join("thin-1.jar"), "");
+        let app = dir.join("app/pom.xml");
+        write(
+            &app,
+            &pom(
+                "g",
+                "app",
+                &(dep("described", "") + &dep("external", "") + &dep("thin", "")),
+            ),
+        );
+        let (import, missing) = import_once(&[app], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        let libs: Vec<&str> = import.modules[0]
+            .dependencies
+            .iter()
+            .filter_map(|d| match d.target {
+                DependencyTarget::Library(id) => {
+                    Some(import.libraries[id.0 as usize].name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(libs.iter().any(|l| l.contains("g:lib:1")), "{libs:?}");
+        assert!(libs.iter().any(|l| l.contains("g:extlib:1")), "{libs:?}");
+        assert!(!libs.iter().any(|l| l.contains("g:thinlib:1")), "{libs:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
