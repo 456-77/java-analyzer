@@ -20497,4 +20497,83 @@ class Main2 {
             "{diags:?}"
         );
     }
+
+    /// A method-reference classifier (`Object::toString`) gives `groupingBy` no lower bound
+    /// for its element type, so the standalone inference fixes `T = Object` and the outer
+    /// call's target type is never consulted (javac infers both together per JLS 18.5.2 and
+    /// gets `T = Integer` from the target). The poly argument must be re-inferred against
+    /// the formal; none of the three shapes (one argument, with a downstream collector, a
+    /// nested `List<T>` result) reports a false type-mismatch any more.
+    #[test]
+    fn collector_arguments_with_method_reference_classifiers_retarget_to_the_outer_target() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.*;
+import java.util.function.*;
+
+interface Collector<T, A, R> {}
+interface Stream<T> {
+    <R, A> R collect(Collector<? super T, A, R> collector);
+}
+
+class Collectors {
+    static <T, K> Collector<T, ?, Map<K, List<T>>> groupingBy(
+            Function<? super T, ? extends K> classifier) { return null; }
+    static <T, K, A, D> Collector<T, ?, Map<K, D>> groupingBy(
+            Function<? super T, ? extends K> classifier, Collector<? super T, A, D> downstream) {
+        return null; }
+    static <T> Collector<T, ?, List<T>> toList() { return null; }
+    static Collector<CharSequence, ?, String> joining(CharSequence delimiter) { return null; }
+}
+
+class Boxes {
+    static Stream<Integer> ints() { return null; }
+}
+
+class Main {
+    Map<String, List<Integer>> ok1() {
+        return Boxes.ints().collect(Collectors.groupingBy(Object::toString));
+    }
+    Map<String, List<Integer>> ok2() {
+        return Boxes.ints().collect(Collectors.groupingBy(Object::toString, Collectors.toList()));
+    }
+    Map<Integer, List<Integer>> ok3() {
+        return Boxes.ints().collect(Collectors.groupingBy(Object::hashCode, Collectors.toList()));
+    }
+    Map<String, List<String>> bad() {
+        return Boxes.ints().collect(Collectors.groupingBy(Object::toString, Collectors.joining(",")));
+    }
+    // `String::length` is not valid for `Integer` elements (`length` cannot be called on
+    // an `Integer`): the re-inference must not "fix" it, the type mismatch stays reported
+    Map<Integer, List<Integer>> badReceiver() {
+        return Boxes.ints().collect(Collectors.groupingBy(String::length));
+    }
+    void run() {
+        System.out.println(ok1() + " " + ok2() + " " + ok3() + " " + bad() + " " + badReceiver());
+    }
+}
+"#,
+        );
+        let bad: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert_eq!(bad.len(), 2, "{diags:?}");
+        assert!(
+            bad.iter()
+                .all(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+        assert!(
+            bad.iter()
+                .all(|(_, text)| text.contains("joining") || text.contains("String::length")),
+            "{diags:?}"
+        );
+    }
 }

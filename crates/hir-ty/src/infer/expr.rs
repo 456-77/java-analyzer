@@ -612,6 +612,22 @@ fn lower_bounds_only(ty: &Ty) -> Ty {
     }
 }
 
+/// What a value of type `ty` is at minimum: values of `? extends X` and `? super X` are at
+/// least `X`, a captured wildcard takes its lower bound; unknown and unbounded wildcards
+/// (any value possible) are uncertain, so `None`.
+fn receiver_value_type(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
+            Some((**bound).clone())
+        }
+        Ty::Wildcard(crate::ty::Wildcard::Capture { lower, .. }) => {
+            lower.as_ref().map(|lower| (**lower).clone())
+        }
+        Ty::Wildcard(_) | Ty::Unknown => None,
+        other => Some(other.clone()),
+    }
+}
+
 /// 带 lambda 的实参最多嵌套重新推断几层。
 const MAX_LAMBDA_RETARGET_DEPTH: u32 = 3;
 
@@ -4262,6 +4278,38 @@ impl InferCtx<'_> {
                 let first = first.clone();
                 if let Some(refined) = self.retarget_known_arg(call, idx, arg, &first, expected) {
                     arg_tys[idx] = Some(refined);
+                    continue;
+                }
+                // The plain adaptation could not re-aim the argument (the formal still
+                // has a position of this call that nothing constrains, erased to unknown,
+                // or the type parameter to re-aim sits in a nested position of the
+                // argument's own result). javac infers the poly argument together with the
+                // call (JLS 18.5.2): re-infer the whole argument against the formal, the
+                // same way the not-yet-typed branch below does. Only accept a clean
+                // result that differs from the first pass, so real errors stay reported
+                // and correct types are not rewritten for nothing.
+                let with_lambda = contains_lambda(arg);
+                if with_lambda && self.retarget_depth >= MAX_LAMBDA_RETARGET_DEPTH {
+                    continue;
+                }
+                let target = call.finish_ty(db, self.platform, &call.param_ty(idx), None);
+                if target.is_unknown() {
+                    continue;
+                }
+                let n_diagnostics = self.result.diagnostics.len();
+                self.retarget_depth += u32::from(with_lambda);
+                let refined = self.infer_expr(arg, Some(&target));
+                self.retarget_depth -= u32::from(with_lambda);
+                let clean = self.result.diagnostics.len() == n_diagnostics;
+                self.result.diagnostics.truncate(n_diagnostics);
+                if clean
+                    && self.method_ref_receivers_still_fit(arg, &refined)
+                    && !refined.is_unknown()
+                    && !refined.contains_unknown()
+                    && refined != first
+                {
+                    call.refine_arg(db, self.platform, idx, &refined);
+                    arg_tys[idx] = Some(refined);
                 }
                 continue;
             }
@@ -4283,6 +4331,96 @@ impl InferCtx<'_> {
                 arg_tys[idx] = Some(refined);
             }
         }
+    }
+
+    /// javac 15.13.1: the receiver of a method reference (the written type, or the receiver
+    /// expression's type) must be able to take the values the target function's first
+    /// parameter can take (for `? super X` the lowest value is `X`): `String::length` as
+    /// `Function<? super Integer, ..>` does not work, because `length` cannot be called on
+    /// an `Integer`. A method reference re-inferred against the target type must pass the
+    /// same check: the written receiver lets resolution always succeed, and looking only at
+    /// whether the result type matches would let through an argument javac rejects.
+    /// Uncertain parameter types (unknown, unbounded wildcards) do not block.
+    fn method_ref_receivers_still_fit(&mut self, arg: &ast::Expr, refined: &Ty) -> bool {
+        let db = self.db;
+        for method_ref in arg.syntax().descendants().filter_map(ast::MethodRef::cast) {
+            let receiver_ty = if let Some(t) = method_ref.receiver_type() {
+                self.lower_ty(&t)
+            } else if let Some(e) = method_ref.receiver_expr() {
+                // The receiver expression is inferred by name (`String::length`'s receiver
+                // is a name, not a type); diagnostics are dropped, only the type matters
+                let n_diagnostics = self.result.diagnostics.len();
+                let value = self.infer_value(&e, None);
+                self.result.diagnostics.truncate(n_diagnostics);
+                match value {
+                    Value::Ty(ty) => ty,
+                    Value::Type(class) => Ty::class(class),
+                    Value::Package(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            let Some((fn_params, _)) = self.method_ref_target_formals(&method_ref, refined) else {
+                continue;
+            };
+            let Some(first) = fn_params.first() else {
+                continue;
+            };
+            let Some(lower) = receiver_value_type(first) else {
+                continue;
+            };
+            if !crate::subtype::is_subtype(db, self.platform, &lower, &receiver_ty) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The formal of the call a method reference belongs to, substituted with the type
+    /// parameters' values under the re-inference: walk up from the method reference to its
+    /// owning method call, align the call's return type with the re-inferred `refined` to
+    /// get the method's own type parameters' values, and substitute the formal the method
+    /// reference sits in. Returns `None` (no blocking) when they cannot be found, the
+    /// chosen method is uncertain, or the call is variable-arity.
+    fn method_ref_target_formals(
+        &self,
+        method_ref: &ast::MethodRef,
+        refined: &Ty,
+    ) -> Option<(Vec<Ty>, Ty)> {
+        let db = self.db;
+        let arg_list = method_ref
+            .syntax()
+            .ancestors()
+            .find(|node| node.kind() == SyntaxKind::ARG_LIST)?;
+        let call_expr = arg_list.parent().and_then(ast::Expr::cast)?;
+        let ast::Expr::MethodCall(call_site) = &call_expr else {
+            return None;
+        };
+        let name = call_site.name_ref()?;
+        let Some(Resolution::Method(method)) = self.result.resolution(name.syntax().text_range())
+        else {
+            return None;
+        };
+        let method = *method;
+        let sig = method_sig(db, method);
+        // Which argument of its owning call the method reference is (it must be a direct
+        // child of the argument list)
+        let arg_index = arg_list
+            .children()
+            .filter(|node| ast::Expr::can_cast(node.kind()))
+            .position(|node| node.text_range() == method_ref.syntax().text_range())?;
+        let formal_param = match sig.params.get(arg_index) {
+            Some(param) if !(sig.varargs && arg_index + 1 >= sig.params.len()) => param.clone(),
+            _ => return None,
+        };
+        // The method's own type parameters under the re-inference: align the return type
+        // with the re-inferred result (`Collector<T, ?, Map<K, List<T>>>` against
+        // `Collector<Integer, ?, Map<Integer, List<Integer>>>` gives `T = Integer`,
+        // `K = Integer`)
+        let mut probe = Inference::new(vec![GenericOwner::Method(method)]);
+        probe.unify(db, self.platform, &sig.ret, refined);
+        let formal = formal_param.subst(&probe.bindings);
+        self.functional_sig(&formal)
     }
 
     /// 菱形实参和调用的目标类型一起推断：目标类型已经把本次调用的类型参数定下来时
