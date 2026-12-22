@@ -525,8 +525,11 @@ fn read_raw_pom(path: &Path) -> Option<RawPom> {
 }
 
 fn read_raw_pom_as(path: &Path, role: PomRole) -> Option<RawPom> {
-    let content = xml::read(path)?;
-    let root = xml::parse(&content)?;
+    parse_raw_pom(path, &xml::read(path)?, role)
+}
+
+fn parse_raw_pom(path: &Path, content: &str, role: PomRole) -> Option<RawPom> {
+    let root = xml::parse(content)?;
     if root.name != "project" {
         return None;
     }
@@ -1421,6 +1424,16 @@ impl Resolver {
         }
     }
 
+    /// 本地仓库里的 POM（依赖、父 POM、BOM）按 [`xml::read_lossy`] 读，和 Maven 一样：读不进来时
+    /// 它带进来的依赖全都没了，也不报缺件。工程自己的 POM 和找工程用的仍照 [`xml::read`]。
+    fn read_raw_pom_as(&self, path: &Path, role: PomRole) -> Option<RawPom> {
+        if path.starts_with(&self.repo) {
+            parse_raw_pom(path, &xml::read_lossy(path)?, role)
+        } else {
+            read_raw_pom_as(path, role)
+        }
+    }
+
     /// 构件 POM 里写了 `<distributionManagement><relocation>` 时，和 Maven 一样改按新坐标解析
     /// （老构件在仓库里只留一个指向新坐标的 POM）。relocation 没写的项沿用原来的；
     /// 坐标没变（只有 `<message>`）或绕成环时停下。
@@ -1441,7 +1454,8 @@ impl Resolver {
         let mut version = version.to_owned();
         let mut visited = FxHashSet::default();
         while visited.insert((coord.group.clone(), coord.artifact.clone(), version.clone())) {
-            let Some(raw) = read_raw_pom_as(&self.pom_for(&coord, &version), PomRole::Descriptor)
+            let Some(raw) =
+                self.read_raw_pom_as(&self.pom_for(&coord, &version), PomRole::Descriptor)
             else {
                 break;
             };
@@ -1512,7 +1526,7 @@ impl Resolver {
         if depth > 32 {
             return None;
         }
-        let raw = read_raw_pom_as(pom_path, role)?;
+        let raw = self.read_raw_pom_as(pom_path, role)?;
         let dir = pom_path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
         let parent = raw.parent.as_ref().and_then(|p| {
@@ -1523,7 +1537,9 @@ impl Resolver {
             }
             let local_matches = !relative.is_empty()
                 && local.is_file()
-                && read_raw_pom(&local).is_some_and(|candidate| candidate.artifact == p.artifact);
+                && self
+                    .read_raw_pom_as(&local, PomRole::Project)
+                    .is_some_and(|candidate| candidate.artifact == p.artifact);
             let path = if local_matches {
                 local
             } else {
@@ -3857,6 +3873,75 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #723：本地仓库里的 POM 不是 UTF-8、也没有声明编码（描述里有 Latin-1 的重音字母）时，
+    /// Maven 照样按 UTF-8 读（解不了的字节换成替换字符）。`<type>pom</type>` 的依赖、它的父 POM
+    /// 或父 POM 导入的 BOM 里任何一个是这样，它带进来的依赖都不能丢。
+    #[test]
+    fn repository_poms_that_are_not_utf8_are_read_like_maven() {
+        let leaf = "<dependency><groupId>g</groupId><artifactId>leaf</artifactId></dependency>";
+        let management = |deps: String| {
+            format!(
+                "<dependencyManagement><dependencies>{deps}</dependencies></dependencyManagement>"
+            )
+        };
+        let poms = [
+            ("bom", format!("<packaging>pom</packaging>{}", management(dep("leaf", "")))),
+            (
+                "parent",
+                format!(
+                    "<packaging>pom</packaging>{}",
+                    management(dep("bom", "<type>pom</type><scope>import</scope>"))
+                ),
+            ),
+            (
+                "bundle",
+                format!(
+                    "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+                     </parent><packaging>pom</packaging><dependencies>{leaf}</dependencies>"
+                ),
+            ),
+        ];
+        for latin1 in ["bom", "parent", "bundle"] {
+            let dir = temp_dir(&format!("latin1-{latin1}"));
+            let repo = dir.join("repo");
+            install(&repo, "leaf", "");
+            for (artifact, body) in &poms {
+                let text = format!(
+                    "<project><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                     <version>1</version><description>Gesti\u{f3}n</description>{body}</project>"
+                );
+                let bytes = if *artifact == latin1 {
+                    text.chars().map(|c| c as u8).collect()
+                } else {
+                    text.into_bytes()
+                };
+                write_bytes(
+                    &repo.join(format!("g/{artifact}/1/{artifact}-1.pom")),
+                    &bytes,
+                );
+            }
+            let graph = import_graph(
+                &dir,
+                &repo,
+                &format!(
+                    "<dependencies>{}</dependencies>",
+                    dep("bundle", "<type>pom</type>")
+                ),
+            );
+            assert_eq!(
+                library_scopes(&graph),
+                [("g:leaf:1".to_owned(), Scope::Compile)],
+                "{latin1}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
     }
 
     #[test]

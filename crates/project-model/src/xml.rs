@@ -53,20 +53,36 @@ impl XmlNode {
 /// 国内不少 POM 是 GBK 的，按 UTF-8 读会整个读不进来，工程就当成没有构建文件。
 /// 没有声明、或者按声明的编码也解不了的，仍然读不进来：换成替换字符会把路径之类的值解成乱码。
 pub fn read(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    match String::from_utf8(bytes) {
-        Ok(text) => Some(text),
-        Err(err) => {
-            let bytes = err.into_bytes();
-            let encoding = declared_encoding(&bytes)?;
-            let text = encoding.decode_without_bom_handling_and_without_replacement(&bytes)?;
-            Some(text.into_owned())
-        }
-    }
+    decode(std::fs::read(path).ok()?, false)
 }
 
-/// XML 声明里的编码。声明在文件开头、只有 ASCII，解码前就能读。
-fn declared_encoding(bytes: &[u8]) -> Option<&'static vfs::Encoding> {
+/// 和 [`read`] 一样，但没有声明编码（或声明的是 UTF-8）又不是合法 UTF-8 的文件，和 Maven 一样
+/// 按 UTF-8 读、解不了的字节换成替换字符（#723：描述里有 Latin-1 重音字母的 POM）。
+pub fn read_lossy(path: &Path) -> Option<String> {
+    decode(std::fs::read(path).ok()?, true)
+}
+
+fn decode(bytes: Vec<u8>, lossy: bool) -> Option<String> {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return Some(text),
+        Err(err) => err.into_bytes(),
+    };
+    let encoding = declared_label(&bytes).map(vfs::encoding_for_label);
+    if let Some(Some(encoding)) = encoding {
+        if let Some(text) = encoding.decode_without_bom_handling_and_without_replacement(&bytes) {
+            return Some(text.into_owned());
+        }
+    }
+    // 只有没写声明、或者声明的就是 UTF-8 时，才和 Maven 一样把解不了的字节换成替换字符；
+    // 开头有 BOM 的照旧读不进来（BOM 后面的声明上面没认出来）
+    let utf8 = declared_label(&bytes)
+        .is_none_or(|label| matches!(label.trim().to_ascii_uppercase().as_str(), "UTF-8" | "UTF8"))
+        && !bytes.starts_with(b"\xEF\xBB\xBF");
+    (lossy && utf8).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// XML 声明里写的编码名。声明在文件开头、只有 ASCII，解码前就能读。
+fn declared_label(bytes: &[u8]) -> Option<&str> {
     // `<?xml-stylesheet …?>` 之类的处理指令不算
     let rest = bytes
         .strip_prefix(b"<?xml")
@@ -80,7 +96,7 @@ fn declared_encoding(bytes: &[u8]) -> Option<&'static vfs::Encoding> {
         .strip_prefix('=')?
         .trim_start();
     let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-    vfs::encoding_for_label(value[1..].split(quote).next()?)
+    value[1..].split(quote).next()
 }
 
 pub fn parse(input: &str) -> Option<XmlNode> {
@@ -253,6 +269,31 @@ fn decode_entities(raw: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lossy_read_only_replaces_utf8() {
+        let latin1 = b"<project><name>Gesti\xf3n\xa0</name></project>".to_vec();
+        assert_eq!(decode(latin1.clone(), false), None);
+        assert_eq!(
+            decode(latin1.clone(), true).as_deref(),
+            Some("<project><name>Gesti\u{fffd}n\u{fffd}</name></project>")
+        );
+        let declared = |encoding: &str| {
+            let mut bytes = format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?>").into_bytes();
+            bytes.extend_from_slice(&latin1);
+            decode(bytes, true)
+        };
+        assert!(declared("UTF-8").is_some_and(|text| text.contains("Gesti\u{fffd}n")));
+        assert!(declared("ISO-8859-1").is_some_and(|text| text.contains("Gesti\u{f3}n")));
+        // 声明了别的编码却解不了、或者不认识的编码：和 `read` 一样读不进来
+        assert_eq!(declared("Shift_JIS"), None);
+        assert_eq!(declared("BADENC"), None);
+        // Java 不认的 UTF-8 别名、BOM 后面的声明：Maven 读不了，这里也不读
+        assert_eq!(declared("unicode11utf8"), None);
+        let mut bom = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"BADENC\"?>".to_vec();
+        bom.extend_from_slice(&latin1);
+        assert_eq!(decode(bom, true), None);
+    }
 
     #[test]
     fn parses_pom_like_document() {
