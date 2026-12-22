@@ -954,9 +954,17 @@ fn export(
 ) -> Result<String, String> {
     let mut attempt = 1;
     let mut busy_retries = 0;
+    let mut extra = extra.to_vec();
     let result = loop {
-        let result = run_export(launcher, root, script, output, java_home, extra);
+        let result = run_export(launcher, root, script, output, java_home, &extra);
         match &result {
+            Ok(out)
+                if !out.status.success()
+                    && !extra.ends_with(NO_ISOLATED_PROJECTS)
+                    && needs_isolated_projects_off(&String::from_utf8_lossy(&out.stderr)) =>
+            {
+                extra.extend(NO_ISOLATED_PROJECTS);
+            }
             Ok(out)
                 if !out.status.success()
                     && attempt < WRAPPER_LOCK_ATTEMPTS
@@ -1113,6 +1121,20 @@ const EXPORT_ARGS: &[&str] = &[
 /// 但按需配置也会跳过配置时就出错的子工程，关掉后整个导出失败；这时按工程自己的设置再导出一次，
 /// 缓存实际用到的模型（修好坏子工程会改变构建文件，缓存键随之变化，下次会重新尝试完整导出）。
 const CONFIGURE_ALL: &str = "-Dorg.gradle.configureondemand=false";
+
+/// 工程打开了 Isolated Projects 时，Gradle 不允许关掉配置缓存，导出要把它一起关掉（unsafe 是
+/// 旧名）。只在 Gradle 这样报错之后才传：构建脚本读得到这些属性，别的工程不该因此改变模型。
+const NO_ISOLATED_PROJECTS: &[&str] = &[
+    "-Dorg.gradle.isolated-projects=false",
+    "-Dorg.gradle.unsafe.isolated-projects=false",
+];
+
+fn needs_isolated_projects_off(stderr: &str) -> bool {
+    // 大小写随 Gradle 版本不同
+    stderr
+        .to_lowercase()
+        .contains("configuration cache cannot be disabled when isolated projects is enabled")
+}
 
 fn run_export(
     launcher: &Launcher,
@@ -1874,6 +1896,54 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             json.unwrap().replace(char::is_whitespace, ""),
             r#"[{"path":":"}]"#
         );
+    }
+
+    /// Gradle 因 Isolated Projects 拒绝关掉配置缓存时把它也关掉再导出；第一次不传这些参数
+    #[cfg(unix)]
+    #[test]
+    fn export_turns_isolated_projects_off_when_gradle_asks() {
+        use std::os::unix::fs::PermissionsExt;
+        for message in [
+            "The configuration cache cannot be disabled when isolated projects is enabled.",
+            "Configuration Cache cannot be disabled when Isolated Projects is enabled.",
+        ] {
+            let root = temp_dir("isolated-projects");
+            std::fs::create_dir_all(&root).unwrap();
+            let gradlew = root.join("gradlew");
+            std::fs::write(
+                &gradlew,
+                format!(
+                    r#"#!/bin/sh
+off=
+for a in "$@"; do
+  case "$a" in
+    -Dorg.gradle.isolated-projects=false) off="$off new";;
+    -Dorg.gradle.unsafe.isolated-projects=false) off="$off old";;
+    -DjavaAnalyzer.output=*) out="${{a#-DjavaAnalyzer.output=}}";;
+  esac
+done
+echo "off:$off" >> calls
+[ "$off" = " new old" ] || {{ echo "{message}" >&2; exit 1; }}
+mkdir -p "$out" && echo '{{"path":":"}}' > "$out/root.json"
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gradlew, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let json = run_gradle(&root, None, false);
+            let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(
+                json.unwrap().replace(char::is_whitespace, ""),
+                r#"[{"path":":"}]"#
+            );
+            assert_eq!(
+                calls,
+                "off:
+off: new old
+"
+            );
+        }
     }
 
     /// 在线导出有解析不到的依赖时用离线结果补齐，离线失败时保留在线结果
