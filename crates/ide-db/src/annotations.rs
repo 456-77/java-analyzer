@@ -30,9 +30,10 @@ pub fn annotation_site(annotation: &SyntaxNode) -> Option<AnnotationSite> {
         SyntaxKind::MODIFIER_LIST => {
             let owner = parent.parent()?;
             let site = declaration_site(&owner)?;
-            // 注解写在类型参数或限定类型之前时只是声明注解，不能同时当类型注解（JLS 9.7.4）：
-            // `@TU <T> String m()`、`@TU java.lang.String f`、`@TU Outer.Inner f`。
-            if declaration_type_has_prefix(&owner) {
+            // 注解写在限定类型之前时只是声明注解，不能同时当类型注解（JLS 9.7.4）：
+            // `@TU java.lang.String f`、`@TU Outer.Inner f`。中间隔着类型参数不影响，
+            // `@TU <T> String m()` 注解的是返回类型。
+            if declared_type(&owner).is_some_and(|ty| declared_type_is_qualified(&ty)) {
                 return Some(AnnotationSite {
                     accepts: site.accepts & !DECL_TYPE_USE,
                     certain: site.certain,
@@ -80,30 +81,7 @@ fn type_annotation_site(annotation: &SyntaxNode, ty: &SyntaxNode) -> Option<Anno
     if !is_leading_annotation(annotation, ty) {
         return AnnotationSite::new(T::TYPE_USE, true);
     }
-    let site = declaration_site(&owner)?;
-    let accepts = if declaration_type_has_prefix(&owner) {
-        site.accepts & !DECL_TYPE_USE
-    } else {
-        site.accepts
-    };
-    Some(AnnotationSite {
-        accepts,
-        certain: site.certain,
-    })
-}
-
-/// 声明的类型前面有类型参数（`<T> @A String m()`）或类型是限定名时，开头的注解只能是声明注解。
-fn declaration_type_has_prefix(owner: &SyntaxNode) -> bool {
-    if matches!(
-        owner.kind(),
-        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
-    ) && owner
-        .children()
-        .any(|c| c.kind() == SyntaxKind::TYPE_PARAM_LIST)
-    {
-        return true;
-    }
-    declared_type(owner).is_some_and(|ty| declared_type_is_qualified(&ty))
+    declaration_site(&owner)
 }
 
 /// 声明里写明的类型（返回类型、字段类型、局部变量类型、形参类型等）。
@@ -190,7 +168,10 @@ fn declaration_site(owner: &SyntaxNode) -> Option<AnnotationSite> {
                             | SyntaxKind::ARRAY_TYPE
                     )
                 })
-                .is_some_and(|ty| ty.text().to_string().trim() == "void");
+                .is_some_and(|ty| {
+                    ty.children_with_tokens()
+                        .any(|c| c.kind() == SyntaxKind::VOID_KW)
+                });
             let type_use = if returns_void { 0 } else { DECL_TYPE_USE };
             AnnotationSite::new(T::METHOD | type_use, false)
         }
@@ -292,7 +273,7 @@ mod tests {
         annotation_site(annotation.syntax())
     }
 
-    /// 类型开头的注解是否同时算声明注解，取决于类型是不是限定名、前面有没有类型参数。
+    /// 类型开头的注解是否同时算声明注解，取决于类型是不是限定名；前面有没有类型参数不影响。
     #[test]
     fn sites_of_type_positions() {
         let text = r#"
@@ -302,6 +283,11 @@ class B {
     java.lang.@Late String late;
     int @Dim [] dims;
     <X> @Generic X genericReturn() { return null; }
+    @Leading <X> X leading() { return null; }
+    @LeadingVoid <X> void leadingVoid() {}
+    @EscapedVoid <X> v\u006fid escapedVoid() {}
+    @LeadingQualified <X> java.lang.String leadingQualified() { return null; }
+    @GenericCtor <X> B(X x) {}
     @Plain String plainReturn() { return null; }
 }
 "#;
@@ -322,7 +308,12 @@ class B {
                 certain: true
             }
         );
-        assert_eq!(site("Generic").accepts, T::METHOD);
+        assert_eq!(site("Generic").accepts, T::METHOD | T::TYPE_USE);
+        assert_eq!(site("Leading").accepts, T::METHOD | T::TYPE_USE);
+        assert_eq!(site("LeadingVoid").accepts, T::METHOD);
+        assert_eq!(site("EscapedVoid").accepts, T::METHOD);
+        assert_eq!(site("LeadingQualified").accepts, T::METHOD);
+        assert_eq!(site("GenericCtor").accepts, T::CONSTRUCTOR | T::TYPE_USE);
         assert_eq!(site("Plain").accepts, T::METHOD | T::TYPE_USE);
     }
 
