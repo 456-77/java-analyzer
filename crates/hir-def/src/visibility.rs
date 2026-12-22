@@ -98,14 +98,14 @@ pub struct VisibilityIndex {
 #[salsa::tracked]
 fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     let project = ws.project(db);
-    let class_path = ws.class_path(db);
+    let class_path = ws.class_paths(db);
     let module_count = project.modules.len();
     let container_count = class_path.container_count();
 
     // jar → 类路径容器；不属于任何依赖库的容器（JDK 等）谁都能看到
     let mut jar_containers: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
     for idx in 0..container_count {
-        if let Some(path) = class_path.container_path_at(idx) {
+        if let Some(path) = class_path.container_path_at(idx as u32) {
             jar_containers.entry(path).or_default().push(idx);
         }
     }
@@ -114,7 +114,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     let mut shared = BitSet::with_len(container_count);
     for idx in 0..container_count {
         let owned = class_path
-            .container_path_at(idx)
+            .container_path_at(idx as u32)
             .is_some_and(|path| library_jars.contains(path));
         if !owned {
             shared.insert(idx);
@@ -249,17 +249,18 @@ pub fn is_visible_from(db: &dyn Db, from: Option<SourceFile>, class: ClassId) ->
 /// 包 `package`（斜杠形式）在文件 `from` 里是否存在：包里至少有一个这个文件看得到的顶层类。
 /// 包里没有类（只有子包）时只看包是否存在。
 pub fn package_visible_from(db: &dyn Db, from: SourceFile, package: &str) -> bool {
-    if !package_exists(db, package) {
+    let platform = Platform::of_file(db, from);
+    if !package_exists(db, platform, package) {
         return false;
     }
     if file_sight(db, from).is_none() {
         return true;
     }
-    let names = package_classes(db, package);
+    let names = package_classes(db, platform, package);
     names.is_empty()
         || names.iter().any(|name| {
             let binary = format!("{package}/{name}");
-            lookup_class(db, Platform::of_file(db, from), &binary)
+            lookup_class(db, platform, &binary)
                 .is_none_or(|_| lookup_class_from(db, Some(from), &binary).is_some())
         })
 }
@@ -274,7 +275,11 @@ pub fn lookup_class_from(
 ) -> Option<ClassId> {
     // 这里在名字解析的热路径上：索引只取一次，副本的判断和 `has_copies` 相同
     let index = source_class_index(db);
-    let class_path = workspace(db).class_path(db);
+    let platform = match from {
+        Some(file) => Platform::of_file(db, file),
+        None => Platform::of_workspace(db),
+    };
+    let class_path = workspace(db).class_paths(db).view(platform.index());
     let source = index.get_with_kind(binary_name);
     let in_class_path = class_path.contains(binary_name);
     if source.is_none() && !in_class_path {
@@ -386,7 +391,7 @@ impl Sight {
             ClassOrigin::Binary { container } => match self.container_ranks.get(&container) {
                 Some(pos) => Some(RANK_DEPENDENCY + pos),
                 None if !self.containers.contains(container as usize) => None,
-                None if workspace(db).class_path(db).is_jdk_container(container) => {
+                None if workspace(db).class_paths(db).is_jdk_container(container) => {
                     Some(RANK_JDK + container)
                 }
                 None => Some(RANK_SHARED + container),

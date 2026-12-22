@@ -1009,6 +1009,11 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
     }
 }
 
+/// 各平台的类路径。现在只有一个平台：工作区的 JDK。
+pub fn build_class_paths(graph: &ProjectGraph) -> base_db::ClassPaths {
+    base_db::ClassPaths::single(build_class_path(graph))
+}
+
 /// 为工程图建立二进制类路径索引：依赖库在前，JDK 在后。
 pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
     let mut containers: Vec<Arc<dyn ClassContainer>> = graph

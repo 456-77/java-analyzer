@@ -26,7 +26,7 @@ pub(crate) fn module_access(db: &dyn Db, file: SourceFile) -> Option<Arc<ModuleA
     if !hir::has_source_modules(db) {
         return None;
     }
-    let graph = hir::module_graph(db);
+    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
     ModuleAccess::for_file(db, file, &graph).map(Arc::new)
 }
 
@@ -61,10 +61,12 @@ pub(crate) fn in_unnamed_module(db: &dyn Db, file: SourceFile) -> bool {
             root: SourceRootKind::Main,
         } => {
             hir::has_source_modules(db)
-                && hir::module_graph(db).iter().any(|info| {
-                    info.source
-                        .is_some_and(|source| main_module_of(db, source) == Some(module))
-                })
+                && hir::module_graph(db, hir::Platform::of_file(db, file))
+                    .iter()
+                    .any(|info| {
+                        info.source
+                            .is_some_and(|source| main_module_of(db, source) == Some(module))
+                    })
         }
         FileKind::Workspace { module: None, .. } => hir::has_source_modules(db),
         _ => return false,

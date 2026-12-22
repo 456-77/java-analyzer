@@ -93,7 +93,7 @@ fn binary_null_annotations_tracked(
         return None;
     };
     let name = class.binary_name(db);
-    let file = workspace(db).class_path(db).load_from(container, &name)?;
+    let file = workspace(db).class_paths(db).load_from(container, &name)?;
     Some(Arc::new(lower(&file)))
 }
 
@@ -182,7 +182,7 @@ fn package_annotations_tracked(
         format!("{package}/package-info")
     };
     let annotations = workspace(db)
-        .class_path(db)
+        .class_paths(db)
         .load_from(container, &info)
         .map(|file| annotations_of(&file.annotations, &file.annotation_args))
         .unwrap_or_default();
@@ -203,7 +203,7 @@ fn module_annotations_tracked(
     _ws: base_db::Workspace,
     container: u32,
 ) -> Arc<Vec<BinaryAnnotation>> {
-    let class_path = workspace(db).class_path(db);
+    let class_path = workspace(db).class_paths(db);
     // 多版本 jar 常把 `module-info.class` 放在 `META-INF/versions/N/` 下
     let file = std::iter::once("module-info".to_owned())
         .chain(crate::index::versioned_entries("module-info"))

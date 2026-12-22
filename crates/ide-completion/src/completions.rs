@@ -145,10 +145,10 @@ fn package_members(
     location: TypeLocation,
 ) {
     let db = ctx.db;
-    for name in subpackages(db, package) {
+    for name in subpackages(db, ctx.platform, package) {
         acc.add_package(ctx, &name);
     }
-    for name in package_classes(db, package) {
+    for name in package_classes(db, ctx.platform, package) {
         if !Completions::matches(ctx, &name) {
             continue;
         }
@@ -345,7 +345,7 @@ pub(crate) fn complete_dot(
         Some(TypeNs::TypeParam(_)) => {}
         None => {
             let package = path.join("/");
-            if package_exists(db, &package) {
+            if package_exists(db, ctx.platform, &package) {
                 package_members(acc, ctx, &package, TypeLocation::Other);
             } else if let [name] = path {
                 let qualifier = receiver.map(|expr| expr.syntax().text_range());
@@ -373,7 +373,7 @@ fn unimported_qualifier_members(
     let mut classes: Vec<ClassId> = source_type_index(db)
         .exact(name)
         .into_iter()
-        .chain(binary_class_index(db).exact(db, name))
+        .chain(binary_class_index(db, ctx.platform).exact(db, name))
         .filter_map(|entry| match entry.def {
             Definition::Class(class) => {
                 hir::lookup_class_from(db, Some(ctx.file), &class.binary_name(db))
@@ -821,7 +821,7 @@ pub(crate) fn types_in_scope(
     packages.push("java/lang".to_owned());
     // 模块导入带进来的包
     if !tree.module_imports.is_empty() {
-        let graph = hir::module_graph(db);
+        let graph = hir::module_graph(db, ctx.platform);
         for module in &tree.module_imports {
             for package in graph.imported_packages(module).unwrap_or_default() {
                 packages.push(package.to_string());
@@ -839,7 +839,7 @@ pub(crate) fn types_in_scope(
     for (idx, package) in packages.iter().enumerate() {
         let is_lang = package == "java/lang";
         let is_own_package = idx == 0;
-        for name in package_classes(db, package) {
+        for name in package_classes(db, ctx.platform, package) {
             if !Completions::matches(ctx, &name) {
                 continue;
             }
@@ -877,7 +877,7 @@ pub(crate) fn types_in_scope(
     }
     let limit = ctx.config.unimported_limit;
     let source = source_type_index(db);
-    let binary = binary_class_index(db);
+    let binary = binary_class_index(db, ctx.platform);
     // `@` 后面只能写注解：在截断之前就筛掉普通类。短前缀命中的普通类成千上万，截断之后再筛，
     // 前 `limit` 个可能一个注解都不剩
     let accepts = |kind| location != TypeLocation::Annotation || kind == SymbolKind::Annotation;
@@ -979,7 +979,7 @@ pub(crate) fn complete_qualified_type(
         Some(TypeNs::TypeParam(_)) => {}
         None => {
             let package = qualifier.join("/");
-            if package_exists(db, &package) {
+            if package_exists(db, ctx.platform, &package) {
                 package_members(acc, ctx, &package, location);
             }
         }
@@ -1009,7 +1009,7 @@ pub(crate) fn complete_import(
         return;
     }
     let package = qualifier.join("/");
-    if qualifier.is_empty() || package_exists(db, &package) {
+    if qualifier.is_empty() || package_exists(db, ctx.platform, &package) {
         package_members(acc, ctx, &package, TypeLocation::Other);
     }
 }
@@ -1020,7 +1020,7 @@ pub(crate) fn complete_module_name(
     ctx: &CompletionContext<'_>,
     qualifier: &[SmolStr],
 ) {
-    let graph = hir::module_graph(ctx.db);
+    let graph = hir::module_graph(ctx.db, ctx.platform);
     for name in graph.names() {
         let segments: Vec<&str> = name.split('.').collect();
         if segments.len() <= qualifier.len()
@@ -1067,7 +1067,7 @@ pub(crate) fn complete_package(
     ctx: &CompletionContext<'_>,
     qualifier: &[SmolStr],
 ) {
-    for name in subpackages(ctx.db, &qualifier.join("/")) {
+    for name in subpackages(ctx.db, ctx.platform, &qualifier.join("/")) {
         acc.add_package(ctx, &name);
     }
 }

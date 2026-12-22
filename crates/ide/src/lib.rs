@@ -61,7 +61,6 @@ use base_db::{
     salsa::{self, Setter},
     workspace, FileEntry, ProjectGraph, SourceFile,
 };
-use classfile::ClassPath;
 use ide_db::RootDatabase;
 use rayon::prelude::*;
 use syntax::{TextRange, TextSize};
@@ -184,7 +183,7 @@ pub struct Change {
     /// 只改变文件的角色（工程模型重新导入之后）
     pub kinds: Vec<(FileId, FileKind)>,
     pub project: Option<Arc<ProjectGraph>>,
-    pub class_path: Option<Arc<ClassPath>>,
+    pub class_paths: Option<Arc<base_db::ClassPaths>>,
     /// 资源文件的全集（`None` 表示不变）
     pub resources: Option<Arc<Vec<base_db::ResourceFile>>>,
     /// 刚在编辑器里打开的文件。文本没有变也按"接下来要在这里编辑"处理：大工程里导入时用的
@@ -198,7 +197,7 @@ impl Change {
         self.files.is_empty()
             && self.kinds.is_empty()
             && self.project.is_none()
-            && self.class_path.is_none()
+            && self.class_paths.is_none()
             && self.resources.is_none()
             && self.opened.is_empty()
     }
@@ -407,10 +406,10 @@ impl AnalysisHost {
                 .with_durability(salsa::Durability::HIGH)
                 .to(project);
         }
-        if let Some(class_path) = change.class_path {
-            ws.set_class_path(&mut self.db)
+        if let Some(class_paths) = change.class_paths {
+            ws.set_class_paths(&mut self.db)
                 .with_durability(salsa::Durability::HIGH)
-                .to(class_path);
+                .to(class_paths);
         }
         if let Some(resources) = change.resources {
             if **ws.resources(&self.db) != *resources {
@@ -555,7 +554,7 @@ impl Analysis {
             warm_source_declarations(db, &files, source_warmup_workers(files.len()));
             let symbols = ide_db::symbol_index::source_symbol_index(db).len();
             ide_db::symbol_index::source_type_index(db);
-            ide_db::symbol_index::binary_class_index(db);
+            ide_db::symbol_index::binary_class_index(db, hir::Platform::of_workspace(db));
             // Spring 的元数据要扫全部 Java 源码找 `@ConfigurationProperties`：有 Spring 配置的
             // 工作区在这里先加载，第一个 `springConfigAssociations` 请求就不用再等
             if ide_db::spring::workspace_has_spring_config(db) {
@@ -737,9 +736,9 @@ impl Analysis {
         self.with_db(|db| references::library_target(db, position))
     }
 
-    /// 当前的类路径。
-    pub fn class_path(&self) -> Cancellable<Arc<ClassPath>> {
-        self.with_db(|db| workspace(db).class_path(db).clone())
+    /// 当前各平台的类路径。
+    pub fn class_paths(&self) -> Cancellable<Arc<base_db::ClassPaths>> {
+        self.with_db(|db| workspace(db).class_paths(db).clone())
     }
 
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
@@ -1286,7 +1285,10 @@ impl Analysis {
     /// 类路径上的模块 `name` 在哪个 jar / JDK 镜像里，以及它配的源码包。
     pub fn library_module(&self, name: &str) -> Cancellable<Option<(PathBuf, Option<PathBuf>)>> {
         self.with_db(|db| {
-            let container = hir::module_graph(db).get(name)?.container.clone()?;
+            let container = hir::module_graph(db, hir::Platform::of_workspace(db))
+                .get(name)?
+                .container
+                .clone()?;
             let sources = workspace(db).project(db).sources_of(&container);
             Some((container, sources))
         })
@@ -1294,7 +1296,7 @@ impl Analysis {
 
     /// 磁盘路径对应的类路径容器下标（`archive` 参数选中的 jar）。
     pub fn container_index(&self, path: &std::path::Path) -> Cancellable<Option<u32>> {
-        self.with_db(|db| workspace(db).class_path(db).container_index(path))
+        self.with_db(|db| workspace(db).class_paths(db).container_index(path))
     }
 
     /// 类路径容器（jar / JDK 镜像）配的源码包：库自己的 sources jar，JDK 则是 `src.zip`。
@@ -1332,11 +1334,14 @@ impl Analysis {
         binary_name: &str,
         decompile: bool,
     ) -> Cancellable<Option<String>> {
-        let class_path = self.with_db(|db| workspace(db).class_path(db).clone())?;
+        // 只放进平台 0 的类路径：单独的数据库里只有一个平台
+        let class_path = self.with_db(|db| workspace(db).class_paths(db).view(0).clone())?;
         let index = class_path.container_count() as u32;
         let mut host = AnalysisHost::new();
         host.apply_change(Change {
-            class_path: Some(Arc::new(class_path.with_container(container))),
+            class_paths: Some(Arc::new(base_db::ClassPaths::single(
+                class_path.with_container(container),
+            ))),
             ..Change::default()
         });
         host.analysis()

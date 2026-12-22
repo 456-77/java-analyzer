@@ -51,7 +51,7 @@ pub(crate) fn goto_definition(
     offset: TextSize,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let (range, name) = module_name_at(db, file, offset)?;
-    let graph = hir::module_graph(db);
+    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
     let target = graph.get(&name).and_then(|module| {
         let (file, full_range, focus_range) = match module.source {
             Some(source) => {
@@ -91,7 +91,7 @@ pub(crate) fn hover(
     offset: TextSize,
 ) -> Option<RangeInfo<HoverResult>> {
     let (range, name) = module_name_at(db, file, offset)?;
-    let graph = hir::module_graph(db);
+    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
     let module = graph.get(&name)?;
     let mut docs = Vec::new();
     let mut open = false;

@@ -229,7 +229,9 @@ pub(crate) fn subtypes(
         }
     }
     res.extend(crate::navigation::diamond_anonymous_navs(db, class, true));
-    let class_path = workspace(db).class_path(db);
+    let class_path = workspace(db)
+        .class_paths(db)
+        .view(hir::Platform::of_class(db, class).index());
     for summary in class_path.direct_subtypes(&class.binary_name(db)) {
         if summary.is_anonymous_or_local() {
             continue;

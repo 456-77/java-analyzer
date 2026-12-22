@@ -432,7 +432,6 @@ version = "0.3.31"
 dependencies = [
  "anyhow",
  "base-db",
- "classfile",
  "ide",
  "project-model",
  "rayon",

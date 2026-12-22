@@ -399,7 +399,7 @@ pub fn simplify_type(ty: &str) -> String {
 /// 依赖 jar 里的元数据。只随类路径变化。
 #[salsa::tracked]
 pub fn library_metadata(db: &dyn Db) -> Arc<ConfigMetadata> {
-    let class_path = workspace(db).class_path(db);
+    let class_path = workspace(db).class_paths(db);
     let mut out = ConfigMetadata::default();
     let mut hints = Vec::new();
     for (_, bytes) in class_path.read_resources_many(&[

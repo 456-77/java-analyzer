@@ -2197,9 +2197,9 @@ fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
                 ("lib/Unrelated.class", class_bytes("lib/Unrelated")),
             ],
         );
-        Arc::new(classfile::ClassPath::build(vec![Arc::new(
-            classfile::JarContainer::new(jar),
-        )]))
+        Arc::new(base_db::ClassPaths::single(classfile::ClassPath::build(
+            vec![Arc::new(classfile::JarContainer::new(jar))],
+        )))
     };
     let file = ide::FileChange::at_path(
         "/src/NeedleSource.java",
@@ -2211,7 +2211,7 @@ fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
     );
     let mut host = ide::AnalysisHost::new();
     host.apply_change(ide::Change {
-        class_path: Some(library("original")),
+        class_paths: Some(library("original")),
         files: vec![(ide::FileId(0), Some(file))],
         ..Default::default()
     });
@@ -2228,7 +2228,7 @@ fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
     for package in ["original", "replacement"] {
         if package == "replacement" {
             host.apply_change(ide::Change {
-                class_path: Some(library(package)),
+                class_paths: Some(library(package)),
                 ..Default::default()
             });
         }

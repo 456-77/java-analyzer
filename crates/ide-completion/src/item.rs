@@ -46,7 +46,7 @@ fn jdk_internal(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
         return false;
     }
     let exported = ctx.exported_packages.get_or_init(|| {
-        let graph = hir::module_graph(ctx.db);
+        let graph = hir::module_graph(ctx.db, ctx.platform);
         graph.get("java.base")?;
         Some(
             graph

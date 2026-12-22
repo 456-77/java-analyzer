@@ -46,13 +46,13 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
         return Ok(false);
     }
 
-    let class_path = project_model::build_class_path(&project.graph);
+    let class_path = project_model::build_class_paths(&project.graph);
     let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings());
     let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
     let graph = Arc::new(project.graph);
     let mut change = Change {
         project: Some(graph.clone()),
-        class_path: Some(Arc::new(class_path)),
+        class_paths: Some(Arc::new(class_path)),
         ..Change::default()
     };
     for (idx, file) in files.iter().enumerate() {

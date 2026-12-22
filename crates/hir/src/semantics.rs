@@ -575,7 +575,7 @@ impl<'db> Semantics<'db> {
                     Some(TypeNs::TypeParam(param)) => Some(Definition::TypeParam(param)),
                     None => {
                         let package = segments.join("/");
-                        package_exists(db, &package)
+                        package_exists(db, hir_def::Platform::of_file(db, file), &package)
                             .then(|| Definition::Package(SmolStr::new(package)))
                     }
                 }
@@ -692,7 +692,8 @@ impl<'db> Semantics<'db> {
                     return Some(Definition::Class(class));
                 }
                 let package = segments.join("/");
-                package_exists(db, &package).then(|| Definition::Package(SmolStr::new(package)))
+                package_exists(db, platform, &package)
+                    .then(|| Definition::Package(SmolStr::new(package)))
             }
             _ => None,
         }
@@ -740,7 +741,9 @@ impl<'db> Semantics<'db> {
         match resolve_type_path(db, &scope, &[name]) {
             Some(TypeNs::Class(class)) => Some(Definition::Class(class)),
             Some(TypeNs::TypeParam(_)) => None,
-            None => package_exists(db, name).then(|| Definition::Package(SmolStr::new(name))),
+            None => {
+                package_exists(db, platform, name).then(|| Definition::Package(SmolStr::new(name)))
+            }
         }
     }
 
@@ -763,7 +766,7 @@ impl<'db> Semantics<'db> {
             return Some(Definition::Class(class));
         }
         let package = segments.join("/");
-        if package_exists(db, &package) {
+        if package_exists(db, platform, &package) {
             return Some(Definition::Package(SmolStr::new(package)));
         }
         // `import static a.B.member;` 的最后一段是静态成员

@@ -39,7 +39,7 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
     let Some(target) = snap.analysis.library_target(position)? else {
         return Ok(None);
     };
-    let class_path = snap.analysis.class_path()?;
+    let class_paths = snap.analysis.class_paths()?;
 
     // 成员可以通过子类型的引用访问，所以声明它的类型和所有子类型都算
     let mut owners = vec![target.class.clone()];
@@ -47,7 +47,9 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
         let mut seen: FxHashSet<String> = owners.iter().cloned().collect();
         let mut pending = owners.clone();
         while let Some(name) = pending.pop() {
-            for subtype in class_path.direct_subtypes(&name) {
+            let subtypes = (0..class_paths.platform_count() as u32)
+                .flat_map(|p| class_paths.view(p).direct_subtypes(&name));
+            for subtype in subtypes {
                 if seen.insert(subtype.name.to_string()) {
                     owners.push(subtype.name.to_string());
                     pending.push(subtype.name.to_string());
@@ -59,24 +61,32 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
     let member = target.member.as_deref().map(str::as_bytes);
 
     // JDK 和目录（工作区模块的编译输出，源码已经在数据库里）不搜
-    let searchable: Vec<bool> = (0..class_path.container_count())
+    let searchable: Vec<bool> = (0..class_paths.container_count() as u32)
         .map(|idx| {
-            !class_path.is_jdk_container(idx as u32)
-                && class_path
+            !class_paths.is_jdk_container(idx)
+                && class_paths
                     .container_path_at(idx)
                     .is_some_and(|path| path.is_file())
         })
         .collect();
 
-    let found: Vec<(String, String, u32)> = class_path
-        .summaries()
-        .par_iter()
-        .filter_map(|summary| {
-            let container = class_path.containers_of(&summary.name).next()?;
+    let found: Vec<(String, String, u32)> = (0..class_paths.platform_count() as u32)
+        .into_par_iter()
+        .flat_map(|platform| {
+            class_paths
+                .view(platform)
+                .summaries()
+                .par_iter()
+                .map(move |summary| (platform, summary))
+        })
+        .filter_map(|(platform, summary)| {
+            let class_path = class_paths.view(platform);
+            let local = class_path.containers_of(&summary.name).next()?;
+            let container = class_paths.global(platform, local);
             if !searchable.get(container as usize).copied().unwrap_or(false) {
                 return None;
             }
-            let bytes = class_path.read_class_bytes_from(container, &summary.name)?;
+            let bytes = class_path.read_class_bytes_from(local, &summary.name)?;
             if bytes.len() > MAX_CLASS_BYTES || !mentions(&bytes, &owners, member) {
                 return None;
             }

@@ -505,7 +505,9 @@ pub(crate) fn all_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
     // 每到一个类都要接上它的源码子类：`class WorkerServlet extends GenericServlet` 的直接
     // 父类型是库里的类，只从接口出发的源码遍历到不了它（#578）。
     let source_subs = hir::source_direct_subtypes(db);
-    let class_path = workspace(db).class_path(db);
+    let class_path = workspace(db)
+        .class_paths(db)
+        .view(hir::Platform::of_class(db, class).index());
     let mut queue = vec![class];
     while let Some(current) = queue.pop() {
         for summary in class_path.direct_subtypes(&current.binary_name(db)) {

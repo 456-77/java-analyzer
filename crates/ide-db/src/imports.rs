@@ -564,13 +564,14 @@ pub fn apply_on_demand_threshold(
         .map(|n| n.text().replace('.', "/"))
         .unwrap_or_default();
     let scope = TypeScope::file(file);
+    let platform = hir::Platform::of_file(db, file);
     let classes_of = |package: &str| -> FxHashSet<String> {
-        hir::package_classes(db, package)
+        hir::package_classes(db, platform, package)
             .iter()
             .map(|n| n.to_string())
             .collect()
     };
-    let is_package = |dotted: &str| hir::package_exists(db, &dotted.replace('.', "/"));
+    let is_package = |dotted: &str| hir::package_exists(db, platform, &dotted.replace('.', "/"));
 
     // 普通 import 按包分开：单个类的、整个包的；其余（静态、嵌套类、模块）原样保留
     let mut kept: Vec<(String, bool, String)> = Vec::new();

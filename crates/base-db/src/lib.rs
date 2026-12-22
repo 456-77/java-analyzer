@@ -6,6 +6,7 @@
 //! - [`Workspace`]（单例）：文件集合、工程图、类路径索引；
 //! - 以及不走 salsa 的 [`Interner`]（纯函数式的字符串驻留，不影响增量正确性）。
 
+mod class_paths;
 mod interner;
 #[path = "line_index.rs"]
 mod line_idx;
@@ -14,7 +15,6 @@ mod project;
 
 use std::sync::Arc;
 
-use classfile::ClassPath;
 use rustc_hash::FxHashMap;
 use syntax::{ast, Parse};
 
@@ -22,6 +22,7 @@ pub use salsa;
 pub use vfs::FileId;
 
 pub use crate::{
+    class_paths::ClassPaths,
     interner::Interner,
     line_idx::{LineCol, LineIndex},
     parse_cache::ParseCache,
@@ -194,7 +195,7 @@ pub struct Workspace {
     #[returns(ref)]
     pub project: Arc<ProjectGraph>,
     #[returns(ref)]
-    pub class_path: Arc<ClassPath>,
+    pub class_paths: Arc<ClassPaths>,
     /// 非 Java 的资源文件（Spring 的 `application.properties` / `.yml` 等），不参与解析和索引
     #[returns(ref)]
     pub resources: Arc<Vec<ResourceFile>>,
@@ -234,7 +235,7 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
         None => Workspace::builder(
             Arc::new(FileSet::default()),
             Arc::new(ProjectGraph::default()),
-            Arc::new(ClassPath::default()),
+            Arc::new(ClassPaths::default()),
             Arc::new(Vec::new()),
         )
         .durability(salsa::Durability::MEDIUM)

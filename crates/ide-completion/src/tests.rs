@@ -2983,7 +2983,8 @@ fn complete_with(
         };
         let class_path = classfile::ClassPath::build(vec![Arc::new(jar)]);
         let ws = workspace(&fx.db);
-        ws.set_class_path(&mut fx.db).to(Arc::new(class_path));
+        ws.set_class_paths(&mut fx.db)
+            .to(Arc::new(base_db::ClassPaths::single(class_path)));
     }
     if !generated.is_empty() {
         let ws = workspace(&fx.db);
@@ -3028,7 +3029,8 @@ fn complete_with_types(
     };
     let class_path = classfile::ClassPath::build(vec![Arc::new(jar)]);
     let ws = workspace(&fx.db);
-    ws.set_class_path(&mut fx.db).to(Arc::new(class_path));
+    ws.set_class_paths(&mut fx.db)
+        .to(Arc::new(base_db::ClassPaths::single(class_path)));
     let (file, _, offset) = fx.position();
     completions(&fx.db, file, offset, config).items
 }

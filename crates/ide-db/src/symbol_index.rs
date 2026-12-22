@@ -620,32 +620,45 @@ fn binary_preference(binary_name: &str) -> (bool, u8) {
 }
 
 /// 依赖库和 JDK 里的公开类（不含匿名类、局部类）。同名的类按 [`binary_preference`] 排序。
-#[salsa::tracked]
-pub fn binary_class_index(db: &dyn Db) -> Arc<SymbolIndex> {
-    let class_path = workspace(db).class_path(db);
-    let summaries = class_path.summaries();
-    let mut indices: Vec<u32> = summaries
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_public() && !s.is_anonymous_or_local())
-        .map(|(idx, _)| idx as u32)
-        .collect();
-    // 稳定排序：同一档里保持类路径顺序；`NameIndex::build` 按名字排序也是稳定的
-    indices.sort_by_cached_key(|&idx| binary_preference(&summaries[idx as usize].name));
-    let items = indices
-        .into_iter()
-        .map(|idx| {
-            let summary = &summaries[idx as usize];
-            (
-                SmolStr::new(summary.simple_name()),
-                (idx, class_kind(summary)),
-            )
+pub fn binary_class_index(db: &dyn Db, platform: hir::Platform) -> Arc<SymbolIndex> {
+    tracked::binary_class_index(db, workspace(db), platform.index())
+}
+
+mod tracked {
+    use super::*;
+
+    // Same name as the public function, so query statistics keep reporting `binary_class_index`.
+    #[salsa::tracked]
+    pub(super) fn binary_class_index(
+        db: &dyn Db,
+        ws: base_db::Workspace,
+        platform: u32,
+    ) -> Arc<SymbolIndex> {
+        let class_path = ws.class_paths(db).view(platform);
+        let summaries = class_path.summaries();
+        let mut indices: Vec<u32> = summaries
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_public() && !s.is_anonymous_or_local())
+            .map(|(idx, _)| idx as u32)
+            .collect();
+        // 稳定排序：同一档里保持类路径顺序；`NameIndex::build` 按名字排序也是稳定的
+        indices.sort_by_cached_key(|&idx| binary_preference(&summaries[idx as usize].name));
+        let items = indices
+            .into_iter()
+            .map(|idx| {
+                let summary = &summaries[idx as usize];
+                (
+                    SmolStr::new(summary.simple_name()),
+                    (idx, class_kind(summary)),
+                )
+            })
+            .collect();
+        Arc::new(SymbolIndex {
+            class_path: class_path.clone(),
+            index: NameIndex::build(items),
         })
-        .collect();
-    Arc::new(SymbolIndex {
-        class_path: class_path.clone(),
-        index: NameIndex::build(items),
-    })
+    }
 }
 
 /// 工作区里没有源码、但常被静态导入的类：补全时即使还没有哪个文件导入过也会考虑它们的静态成员。
@@ -882,7 +895,7 @@ pub fn search_symbols(
         .map(|hit| to_symbol(hit, 5))
         .collect();
     if include_libraries {
-        let binary = binary_class_index(db);
+        let binary = binary_class_index(db, hir::Platform::of_workspace(db));
         res.extend(
             binary
                 .search(db, query, limit)

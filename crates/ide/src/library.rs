@@ -79,17 +79,17 @@ pub(crate) fn library_class_info(
     container: Option<u32>,
 ) -> Option<LibraryClassInfo> {
     let ws = workspace(db);
-    let class_path = ws.class_path(db);
+    let class_paths = ws.class_paths(db);
     let project = ws.project(db);
     let outermost = outermost_name(binary_name).to_owned();
-    if !class_path.contains(&outermost) {
+    if !class_paths.contains_any(&outermost) {
         return None;
     }
     let container_idx = container
-        .filter(|&idx| class_path.containers_of(&outermost).any(|c| c == idx))
-        .or_else(|| class_path.containers_of(&outermost).next());
+        .filter(|&idx| class_paths.containers_of_all(&outermost).any(|c| c == idx))
+        .or_else(|| class_paths.containers_of_all(&outermost).next());
     let container = container_idx
-        .and_then(|idx| class_path.container_path_at(idx as usize))
+        .and_then(|idx| class_paths.container_path_at(idx))
         .map(|p| p.to_path_buf());
     let sources = container
         .as_deref()
@@ -231,19 +231,25 @@ fn collect_imports(
 struct StubEnv<'a> {
     db: &'a dyn Db,
     platform: hir::Platform,
-    class_path: &'a classfile::ClassPath,
+    class_paths: &'a base_db::ClassPaths,
     container: Option<u32>,
 }
 
 impl decompiler::ClassEnv for StubEnv<'_> {
     fn class_bytes(&self, binary_name: &str) -> Option<Vec<u8>> {
         self.container
-            .and_then(|c| self.class_path.read_class_bytes_from(c, binary_name))
-            .or_else(|| self.class_path.read_class_bytes(binary_name))
+            .and_then(|c| self.class_paths.read_class_bytes_from(c, binary_name))
+            .or_else(|| {
+                self.class_paths
+                    .view(self.platform.index())
+                    .read_class_bytes(binary_name)
+            })
     }
 
     fn class_exists(&self, binary_name: &str) -> bool {
-        self.class_path.contains(binary_name)
+        self.class_paths
+            .view(self.platform.index())
+            .contains(binary_name)
     }
 
     fn is_generic(&self, binary_name: &str) -> bool {
@@ -588,7 +594,7 @@ pub(crate) fn class_stub(
             env: StubEnv {
                 db,
                 platform,
-                class_path: workspace(db).class_path(db),
+                class_paths: workspace(db).class_paths(db),
                 container,
             },
             names,

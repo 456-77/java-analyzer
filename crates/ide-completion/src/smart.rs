@@ -686,7 +686,7 @@ pub(crate) fn annotation_value_extras(acc: &mut Completions, ctx: &CompletionCon
     // 同包的类（多半是项目自己的异常，排在最前），加上候选里已有的类型（导入的、常用的
     // `java.lang` 类、输入前缀搜到的）。没输入前缀时表达式位置不列出同包里没用过的类
     let package = ctx.package.get_or_init(|| crate::item::file_package(ctx));
-    let own = hir::package_classes(db, package)
+    let own = hir::package_classes(db, ctx.platform, package)
         .into_iter()
         .filter(|name| Completions::matches(ctx, name))
         .map(|name| {

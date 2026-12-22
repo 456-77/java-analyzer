@@ -11,7 +11,6 @@ use base_db::{
     Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ModuleId, ProjectGraph,
     Scope, SourceRoot, SourceRootKind,
 };
-use classfile::ClassPath;
 use ide::{
     AnalysisHost, Change, CompletionConfig, DiagnosticsConfig, FileChange, FileId, FileKind,
     FilePosition, FileRange, NavFile, NavigationTarget, Severity, SourceChange,
@@ -56,7 +55,7 @@ fn scope_of(scope: LibScope) -> Scope {
 /// 所有场景共用的环境：JDK 的类路径只建一次。
 pub struct Env {
     graph: Arc<ProjectGraph>,
-    class_path: Arc<ClassPath>,
+    class_path: Arc<base_db::ClassPaths>,
     jdk_home: PathBuf,
     pub jdk: String,
 }
@@ -65,7 +64,7 @@ pub struct Env {
 pub struct Loaded {
     pub host: AnalysisHost,
     project: Arc<ProjectGraph>,
-    class_path: Arc<ClassPath>,
+    class_path: Arc<base_db::ClassPaths>,
     scratch: Option<PathBuf>,
 }
 
@@ -127,7 +126,7 @@ impl Env {
             libraries: Vec::new(),
             jdk: Some(jdk),
         };
-        let class_path = project_model::build_class_path(&graph);
+        let class_path = project_model::build_class_paths(&graph);
         Ok(Env {
             graph: Arc::new(graph),
             class_path: Arc::new(class_path),
@@ -329,13 +328,13 @@ impl Env {
         let class_path = if graph.libraries.is_empty() {
             self.class_path.clone()
         } else {
-            Arc::new(project_model::build_class_path(&graph))
+            Arc::new(project_model::build_class_paths(&graph))
         };
 
         let project = Arc::new(graph);
         let mut change = Change {
             project: Some(project.clone()),
-            class_path: Some(class_path.clone()),
+            class_paths: Some(class_path.clone()),
             ..Change::default()
         };
         let mut resources = Vec::new();
@@ -380,7 +379,7 @@ impl Env {
     pub fn load(&self, files: &[(String, String)]) -> AnalysisHost {
         let mut change = Change {
             project: Some(self.graph.clone()),
-            class_path: Some(self.class_path.clone()),
+            class_paths: Some(self.class_path.clone()),
             ..Change::default()
         };
         let mut resources = Vec::new();
@@ -616,7 +615,7 @@ impl Checker<'_> {
         let mut host = AnalysisHost::new();
         host.apply_change(Change {
             project: Some(self.loaded.project.clone()),
-            class_path: Some(self.loaded.class_path.clone()),
+            class_paths: Some(self.loaded.class_path.clone()),
             files,
             ..Change::default()
         });
@@ -1541,7 +1540,7 @@ impl Checker<'_> {
                 let mut host = AnalysisHost::new();
                 host.apply_change(Change {
                     project: Some(self.loaded.project.clone()),
-                    class_path: Some(self.loaded.class_path.clone()),
+                    class_paths: Some(self.loaded.class_path.clone()),
                     files: vec![(
                         FileId(0),
                         Some(FileChange::at_path(

@@ -252,13 +252,13 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
     }
 
     let start = Instant::now();
-    let class_path = project_model::build_class_path(&project.graph);
+    let class_path = project_model::build_class_paths(&project.graph);
     println!(
         "{}",
         base_db::tr!(
             "类路径: {} 个类（{:.2?}）",
             "Class path: {} classes ({:.2?})",
-            class_path.len(),
+            class_path.class_count(),
             start.elapsed()
         )
     );
@@ -282,7 +282,7 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
     let mut vfs = Vfs::default();
     let mut change = Change {
         project: Some(graph.clone()),
-        class_path: Some(Arc::new(class_path)),
+        class_paths: Some(Arc::new(class_path)),
         ..Change::default()
     };
     // Spring 配置文件：归到模块根是其最长前缀的那个模块

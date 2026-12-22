@@ -147,11 +147,11 @@ fn library_source_file(
     container: Option<u32>,
     outermost: SmolStr,
 ) -> Option<Arc<SourceFile>> {
-    let class_path = ws.class_path(db);
+    let class_paths = ws.class_paths(db);
     let project = ws.project(db);
     let container = container
-        .and_then(|idx| class_path.container_path_at(idx as usize))
-        .or_else(|| class_path.container_path(&outermost))?;
+        .and_then(|idx| class_paths.container_path_at(idx))
+        .or_else(|| class_paths.container_path(&outermost))?;
     let archive = match project.library_by_jar(container) {
         Some(library) => library.sources.clone()?,
         None => {

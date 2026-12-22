@@ -387,13 +387,13 @@ fn location_line(db: &dyn Db, file: base_db::SourceFile, def: &Definition) -> Op
                 ws.files(db).get(file.file_id(db)).map(|entry| entry.kind),
                 Some(base_db::FileKind::Library { container: None })
             );
-            if unknown_jar && ws.class_path(db).is_shadowed(&class.binary_name(db)) {
+            if unknown_jar && ws.class_paths(db).is_shadowed_any(&class.binary_name(db)) {
                 return None;
             }
             container
         }
     };
-    let jar = ws.class_path(db).container_path_at(container as usize)?;
+    let jar = ws.class_paths(db).container_path_at(container)?;
     // JDK 自己的 jar 也可能被列成依赖，路径里可能带 `..`（手动配置的相对 classpath）
     if project
         .jdk

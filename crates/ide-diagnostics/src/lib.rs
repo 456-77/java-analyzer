@@ -979,14 +979,14 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
     let platform = hir::Platform::of_file(db, file);
     let tree = hir::item_tree(db, file);
     let on_demand_ok = tree.imports.iter().filter(|i| i.is_on_demand).all(|i| {
-        package_exists(db, &i.segments.join("/"))
+        package_exists(db, platform, &i.segments.join("/"))
             || resolve_qualified_class(db, platform, &i.segments).is_some()
     });
     on_demand_ok
         && tree
             .module_imports
             .iter()
-            .all(|module| hir::module_graph(db).get(module).is_some())
+            .all(|module| hir::module_graph(db, platform).get(module).is_some())
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
@@ -1327,7 +1327,10 @@ fn unresolved_qualified_names(
             if known.contains(first_text.as_str()) {
                 return None;
             }
-            Prefix::Package(first_text.to_string(), package_exists(db, &first_text))
+            Prefix::Package(
+                first_text.to_string(),
+                package_exists(db, platform, &first_text),
+            )
         }
     };
     for (idx, name) in rest.iter().enumerate() {
@@ -1346,7 +1349,7 @@ fn unresolved_qualified_names(
                 let qualified = format!("{package}/{text}");
                 if let Some(class) = hir::lookup_class(db, platform, &qualified) {
                     Prefix::Class(class)
-                } else if package_exists(db, &qualified) {
+                } else if package_exists(db, platform, &qualified) {
                     Prefix::Package(qualified, true)
                 } else {
                     return Some(unresolved_segment(&names[..idx + 2], name));
@@ -1467,12 +1470,14 @@ fn import_diagnostics(
     let mut single_type: FxHashMap<String, String> = FxHashMap::default();
 
     let access = module_access::module_access(db, file);
+    // Only files in a named module need the module graph.
+    let access_graph = access.as_ref().map(|_| hir::module_graph(db, platform));
     for import in cu.imports() {
         let Some(name) = import.name() else { continue };
         // 模块导入：模块不存在、或者当前模块没有读取它时报错（类路径上一个模块也没有时说明没找到
         // JDK，不报）；不提示"未使用"
         if import.is_module() {
-            let graph = hir::module_graph(db);
+            let graph = hir::module_graph(db, platform);
             let module = name.text();
             if graph.get(&module).is_none() && !graph.is_empty() {
                 out.push(Diagnostic {
@@ -1577,18 +1582,15 @@ fn import_diagnostics(
         }
 
         // 命名模块里只能导入读得到、并且导出了的包里的类
-        if let Some(access) = &access {
-            let graph = hir::module_graph(db);
+        if let (Some(access), Some(graph)) = (&access, &access_graph) {
             let class_segments = if is_static && !on_demand {
                 &segments[..segments.len() - 1]
             } else {
                 &segments[..]
             };
             let message = match hir::resolve_qualified_class_visible(db, file, class_segments) {
-                Some(class) => access.check_class(db, &graph, class),
-                None if on_demand && !is_static => {
-                    access.check_package(&graph, &segments.join("/"))
-                }
+                Some(class) => access.check_class(db, graph, class),
+                None if on_demand && !is_static => access.check_package(graph, &segments.join("/")),
                 None => None,
             };
             if let Some(message) = message {
@@ -1689,7 +1691,7 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
     let Some(access) = module_access::module_access(db, file) else {
         return;
     };
-    let graph = hir::module_graph(db);
+    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     // 同一个成员里已经写出来的类型：那里已经报过，lambda 的目标类型不再重复报。javac 也只在

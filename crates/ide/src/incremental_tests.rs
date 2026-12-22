@@ -1088,18 +1088,20 @@ class F{i} {{}}
             )
         })
         .collect();
-    let old = Arc::new(classfile::ClassPath::default());
+    let old = Arc::new(base_db::ClassPaths::default());
     let mut host = AnalysisHost::new();
     host.apply_change(Change {
         files,
-        class_path: Some(old.clone()),
+        class_paths: Some(old.clone()),
         ..Change::default()
     });
     host.analysis().prime_caches().unwrap();
 
     // 重新导入：新的类路径，预热算出新一代结果，旧的那一代还留在 salsa 里
     host.apply_change(Change {
-        class_path: Some(Arc::new(classfile::ClassPath::default())),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(
+            classfile::ClassPath::default(),
+        ))),
         ..Change::default()
     });
     host.analysis().prime_caches().unwrap();
@@ -1109,8 +1111,9 @@ class F{i} {{}}
         host.analysis().diagnostics(file, &config).unwrap();
         host.analysis().file_structure(file).unwrap();
     }
+    // 查询结果里留着的是平台的类路径（`SymbolIndex` 等），不是外面的 `ClassPaths`
     let old = {
-        let weak = Arc::downgrade(&old);
+        let weak = Arc::downgrade(old.view(0));
         drop(old);
         weak
     };

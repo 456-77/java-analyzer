@@ -12,7 +12,6 @@ use std::{
 
 use anyhow::Context;
 use base_db::{ProjectGraph, SourceRootKind};
-use classfile::ClassPath;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ide::{Analysis, AnalysisHost, Change, FileChange, FileId, FileKind};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -65,7 +64,7 @@ pub enum Task {
         generation: u64,
         snapshot: library_snapshot::Snapshot,
         graph: Arc<ProjectGraph>,
-        class_path: Arc<ClassPath>,
+        class_path: Arc<base_db::ClassPaths>,
         fingerprint: u64,
         path_changed: u32,
         missing: Vec<String>,
@@ -75,7 +74,7 @@ pub enum Task {
 
 pub struct ProjectLoad {
     pub project: LoadedProject,
-    pub class_path: ClassPath,
+    pub class_path: base_db::ClassPaths,
     pub files: Vec<LoadedFile>,
     /// Spring 配置文件
     pub configs: Vec<LoadedFile>,
@@ -221,7 +220,7 @@ pub struct GlobalState {
     managed_fingerprint: Option<u64>,
     /// `replaceLibraries` 类路径构建的代号：新请求或重新导入后，旧的后台构建结果作废
     library_build_generation: u64,
-    class_path: Arc<ClassPath>,
+    class_path: Arc<base_db::ClassPaths>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
     build_files: Vec<PathBuf>,
@@ -294,7 +293,7 @@ impl GlobalState {
             library_snapshot: library_snapshot::Snapshot::default(),
             managed_fingerprint: None,
             library_build_generation: 0,
-            class_path: Arc::new(ClassPath::default()),
+            class_path: Arc::new(base_db::ClassPaths::default()),
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
             open_files: FxHashMap::default(),
@@ -914,7 +913,7 @@ impl GlobalState {
             // 目录容器要读并解析每个 class 文件，放到后台做，主循环才能继续处理编辑和取消。
             let tx = self.task_tx.clone();
             self.pool.spawn(Tier::Background, move || {
-                let class_path = Arc::new(project_model::build_class_path(&graph));
+                let class_path = Arc::new(project_model::build_class_paths(&graph));
                 let managed = library_snapshot::managed_library_ids(&graph, &snapshot);
                 let fingerprint = class_path.fingerprint_of(&managed);
                 let _ = tx.send(Task::LibrariesBuilt {
@@ -1207,12 +1206,12 @@ impl GlobalState {
         if self.loading {
             return;
         }
-        let class_path = Arc::new(project_model::build_class_path(&self.project));
+        let class_path = Arc::new(project_model::build_class_paths(&self.project));
         self.class_path = class_path.clone();
         // 物化过的库源码桩来自旧的类，重新打开时再生成
         self.libraries.clear();
         self.host.apply_change(Change {
-            class_path: Some(class_path),
+            class_paths: Some(class_path),
             ..Change::default()
         });
         self.refresh_client();
@@ -1348,7 +1347,7 @@ impl GlobalState {
                     .and_then(|(jar, class)| {
                         let idx = self.class_path.container_index(&jar)?;
                         self.class_path
-                            .containers_of(&class)
+                            .containers_of_all(&class)
                             .any(|c| c == idx)
                             .then_some(idx)
                     }),
@@ -1547,7 +1546,7 @@ impl GlobalState {
             .name("ja-project-load".to_owned())
             .spawn(move || {
                 let project = project_model::load_projects(&roots, &options);
-                let class_path = project_model::build_class_path(&project.graph);
+                let class_path = project_model::build_class_paths(&project.graph);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
                     .with_fallback(fallback_encoding);
                 let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
@@ -1744,7 +1743,7 @@ impl GlobalState {
             project.graph.modules.len(),
             project.graph.libraries.len(),
             files.len(),
-            class_path.len(),
+            class_path.class_count(),
         );
         self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
             .with_fallback(self.config.fallback_encoding());
@@ -1760,7 +1759,7 @@ impl GlobalState {
             self.class_path = Arc::new(class_path);
             self.managed_fingerprint = None;
         } else {
-            self.class_path = Arc::new(project_model::build_class_path(&self.project));
+            self.class_path = Arc::new(project_model::build_class_paths(&self.project));
             let managed =
                 library_snapshot::managed_library_ids(&self.project, &self.library_snapshot);
             self.managed_fingerprint = Some(self.class_path.fingerprint_of(&managed));
@@ -1795,7 +1794,7 @@ impl GlobalState {
             opened,
             kinds,
             project: Some(self.project.clone()),
-            class_path: Some(self.class_path.clone()),
+            class_paths: Some(self.class_path.clone()),
             // 模块编号可能变了：资源文件总是整体重建
             resources: Some(self.all_resources()),
         };
@@ -1968,7 +1967,7 @@ impl GlobalState {
                         kinds,
                         resources,
                         project: Some(self.project.clone()),
-                        class_path: Some(self.class_path.clone()),
+                        class_paths: Some(self.class_path.clone()),
                     });
                     self.refresh_client();
                 }

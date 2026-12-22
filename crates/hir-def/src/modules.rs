@@ -8,7 +8,7 @@ use base_db::{workspace, Db, SourceFile};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
-use crate::ClassId;
+use crate::{ClassId, Platform};
 
 /// 一个模块。包名是斜杠形式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,12 +95,12 @@ fn has_source_modules_tracked(db: &dyn Db, _ws: base_db::Workspace) -> bool {
     })
 }
 
-pub fn module_graph(db: &dyn Db) -> Arc<ModuleGraph> {
-    module_graph_tracked(db, workspace(db))
+pub fn module_graph(db: &dyn Db, platform: Platform) -> Arc<ModuleGraph> {
+    module_graph_tracked(db, workspace(db), platform.index())
 }
 
 #[salsa::tracked]
-fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<ModuleGraph> {
+fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> Arc<ModuleGraph> {
     let mut graph = ModuleGraph::default();
     // 工作区里的模块声明优先
     let chunks = crate::index::workspace_class_names(db);
@@ -122,7 +122,7 @@ fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<ModuleGraph
                 automatic: false,
             });
     }
-    let class_path = workspace(db).class_path(db);
+    let class_path = workspace(db).class_paths(db).view(platform);
     for module in class_path.modules() {
         let name = SmolStr::new(&module.name);
         graph
@@ -177,7 +177,7 @@ pub fn module_import_candidates(db: &dyn Db, file: SourceFile, name: &str) -> Ve
     if scope.module_imports().is_empty() {
         return Vec::new();
     }
-    let graph = module_graph(db);
+    let graph = module_graph(db, Platform::of_file(db, file));
     let mut res: Vec<ClassId> = Vec::new();
     for module in scope.module_imports() {
         let Some(packages) = graph.imported_packages(module) else {

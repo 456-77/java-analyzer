@@ -104,18 +104,18 @@ fn open_library_source_tracked(
 ) -> Option<(SourceFile, u32)> {
     let name = class.binary_name(db);
     let index = library_source_index(db);
-    let class_path = workspace(db).class_path(db);
+    let class_paths = workspace(db).class_paths(db);
     match class.copy_origin(db) {
         Some(CopyOrigin::Source(_)) => None,
         Some(CopyOrigin::Container(container)) => {
-            let is_primary_binary = class_path.containers_of(&name).next() == Some(container);
+            let is_primary_binary = class_paths.containers_of_all(&name).next() == Some(container);
             index.get_in_container(&name, container, is_primary_binary)
         }
         None => {
             if source_class_index(db).get(&name).is_some() {
                 return None;
             }
-            match class_path.containers_of(&name).next() {
+            match class_paths.containers_of_all(&name).next() {
                 Some(container) => index.get_in_container(&name, container, true),
                 // 只出现在打开的库源码文件里的类（不在类路径中）
                 None => index.get(&name),

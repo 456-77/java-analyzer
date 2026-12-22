@@ -77,7 +77,7 @@ fn mods_of(db: &dyn Db, def: &Definition, is_declaration: bool) -> HlMods {
 fn is_jdk_class(db: &dyn Db, class: hir::ClassId) -> bool {
     match hir::class_origin(db, class) {
         Some(hir::ClassOrigin::Binary { container }) => base_db::workspace(db)
-            .class_path(db)
+            .class_paths(db)
             .is_jdk_container(container),
         _ => false,
     }
