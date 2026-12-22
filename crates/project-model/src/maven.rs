@@ -6784,6 +6784,69 @@ The following files have been resolved:\n\
     }
 
     #[test]
+    fn unprefixed_coordinates_name_the_current_project() {
+        let dir = temp_dir("unprefixed-coordinates");
+        let repo = dir.join("repo");
+        let dep = |group: &str, artifact: &str, version: &str| {
+            format!(
+                "<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId>\
+                 {version}</dependency>"
+            )
+        };
+        let version = "<version>${version}</version>";
+        install_version(&repo, "managed", "2", "");
+        install_version(&repo, "lib-x", "2", "");
+        install_version(&repo, "explicit", "9", "");
+        // 父 POM 里的 `${version}` 按继承它的子项目插值，不是父 POM 自己的版本
+        let managed = dep("${groupId}", "managed", version);
+        install_version(
+            &repo,
+            "parent",
+            "1",
+            &format!(
+                "<packaging>pom</packaging><dependencyManagement><dependencies>{managed}\
+                 </dependencies></dependencyManagement>"
+            ),
+        );
+        let parent = "<parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                      <version>1</version></parent>";
+        let deps = dep("g", "managed", "") + &dep("${groupId}", "${artifactId}-x", version);
+        install_version(
+            &repo,
+            "lib",
+            "2",
+            &format!("{parent}<dependencies>{deps}</dependencies>"),
+        );
+        // 显式属性优先于同名的坐标
+        let deps = dep("g", "explicit", version);
+        install_version(
+            &repo,
+            "override",
+            "2",
+            &format!(
+                "<properties><version>9</version></properties><dependencies>{deps}</dependencies>"
+            ),
+        );
+
+        let two = "<version>2</version>";
+        let deps = dep("g", "lib", two) + &dep("g", "override", two);
+        let (libs, resolver) =
+            resolve_root(&dir, repo, &format!("<dependencies>{deps}</dependencies>"));
+        assert_eq!(
+            libs,
+            [
+                "g:lib:2",
+                "g:managed:2",
+                "g:lib-x:2",
+                "g:override:2",
+                "g:explicit:9"
+            ]
+        );
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parent_properties_interpolate_own_and_dependency_versions() {
         let dir = temp_dir("parent-props");
         let repo = dir.join("repo");
