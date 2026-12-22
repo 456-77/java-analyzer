@@ -1052,35 +1052,13 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // 用到的局部符号必须在语句之前就已声明（排除 `for` 的循环变量、同一条声明里靠前的变量、
     // 模式变量、lambda 形参）。整条语句变成声明（后缀 `.var`）不移动任何代码，语句内声明的
     // 局部符号照旧先于使用处，不受此约束。
-    let stmt_range = stmt.text_range();
-    let uses_inner_local = !whole_statement
-        && expr
-            .syntax()
-            .descendants()
-            .filter_map(ast::NameRef::cast)
-            .any(
-                |name_ref| match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
-                    Some(Definition::Local(local)) => {
-                        let decl = hir::infer(ctx.db, local.body).local(local.id).decl_range;
-                        // 声明在提取的表达式内部的 lambda 里（形参、lambda 体的局部变量）：
-                        // 作用域出不了这个 lambda，跟着表达式一起移动，不算未声明
-                        let in_extracted_lambda = expr
-                            .syntax()
-                            .descendants()
-                            .filter(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
-                            .any(|lambda| lambda.text_range().contains_range(decl));
-                        stmt_range.contains_range(decl) && !in_extracted_lambda
-                    }
-                    _ => false,
-                },
-            );
-    if uses_inner_local {
+    if !whole_statement && uses_inner_local(ctx, &expr, &stmt) {
         return;
     }
 
     let ty = ctx.sema.type_of_expr(ctx.file, &expr);
     // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
-    let (ty_text, imports) = match &ty {
+    let (ty_text, imports, filled) = match &ty {
         Some(Ty::Void) => return,
         Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
             let scope = enclosing_classes(ctx, expr.syntax());
@@ -1088,20 +1066,52 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let Some(imports) = fixes::imports_for_types(ctx, &[&filled], &stmt) else {
                 return;
             };
-            (filled.display(ctx.db), imports)
+            (filled.display(ctx.db), imports, Some(filled))
         }
         // `var` 要 Java 10，更低的级别退回 `Object`
         _ if ide_diagnostics::language_level(ctx.db, ctx.file).is_some_and(|l| l < 10) => {
-            ("Object".to_owned(), Vec::new())
+            ("Object".to_owned(), Vec::new(), None)
         }
-        _ => ("var".to_owned(), Vec::new()),
+        _ => ("var".to_owned(), Vec::new(), None),
     };
-    let name = fresh_local_name(&expr, &stmt);
-    let stmt_start = stmt_range.start();
-    let indent = ctx.indent_at(stmt_start);
-    let expr_text = expr.syntax().text().to_string();
-    let other_occurrences = occurrences::equivalent_occurrences(ctx, &expr, Some(&stmt));
-    let make_edits = |replace_all: bool| {
+    let decl_at = |at: &SyntaxNode, init: &ast::Expr, imports: Vec<TextEdit>| {
+        let start = at.text_range().start();
+        Declaration {
+            at: start,
+            indent: ctx.indent_at(start),
+            init: init.syntax().text().to_string(),
+            name: fresh_local_name(init, at),
+            imports,
+        }
+    };
+    let single = decl_at(&stmt, &expr, imports);
+    // 像 IDEA 一样，"替换全部"的声明放在第一处出现之前：选中的不是第一处时，声明的位置、
+    // 名字和 import 都按那一处算
+    let all = occurrences::occurrences(ctx, &expr);
+    let earlier = all
+        .as_ref()
+        .filter(|_| !whole_statement)
+        .and_then(|all| earlier_anchor(ctx, all, &expr, &stmt))
+        .and_then(|(first, anchor, others)| {
+            let imports = match &filled {
+                Some(ty) => fixes::imports_for_types(ctx, &[ty], &anchor)?,
+                None => Vec::new(),
+            };
+            Some((decl_at(&anchor, &first, imports), others))
+        });
+    let (all, other_occurrences) = match earlier {
+        Some((decl, others)) => (decl, others),
+        None => {
+            let others = all.map_or_else(Vec::new, |all| {
+                let mut others = all.after(ctx, &stmt);
+                others.retain(|r| *r != range);
+                others
+            });
+            (single.clone(), others)
+        }
+    };
+    let make_edits = |decl: &Declaration, others: &[TextRange]| {
+        let name = decl.name.as_str();
         let mut edits = if whole_statement {
             vec![TextEdit::insert(
                 range.start(),
@@ -1110,20 +1120,14 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         } else {
             vec![
                 TextEdit::insert(
-                    stmt_start,
-                    format!("{ty_text} {name} = {expr_text};\n{indent}"),
+                    decl.at,
+                    format!("{ty_text} {name} = {};\n{}", decl.init, decl.indent),
                 ),
-                TextEdit::replace(range, name.as_str()),
+                TextEdit::replace(range, name),
             ]
         };
-        if replace_all {
-            edits.extend(
-                other_occurrences
-                    .iter()
-                    .map(|range| TextEdit::replace(*range, name.as_str())),
-            );
-        }
-        edits.extend(imports.iter().cloned());
+        edits.extend(others.iter().map(|range| TextEdit::replace(*range, name)));
+        edits.extend(decl.imports.iter().cloned());
         edits.sort_by_key(|e| e.range.start());
         edits
     };
@@ -1139,7 +1143,7 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         "extract_variable",
         label,
         AssistKind::RefactorExtract,
-        make_edits(false),
+        make_edits(&single, &[]),
     ));
     let count = other_occurrences.len() + 1;
     if count > 1 {
@@ -1160,9 +1164,19 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             "extract_variable",
             label,
             AssistKind::RefactorExtract,
-            make_edits(true),
+            make_edits(&all, &other_occurrences),
         ));
     }
+}
+
+/// 提取出来的局部变量的声明：插在哪、缩进、初值、名字和要补的 import。
+#[derive(Clone)]
+struct Declaration {
+    at: TextSize,
+    indent: String,
+    init: String,
+    name: String,
+    imports: Vec<TextEdit>,
 }
 
 /// 把 `expr` 提到 `stmt` 之前，会不会和语句里原本先于它求值的部分（按源码顺序排在它前面的
@@ -1234,6 +1248,93 @@ fn reorders_evaluation(ctx: &AssistCtx<'_>, expr: &ast::Expr, stmt: &SyntaxNode)
             .iter()
             .any(|n| refactor::reads_mutable_state(ctx, n))
             || mentions(&earlier, &written_locals(&inner)))
+}
+
+/// 用到的局部符号是否在 `stmt` 里才声明（`for` 的循环变量、同一条声明里靠前的变量、
+/// 模式变量、lambda 形参）：声明放到 `stmt` 之前时还看不到它们。
+fn uses_inner_local(ctx: &AssistCtx<'_>, expr: &ast::Expr, stmt: &SyntaxNode) -> bool {
+    let stmt_range = stmt.text_range();
+    expr.syntax()
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+        .any(
+            |name_ref| match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
+                Some(Definition::Local(local)) => {
+                    let decl = hir::infer(ctx.db, local.body).local(local.id).decl_range;
+                    // 声明在提取的表达式内部的 lambda 里（形参、lambda 体的局部变量）：
+                    // 作用域出不了这个 lambda，跟着表达式一起移动，不算未声明
+                    let in_extracted_lambda = expr
+                        .syntax()
+                        .descendants()
+                        .filter(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
+                        .any(|lambda| lambda.text_range().contains_range(decl));
+                    stmt_range.contains_range(decl) && !in_extracted_lambda
+                }
+                _ => false,
+            },
+        )
+}
+
+/// 选中的 `expr` 前面还有等价的出现时，"替换全部"的声明位置：从最靠前的一处试起，取它自己
+/// 所在、直接位于块里的那条语句（选中那一处时单个提取用的也是它），要求这个块同时包含选中处、
+/// 那一处能提到语句之前、而且从那里替换仍然包括选中处。这样结果和直接选中那一处时的"替换全部"
+/// 一样（IDEA 的 `getAnchorElementForMultipleExpressions` 也把声明放在第一处之前）。返回那一处、
+/// 那条语句和除选中处之外要替换的范围；都不行时为 `None`，照旧从选中处所在的语句算。
+fn earlier_anchor(
+    ctx: &AssistCtx<'_>,
+    all: &occurrences::Occurrences,
+    expr: &ast::Expr,
+    stmt: &SyntaxNode,
+) -> Option<(ast::Expr, SyntaxNode, Vec<TextRange>)> {
+    if !all.selected_replaceable {
+        return None;
+    }
+    let selected = expr.syntax().text_range();
+    let mut tried: Vec<SyntaxNode> = Vec::new();
+    for first in all.exprs() {
+        let range = first.syntax().text_range();
+        if range.start() >= stmt.text_range().start() {
+            break;
+        }
+        let Some(anchor) = first.syntax().ancestors().find(|n| {
+            n.parent().is_some_and(|p| p.kind() == SyntaxKind::BLOCK)
+                && ast::Stmt::can_cast(n.kind())
+        }) else {
+            continue;
+        };
+        if tried.contains(&anchor)
+            || anchor
+                .parent()
+                .is_none_or(|block| !block.text_range().contains_range(selected))
+            || first
+                .syntax()
+                .parent()
+                .is_some_and(|p| p.kind() == SyntaxKind::EXPR_STMT)
+            || !hoistable(first.syntax(), &anchor)
+            // `this(...)` / `super(...)` 之前不能有语句（Java 25 以前）
+            || first
+                .syntax()
+                .ancestors()
+                .take_while(|n| *n != anchor)
+                .any(|n| n.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+        {
+            continue;
+        }
+        // 同一条语句里靠后的几处结果不会更好，被拒后不再试
+        if !all.keeps(ctx, &anchor, expr.syntax())
+            || reorders_evaluation(ctx, first, &anchor)
+            || uses_inner_local(ctx, first, &anchor)
+        {
+            tried.push(anchor);
+            continue;
+        }
+        let mut others = all.after(ctx, &anchor);
+        others.retain(|r| *r != selected && *r != range);
+        others.push(range);
+        others.sort_by_key(|r| r.start());
+        return Some((first.clone(), anchor, others));
+    }
+    None
 }
 
 /// 把 `expr` 提到 `stmt` 之前，它是否仍然恰好在原来的时机求值一次。

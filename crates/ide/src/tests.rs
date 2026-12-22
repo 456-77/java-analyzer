@@ -3405,6 +3405,115 @@ fn assist_extract_variable_replace_all_respects_resolution() {
 }
 
 #[test]
+fn assist_extract_variable_replace_all_from_later_occurrence() {
+    // #11892：选中的是后面的一处时，"替换全部"也要像 IDEA 一样从第一处算起，声明放在第一处之前。
+    let source = "class Req { int a() { return 1; } int b() { return 2; } }\nclass Ctx { Req req() { return new Req(); } }\nclass Main {\n    int f(Ctx ctx, boolean c) {\n        int x = ctx.req().a();\n        if (c) {\n            x += ctx.req().b();\n        }\n        return x + ctx.req().a();\n    }\n}\n";
+    let fx = fixture(source);
+    let start = source.rfind("ctx.req()").unwrap() as u32;
+    let range = crate::FileRange {
+        file_id: fx.file().file_id,
+        range: TextRange::new(start.into(), (start + "ctx.req()".len() as u32).into()),
+    };
+    let found: Vec<_> = crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == "extract_variable")
+        .collect();
+    let labels: Vec<_> = found.iter().map(|a| a.label.clone()).collect();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(labels[1].contains('3'), "{labels:?}");
+    assert_eq!(
+        apply_change(&fx, &found[1].change).remove(0).1,
+        "class Req { int a() { return 1; } int b() { return 2; } }\nclass Ctx { Req req() { return new Req(); } }\nclass Main {\n    int f(Ctx ctx, boolean c) {\n        Req req = ctx.req();\n        int x = req.a();\n        if (c) {\n            x += req.b();\n        }\n        return x + req.a();\n    }\n}\n"
+    );
+    // 只替换这一处的变体不变：声明仍放在选中这处所在的语句之前。
+    assert_eq!(
+        apply_change(&fx, &found[0].change).remove(0).1,
+        "class Req { int a() { return 1; } int b() { return 2; } }\nclass Ctx { Req req() { return new Req(); } }\nclass Main {\n    int f(Ctx ctx, boolean c) {\n        int x = ctx.req().a();\n        if (c) {\n            x += ctx.req().b();\n        }\n        Req req = ctx.req();\n        return x + req.a();\n    }\n}\n"
+    );
+}
+
+/// 选中 `needle` 的第 `index` 处（从 0 数）后，各个 `extract_variable` 变体的标题和结果。
+fn extract_variable_at(source: &str, needle: &str, index: usize) -> Vec<(String, String)> {
+    let fx = fixture(source);
+    let start = source
+        .match_indices(needle)
+        .nth(index)
+        .expect("没有这一处")
+        .0 as u32;
+    let range = crate::FileRange {
+        file_id: fx.file().file_id,
+        range: TextRange::new(start.into(), (start + needle.len() as u32).into()),
+    };
+    crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == "extract_variable")
+        .map(|a| (a.label.clone(), apply_change(&fx, &a.change).remove(0).1))
+        .collect()
+}
+
+#[test]
+fn assist_extract_variable_replace_all_same_from_every_occurrence() {
+    // 选哪一处（包括嵌套块里的那处）"替换全部"的结果都一样。
+    let source = "class Req { int a() { return 1; } int b() { return 2; } }\nclass Ctx { Req req() { return new Req(); } }\nclass Main {\n    int f(Ctx ctx, boolean c) {\n        int x = ctx.req().a();\n        x += ctx.req().b();\n        if (c) {\n            x += ctx.req().b();\n        }\n        return x + ctx.req().a();\n    }\n}\n";
+    let expected = "class Req { int a() { return 1; } int b() { return 2; } }\nclass Ctx { Req req() { return new Req(); } }\nclass Main {\n    int f(Ctx ctx, boolean c) {\n        Req req = ctx.req();\n        int x = req.a();\n        x += req.b();\n        if (c) {\n            x += req.b();\n        }\n        return x + req.a();\n    }\n}\n";
+    for index in 0..4 {
+        let variants = extract_variable_at(source, "ctx.req()", index);
+        assert_eq!(variants.len(), 2, "第 {index} 处: {variants:?}");
+        assert!(variants[1].0.contains('4'), "第 {index} 处: {variants:?}");
+        assert_eq!(variants[1].1, expected, "第 {index} 处");
+    }
+}
+
+#[test]
+fn assist_extract_variable_replace_all_not_hoisted_out_of_branch() {
+    // 第一处在 if 分支里：声明不能提到 if 之前（那样就不是有条件地求值了），从选中处算起。
+    let source = "class Ctx { int req() { return 1; } }\nclass Main {\n    int f(Ctx ctx, boolean c) {\n        int x = 0;\n        if (c) {\n            x = ctx.req();\n        }\n        x += ctx.req();\n        return x + ctx.req();\n    }\n}\n";
+    for index in 1..3 {
+        let variants = extract_variable_at(source, "ctx.req()", index);
+        assert_eq!(variants.len(), 2, "第 {index} 处: {variants:?}");
+        assert_eq!(
+            variants[1].1,
+            "class Ctx { int req() { return 1; } }\nclass Main {\n    int f(Ctx ctx, boolean c) {\n        int x = 0;\n        if (c) {\n            x = ctx.req();\n        }\n        int req = ctx.req();\n        x += req;\n        return x + req;\n    }\n}\n",
+            "第 {index} 处"
+        );
+    }
+}
+
+#[test]
+fn assist_extract_variable_replace_all_not_across_earlier_write() {
+    // 前面那处与选中处之间改了 `ctx`：从前面那处提取的值不能替换选中处。
+    let source = "class Ctx { int req() { return 1; } }\nclass Main {\n    int f(Ctx ctx, Ctx other) {\n        int x = ctx.req();\n        ctx = other;\n        x += ctx.req();\n        return x + ctx.req();\n    }\n}\n";
+    for index in 1..3 {
+        let variants = extract_variable_at(source, "ctx.req()", index);
+        assert_eq!(variants.len(), 2, "第 {index} 处: {variants:?}");
+        assert_eq!(
+            variants[1].1,
+            "class Ctx { int req() { return 1; } }\nclass Main {\n    int f(Ctx ctx, Ctx other) {\n        int x = ctx.req();\n        ctx = other;\n        int req = ctx.req();\n        x += req;\n        return x + req;\n    }\n}\n",
+            "第 {index} 处"
+        );
+    }
+}
+
+#[test]
+fn assist_extract_variable_replace_all_with_whole_statement_occurrence() {
+    // 有一处本身就是整条语句（`ctx.req();`）：替换成名字就不是合法的语句了。
+    let source = "class Ctx { int req() { return 1; } }\nclass Main {\n    int f(Ctx ctx) {\n        ctx.req();\n        int x = ctx.req();\n        return x + ctx.req();\n    }\n}\n";
+    for index in 1..3 {
+        for (label, text) in extract_variable_at(source, "ctx.req()", index) {
+            assert!(
+                !text.contains("        req;\n"),
+                "第 {index} 处 {label}: {text}"
+            );
+        }
+    } // 选最后一处：声明放在 `int x` 那条语句前面，跳过整条语句那一处
+    let variants = extract_variable_at(source, "ctx.req()", 2);
+    assert_eq!(
+        variants[1].1,
+        "class Ctx { int req() { return 1; } }\nclass Main {\n    int f(Ctx ctx) {\n        ctx.req();\n        int req = ctx.req();\n        int x = req;\n        return x + req;\n    }\n}\n"
+    );
+}
+
+#[test]
 fn assist_extract_variable_replace_all_stops_at_writes() {
     // 字段在两次出现之间被重新赋值：后面那次不能换成第一次提取的值。
     let source = "class Main {\n    int f() {\n        int result = value + value;\n        value = 2;\n        return result + value;\n    }\n    int value;\n}\n";
@@ -6284,4 +6393,52 @@ class Main { void fail() throws A, B {}
     let moved = assist(&fixture(source), "catch_alternative_to_throws").unwrap();
     assert!(moved.contains("throws B, A"), "{moved}");
     assert!(moved.contains("catch (B e) { throw e; }"), "{moved}");
+}
+
+#[test]
+fn assist_extract_variable_replace_all_skips_whole_statements() {
+    // 夹在中间的 `g();` 是一条语句，换成名字就不合法了：不替换它（switch 语句的 `-> g();` 也一样）。
+    let source = "class Main {\n    int g() { return 1; }\n    int f(int n) {\n        int x = g();\n        g();\n        switch (n) {\n            default -> g();\n        }\n        return x + g();\n    }\n}\n";
+    let variants = extract_variable_at(source, "g()", 4);
+    assert_eq!(
+        variants[1].1,
+        "class Main {\n    int g() { return 1; }\n    int f(int n) {\n        int g = g();\n        int x = g;\n        g();\n        switch (n) {\n            default -> g();\n        }\n        return x + g;\n    }\n}\n"
+    );
+    // switch 表达式里 `-> g();` 是值，照样替换；冒号形式的 `g();` 仍是语句。
+    let source = "class Main {\n    int g() { return 1; }\n    int f(int n) {\n        int x = g();\n        return switch (n) {\n            default -> g();\n        };\n    }\n}\n";
+    let variants = extract_variable_at(source, "g()", 1);
+    assert_eq!(
+        variants[1].1,
+        "class Main {\n    int g() { return 1; }\n    int f(int n) {\n        int g = g();\n        int x = g;\n        return switch (n) {\n            default -> g;\n        };\n    }\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_keeps_colon_switch_statements() {
+    // switch 表达式的冒号分支里 `g();` 仍是一条语句，不能换成名字。
+    let source = "class Main {\n    int g() { return 1; }\n    int f(int n) {\n        int x = g();\n        int z = switch (n) {\n            default:\n                g();\n                yield 2;\n        };\n        return x + z + g();\n    }\n}\n";
+    for index in 1..4 {
+        for (label, text) in extract_variable_at(source, "g()", index) {
+            assert!(
+                !text.contains("        g;\n"),
+                "第 {index} 处 {label}: {text}"
+            );
+        }
+    }
+    let variants = extract_variable_at(source, "g()", 3);
+    assert_eq!(
+        variants[1].1,
+        "class Main {\n    int g() { return 1; }\n    int f(int n) {\n        int g = g();\n        int x = g;\n        int z = switch (n) {\n            default:\n                g();\n                yield 2;\n        };\n        return x + z + g;\n    }\n}\n"
+    );
+}
+
+#[test]
+fn assist_extract_variable_replace_all_not_before_constructor_call() {
+    // 声明不能放到 `this(...)` 前面：从后面选中时照旧从 `int a` 那条语句算。
+    let source = "class Main {\n    static int sg() { return 1; }\n    static void use(int x) {}\n    Main(int a) {}\n    Main() {\n        this(sg());\n        int a = sg();\n        use(sg());\n    }\n}\n";
+    let variants = extract_variable_at(source, "sg()", 2);
+    assert_eq!(
+        variants[1].1,
+        "class Main {\n    static int sg() { return 1; }\n    static void use(int x) {}\n    Main(int a) {}\n    Main() {\n        this(sg());\n        int sg = sg();\n        int a = sg;\n        use(sg);\n    }\n}\n"
+    );
 }

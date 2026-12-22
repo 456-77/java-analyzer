@@ -5,6 +5,8 @@
 //! （方法、构造器、初始化块、字段初值）里找，并且不跨 lambda / 匿名类，也不把出现位置
 //! 从读变成写。
 
+use std::cell::RefCell;
+
 use hir::Definition;
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -13,6 +15,77 @@ use syntax::{
 };
 
 use super::AssistCtx;
+
+/// 与选中的表达式等价、可以一起替换的出现位置（含它自己），按位置排序。
+pub(super) struct Occurrences {
+    exprs: Vec<ast::Expr>,
+    reads: FxHashSet<Definition>,
+    /// 选中的那一处本身也能作为别处提取时的替换位置（不在写入位置、switch 标签里等）。
+    pub(super) selected_replaceable: bool,
+    /// 各个块里可能改变表达式的值的写入位置（排好序），按块算一次：换一条锚点语句时只按位置找
+    block_changes: RefCell<Vec<(SyntaxNode, std::rc::Rc<Vec<TextSize>>)>>,
+}
+
+impl Occurrences {
+    /// 全部出现的表达式，含选中的那一处。
+    pub(super) fn exprs(&self) -> &[ast::Expr] {
+        &self.exprs
+    }
+
+    /// 声明插在 `anchor` 那条语句前面时可以替换的出现位置：只取它所在块里、它之后的，
+    /// 不进入它之后才开始的循环，也不跨过对表达式读到的符号的写入。
+    pub(super) fn after(&self, ctx: &AssistCtx<'_>, anchor: &SyntaxNode) -> Vec<TextRange> {
+        self.exprs
+            .iter()
+            .filter(|candidate| self.keeps(ctx, anchor, candidate.syntax()))
+            .map(|candidate| candidate.syntax().text_range())
+            .collect()
+    }
+
+    /// 声明插在 `anchor` 前面时 `candidate` 处能不能换成变量。
+    pub(super) fn keeps(
+        &self,
+        ctx: &AssistCtx<'_>,
+        anchor: &SyntaxNode,
+        candidate: &SyntaxNode,
+    ) -> bool {
+        let range = candidate.text_range();
+        if !dominated_by(range, anchor) || enters_later_loop(candidate, anchor) {
+            return false;
+        }
+        let stmt_range = anchor.text_range();
+        // 声明之后第一次可能改变表达式的值的写入：候选位置在它之后就不可替换；它在同一条语句
+        // 里时，语句里的候选也不可靠，因为声明在语句之前求值，候选可能在那次写入的任意一边
+        let changes = self.changes_in(ctx, anchor);
+        let first_change = changes
+            .get(changes.partition_point(|at| *at < stmt_range.start()))
+            .copied();
+        if stmt_range.contains_range(range) {
+            first_change.is_none_or(|at| !stmt_range.contains(at))
+        } else {
+            first_change.is_none_or(|at| at >= range.start())
+        }
+    }
+
+    fn changes_in(&self, ctx: &AssistCtx<'_>, anchor: &SyntaxNode) -> std::rc::Rc<Vec<TextSize>> {
+        let Some(block) = anchor.parent().filter(|_| !self.reads.is_empty()) else {
+            return Default::default();
+        };
+        let mut cache = self.block_changes.borrow_mut();
+        if let Some((_, changes)) = cache.iter().find(|(b, _)| *b == block) {
+            return changes.clone();
+        }
+        let mut changes: Vec<TextSize> = writes_in(ctx, &block)
+            .into_iter()
+            .filter(|w| w.may_change(&self.reads))
+            .map(|w| w.at)
+            .collect();
+        changes.sort();
+        let changes = std::rc::Rc::new(changes);
+        cache.push((block, changes.clone()));
+        changes
+    }
+}
 
 /// 与 `expr` 等价、可以被同一个提取结果替换的表达式范围（不含 `expr` 自身），按位置排序。
 ///
@@ -23,33 +96,39 @@ pub(super) fn equivalent_occurrences(
     expr: &ast::Expr,
     anchor: Option<&SyntaxNode>,
 ) -> Vec<TextRange> {
+    let Some(all) = occurrences(ctx, expr) else {
+        return Vec::new();
+    };
+    let selected = expr.syntax().text_range();
+    let ranges = match anchor {
+        Some(stmt) => all.after(ctx, stmt),
+        None => all
+            .exprs()
+            .iter()
+            .map(|e| e.syntax().text_range())
+            .collect(),
+    };
+    ranges.into_iter().filter(|r| *r != selected).collect()
+}
+
+/// `expr` 和与它等价的出现位置；`expr` 本身不能替换时为 `None`。
+pub(super) fn occurrences(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> Option<Occurrences> {
     if !replaceable(expr) {
-        return Vec::new();
+        return None;
     }
-    let Some(body) = ctx.sema.body_of(ctx.file, expr.syntax()) else {
-        return Vec::new();
-    };
-    let Some(scope) = member_scope(expr.syntax()) else {
-        return Vec::new();
-    };
+    let body = ctx.sema.body_of(ctx.file, expr.syntax())?;
+    let scope = member_scope(expr.syntax())?;
     let boundary = nested_boundary(expr.syntax(), &scope);
-    let Some(selected_ty) = ctx.sema.type_of_expr(ctx.file, expr) else {
-        return Vec::new();
-    };
-    let reads = read_definitions(ctx, expr);
-    // 声明之后对表达式读到的符号的写入：候选位置在写入之后就不可替换。
-    let writes = match anchor {
-        Some(stmt) if !reads.is_empty() => writes_from(ctx, stmt),
-        _ => Vec::new(),
-    };
-    let selected_range = expr.syntax().text_range();
-    let mut accepted: Vec<TextRange> = Vec::new();
+    let selected_ty = ctx.sema.type_of_expr(ctx.file, expr)?;
+    let mut exprs = vec![expr.clone()];
     for candidate in scope.descendants().filter_map(ast::Expr::cast) {
         let range = candidate.syntax().text_range();
-        if range == selected_range || range.intersect(selected_range).is_some() {
-            continue;
-        }
-        if accepted.iter().any(|r| r.intersect(range).is_some()) {
+        // 前序遍历：与已收下的重叠只可能是选中处或最后收下的那一处
+        if [exprs.first(), exprs.last()]
+            .into_iter()
+            .flatten()
+            .any(|e| e.syntax().text_range().intersect(range).is_some())
+        {
             continue;
         }
         if !replaceable(&candidate) || ctx.sema.body_of(ctx.file, candidate.syntax()) != Some(body)
@@ -71,26 +150,15 @@ pub(super) fn equivalent_occurrences(
         if excluded_context(candidate.syntax(), &scope) {
             continue;
         }
-        if let Some(stmt) = anchor {
-            if !dominated_by(range, stmt) || enters_later_loop(candidate.syntax(), stmt) {
-                continue;
-            }
-            let stmt_range = stmt.text_range();
-            let in_stmt = stmt_range.contains_range(range);
-            let changed = writes.iter().any(|w| {
-                w.may_change(&reads)
-                    // 同一条语句里的候选：任何可能改变值的写入都不可靠，因为声明在语句之前
-                    // 求值，候选可能在那次写入的任意一边
-                    && if in_stmt { stmt_range.contains(w.at) } else { w.at < range.start() }
-            });
-            if changed {
-                continue;
-            }
-        }
-        accepted.push(range);
+        exprs.push(candidate);
     }
-    accepted.sort_by_key(|r| r.start());
-    accepted
+    exprs.sort_by_key(|e| e.syntax().text_range().start());
+    Some(Occurrences {
+        exprs,
+        reads: read_definitions(ctx, expr),
+        selected_replaceable: !is_write_context(expr) && !excluded_context(expr.syntax(), &scope),
+        block_changes: RefCell::default(),
+    })
 }
 
 /// 能被变量 / 常量 / 字段名替换的表达式：本身或内部含有写入（赋值、`++` / `--`）的不行，
@@ -163,11 +231,24 @@ fn nested_boundary(node: &SyntaxNode, scope: &SyntaxNode) -> Option<TextRange> {
         .map(|n| n.text_range())
 }
 
-/// 换成普通名字后会出错的上下文：switch 标签（要求常量）和注解参数。
+/// 换成普通名字后会出错的上下文：switch 标签（要求常量）、注解参数，以及本身就是一条语句的
+/// 调用 / `new`（`g();` 换成 `g;` 不是语句；switch 表达式里 `-> g();` 的值除外）。
 fn excluded_context(node: &SyntaxNode, scope: &SyntaxNode) -> bool {
-    node.ancestors()
-        .take_while(|n| n != scope)
-        .any(|n| matches!(n.kind(), SyntaxKind::SWITCH_LABEL | SyntaxKind::ANNOTATION))
+    let whole_statement = node.parent().is_some_and(|stmt| {
+        stmt.kind() == SyntaxKind::EXPR_STMT
+            && !stmt
+                .parent()
+                .and_then(ast::SwitchCase::cast)
+                .filter(|case| case.is_arrow())
+                .and_then(|case| case.syntax().parent())
+                .and_then(|block| block.parent())
+                .is_some_and(|switch| switch.kind() == SyntaxKind::SWITCH_EXPR)
+    });
+    whole_statement
+        || node
+            .ancestors()
+            .take_while(|n| n != scope)
+            .any(|n| matches!(n.kind(), SyntaxKind::SWITCH_LABEL | SyntaxKind::ANNOTATION))
 }
 
 /// 声明插在 `stmt` 前面后，`range` 处的名字是否一定已经在作用域里。
@@ -211,18 +292,11 @@ impl Write {
     }
 }
 
-/// `stmt` 起到块末尾对某个目标的所有写入（赋值、`++` / `--`）。
-fn writes_from(ctx: &AssistCtx<'_>, stmt: &SyntaxNode) -> Vec<Write> {
-    let Some(block) = stmt.parent() else {
-        return Vec::new();
-    };
-    let from = stmt.text_range().start();
+/// 块里对某个目标的所有写入（赋值、`++` / `--`）。
+fn writes_in(ctx: &AssistCtx<'_>, block: &SyntaxNode) -> Vec<Write> {
     let mut writes = Vec::new();
     for node in block.descendants() {
         let start = node.text_range().start();
-        if start < from {
-            continue;
-        }
         if let Some(assign) = ast::AssignExpr::cast(node.clone()) {
             if let Some(lhs) = assign.lhs() {
                 writes.push(Write {
