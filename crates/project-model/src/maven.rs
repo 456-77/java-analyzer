@@ -1200,7 +1200,14 @@ fn interpolate(value: &str, properties: &FxHashMap<String, String>) -> String {
             break;
         };
         let key = &current[start + 2..start + len];
-        let Some(replacement) = properties.get(key) else {
+        // Maven 先查显式属性，再把无前缀的坐标解析为当前项目的字段。
+        // 不能把这些别名写入 properties，否则子模块会继承父项目的坐标。
+        let Some(replacement) = properties.get(key).or_else(|| match key {
+            "groupId" => properties.get("project.groupId"),
+            "artifactId" => properties.get("project.artifactId"),
+            "version" => properties.get("project.version"),
+            _ => None,
+        }) else {
             break;
         };
         current = format!(
