@@ -1226,7 +1226,10 @@ false`), other threads keep running, and stepping or continuing that thread leav
 alone. The
 adapter supports continue, step over, step in, step out and pause, with source for
 workspace files, files where breakpoints were set, and `-sources.jar` archives beside class
-path jars (`sourceReference` for archive entries). Stack frame names include the fully
+path jars (`sourceReference` for archive entries). A library class without a sources archive
+is decompiled from its class file; its frames point at the declaration of the method, not at
+the statement. A sources jar that appears during the session is used from the next
+`stackTrace` request on. Stack frame names include the fully
 qualified class name. It shows threads, stack frames, locals, `this`, static and instance
 fields, arrays, and string and boxed values. You can set variables from an expression.
 

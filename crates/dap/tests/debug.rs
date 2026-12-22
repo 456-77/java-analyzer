@@ -1691,6 +1691,95 @@ fn external_jar_frames_use_breakpoint_source_and_sibling_sources_jar() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// 没有源码包的库类：栈帧给出反编译的源码，行号是方法声明所在的行；会话期间有了
+/// `-sources.jar` 之后改用它。
+#[test]
+fn library_frames_without_sources_are_decompiled() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("decompiled-frames");
+    let app_source = dir.join("app/com/example/App.java");
+    write(&app_source, EXTERNAL_APP_JAVA);
+    let lib_src = dir.join("orders-src");
+    let order = lib_src.join("com/example/orders/Order.java");
+    let order_book = lib_src.join("com/example/orders/OrderBook.java");
+    write(&order, ORDER_JAVA);
+    write(&order_book, ORDER_BOOK_JAVA);
+    let lib_classes = dir.join("orders-classes");
+    javac(&jdk, &lib_classes, &[&order, &order_book]);
+    let lib = dir.join("lib");
+    create_jar(&jdk, &lib.join("orders.jar"), &lib_classes);
+    let app_out = dir.join("app-classes");
+    std::fs::create_dir_all(&app_out).unwrap();
+    let status = Command::new(tool(&jdk, "javac"))
+        .args(["-encoding", "UTF-8", "-g", "-cp"])
+        .arg(lib.join("orders.jar"))
+        .arg("-d")
+        .arg(&app_out)
+        .arg(&app_source)
+        .status()
+        .expect("无法运行 javac");
+    assert!(status.success(), "javac 失败");
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "com.example.App",
+            "projectRoot": dir.join("app"),
+            "classPaths": [app_out, lib.join("orders.jar")],
+            "sourcePaths": [dir.join("app")],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": order_book}, "breakpoints": [{"line": 10}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    client.request("stepIn", json!({"threadId": thread}));
+    let thread = client.wait_stopped("step");
+
+    let body = client.request("stackTrace", json!({"threadId": thread, "levels": 1}));
+    let top = &body["stackFrames"][0];
+    assert_eq!(top["name"], json!("com.example.orders.Order.create"));
+    assert_eq!(top["source"]["name"], json!("Order.java"));
+    assert!(
+        top["source"]["origin"]
+            .as_str()
+            .unwrap()
+            .contains("orders.jar"),
+        "{top}"
+    );
+    let decompiled = top["source"]["sourceReference"].clone();
+    let content = client.request("source", json!({"sourceReference": decompiled}));
+    let content = content["content"].as_str().unwrap();
+    let line = top["line"].as_u64().unwrap() as usize;
+    assert!(
+        content.lines().nth(line - 1).unwrap().contains(" create("),
+        "{line}: {content}"
+    );
+
+    // 源码包下载好了
+    create_jar(&jdk, &lib.join("orders-sources.jar"), &lib_src);
+    let body = client.request("stackTrace", json!({"threadId": thread, "levels": 1}));
+    let top = &body["stackFrames"][0];
+    assert_eq!(top["line"], json!(9));
+    assert_eq!(top["source"]["origin"], json!("orders-sources.jar"));
+    let reference = top["source"]["sourceReference"].clone();
+    let content = client.request("source", json!({"sourceReference": reference}));
+    assert_eq!(content["content"], json!(ORDER_JAVA));
+    // 已经打开的反编译文本仍然取得到
+    let content = client.request("source", json!({"sourceReference": decompiled}));
+    assert!(content["content"].as_str().unwrap().contains("class Order"));
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn launch_maven_project_without_class_paths() {
     let jdk = require_jdk!();

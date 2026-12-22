@@ -93,6 +93,56 @@ fn compile(file: &str, src: &str, debug_info: bool) -> Option<HashMap<String, Ve
     Some(classes)
 }
 
+/// 类和方法的声明所在的行：每一行都写着对应的名字。
+#[test]
+fn declaration_lines() {
+    let src = r#"package demo;
+import java.util.List;
+public class Lines {
+    static int count;
+    static { count = List.of(1, 2).size(); }
+    int value;
+    public Lines(int value) { this.value = value; }
+    @Deprecated
+    public int get() { return value; }
+    int get(int plus) { return value + plus; }
+    static class Inner {
+        void run() { System.out.println(count); }
+    }
+}
+"#;
+    let Some(classes) = compile("Lines.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let bytes = env.classes["demo/Lines"].clone();
+    let (text, decls) =
+        crate::decompile_class_with_lines(&bytes, &env, &mut DecompileStats::default()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let line = |class: &str, method: Option<(&str, &str)>| {
+        let decl = decls
+            .iter()
+            .find(|d| d.class == class && d.method.as_ref().map(|(n, d)| (&**n, &**d)) == method)
+            .unwrap_or_else(|| panic!("没有 {class} {method:?}: {decls:?}"));
+        lines[decl.line as usize - 1].trim()
+    };
+    let starts =
+        |actual: &str, expected: &str| assert!(actual.starts_with(expected), "{actual}\n{text}");
+    starts(line("demo/Lines", None), "public class Lines {");
+    starts(line("demo/Lines", Some(("<clinit>", "()V"))), "static {");
+    starts(
+        line("demo/Lines", Some(("<init>", "(I)V"))),
+        "public Lines(int value)",
+    );
+    starts(line("demo/Lines", Some(("get", "()I"))), "public int get()");
+    starts(
+        line("demo/Lines", Some(("get", "(I)I"))),
+        "int get(int plus)",
+    );
+    starts(line("demo/Lines$Inner", None), "static class Inner {");
+    starts(line("demo/Lines$Inner", Some(("run", "()V"))), "void run()");
+}
+
 /// 反编译 `class`，检查没有语法错误、每个方法都反编译成功，返回源码。
 fn decompile(src: &str, class: &str, debug_info: bool) -> Option<String> {
     let file = format!("{}.java", class.rsplit('/').next().unwrap());

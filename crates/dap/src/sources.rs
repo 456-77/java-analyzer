@@ -7,11 +7,14 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    rc::Rc,
     thread::JoinHandle,
 };
 
-use base_db::tr;
+use base_db::{tr, JdkInfo};
 use syntax::ast::{self, AstNode};
+
+use crate::decompiled::{Decompiled, LibraryClasses};
 
 /// 读源文件；非 UTF-8 的字节（GBK 等编码的注释、字符串）换成 U+FFFD。这里只用到包名、
 /// 类名和 import，不必按工程的编码解码。
@@ -261,8 +264,16 @@ pub struct SourceLocator {
     /// 等到第一次停下、显示调用栈时才建，会卡住整个调试会话（继续执行也要等它建完）
     index: Option<ArchiveIndex>,
     /// 已分配的 `sourceReference`：下标 + 1 就是引用号
-    references: Vec<(usize, String)>,
+    references: Vec<Reference>,
     cache: HashMap<String, Option<FoundSource>>,
+    /// 没有源码的库类从这里反编译
+    classes: LibraryClasses,
+}
+
+enum Reference {
+    /// (源码包下标, 条目名)
+    Archive(usize, String),
+    Decompiled(Rc<Decompiled>),
 }
 
 impl SourceLocator {
@@ -296,6 +307,53 @@ impl SourceLocator {
             index,
             ..SourceLocator::default()
         }
+    }
+
+    /// 调试目标类路径上的 jar 和 JDK：没有源码的类从里面取 class 文件反编译。
+    pub fn set_libraries(&mut self, jars: Vec<PathBuf>, jdk: Option<JdkInfo>) {
+        let mut unique: Vec<PathBuf> = Vec::new();
+        for jar in jars {
+            if jar.is_file() && !unique.contains(&jar) {
+                unique.push(jar);
+            }
+        }
+        self.classes = LibraryClasses::new(unique, jdk);
+    }
+
+    /// 类所在的 jar 在会话开始之后才有了源码包（语言服务器跳转时会下载）：加进来，返回是否加了。
+    pub fn add_new_sources(&mut self, class_name: &str) -> bool {
+        let Some(sources) = self
+            .classes
+            .container_of(class_name)
+            .and_then(|jar| project_model::local_sources(&jar))
+            .filter(|sources| !self.archives.contains(sources))
+        else {
+            return false;
+        };
+        let mut index = self.take_index();
+        self.archives.push(sources);
+        index_archive(&mut index, &self.archives, self.archives.len() - 1);
+        self.index = Some(ArchiveIndex::Ready(index));
+        self.cache.retain(|_, found| found.is_some());
+        true
+    }
+
+    /// 反编译类（Java 名字），返回它的 `sourceReference`。
+    pub(crate) fn decompile(&mut self, class_name: &str) -> Option<(i64, Rc<Decompiled>)> {
+        let decompiled = self.classes.decompile(class_name)?;
+        let known = self
+            .references
+            .iter()
+            .position(|r| matches!(r, Reference::Decompiled(d) if Rc::ptr_eq(d, &decompiled)));
+        let reference = match known {
+            Some(i) => i as i64 + 1,
+            None => {
+                self.references
+                    .push(Reference::Decompiled(Rc::clone(&decompiled)));
+                self.references.len() as i64
+            }
+        };
+        Some((reference, decompiled))
     }
 
     /// 记下一个已知源文件（比如源码根之外的断点文件）：源码根里找不到时返回它。
@@ -345,26 +403,30 @@ impl SourceLocator {
         files
     }
 
+    fn take_index(&mut self) -> Index {
+        match self.index.take() {
+            Some(ArchiveIndex::Ready(index)) => index,
+            Some(ArchiveIndex::Building(handle)) => handle.join().unwrap_or_default(),
+            None => build_index(&self.archives),
+        }
+    }
+
     fn find_in_archives(&mut self, relative: &str) -> Option<FoundSource> {
         if self.archives.is_empty() {
             return None;
         }
-        let index = match self.index.take() {
-            Some(ArchiveIndex::Ready(index)) => index,
-            Some(ArchiveIndex::Building(handle)) => handle.join().unwrap_or_default(),
-            None => build_index(&self.archives),
-        };
+        let index = self.take_index();
         let found = index.get(relative).cloned();
         self.index = Some(ArchiveIndex::Ready(index));
         let (archive, entry) = found?;
         let reference = match self
             .references
             .iter()
-            .position(|(a, e)| *a == archive && *e == entry)
+            .position(|r| matches!(r, Reference::Archive(a, e) if *a == archive && *e == entry))
         {
             Some(i) => i as i64 + 1,
             None => {
-                self.references.push((archive, entry));
+                self.references.push(Reference::Archive(archive, entry));
                 self.references.len() as i64
             }
         };
@@ -372,9 +434,9 @@ impl SourceLocator {
         Some(FoundSource::Archive { reference, name })
     }
 
-    /// 源码包条目的内容。
+    /// 源码包条目的内容，或者反编译的文本。
     pub fn read_reference(&self, reference: i64) -> anyhow::Result<String> {
-        let (archive, entry) = usize::try_from(reference - 1)
+        let found = usize::try_from(reference - 1)
             .ok()
             .and_then(|i| self.references.get(i))
             .ok_or_else(|| {
@@ -383,6 +445,10 @@ impl SourceLocator {
                     "Unknown sourceReference {reference}"
                 ))
             })?;
+        let (archive, entry) = match found {
+            Reference::Archive(archive, entry) => (archive, entry),
+            Reference::Decompiled(decompiled) => return Ok(decompiled.text.clone()),
+        };
         let file = File::open(&self.archives[*archive])?;
         let mut zip = zip::ZipArchive::new(file)?;
         let mut content = String::new();
@@ -392,8 +458,10 @@ impl SourceLocator {
 
     /// 源码包所在路径（显示给用户看来源）。
     pub fn reference_origin(&self, reference: i64) -> Option<&Path> {
-        let (archive, _) = self.references.get(usize::try_from(reference - 1).ok()?)?;
-        Some(&self.archives[*archive])
+        match self.references.get(usize::try_from(reference - 1).ok()?)? {
+            Reference::Archive(archive, _) => Some(&self.archives[*archive]),
+            Reference::Decompiled(decompiled) => Some(&decompiled.container),
+        }
     }
 }
 
@@ -406,39 +474,44 @@ enum ArchiveIndex {
 
 fn build_index(archives: &[PathBuf]) -> Index {
     let mut index: HashMap<String, (usize, String)> = HashMap::new();
-    for (i, path) in archives.iter().enumerate() {
-        let names = match entry_names(path) {
-            Ok(names) => names,
-            // 读不懂的目录结构交给 zip 库
-            Err(_) => match File::open(path).map(zip::ZipArchive::new) {
-                Ok(Ok(zip)) => zip.file_names().map(str::to_owned).collect(),
-                _ => continue,
-            },
-        };
-        for name in &names {
-            if !name.ends_with(".java") {
-                continue;
-            }
-            index
-                .entry(name.to_owned())
-                .or_insert_with(|| (i, name.to_owned()));
-            // JDK 的 src.zip 按模块分目录：`java.base/java/lang/String.java`
-            if let Some((first, rest)) = name.split_once('/') {
-                if first.contains('.') {
-                    index
-                        .entry(rest.to_owned())
-                        .or_insert_with(|| (i, name.to_owned()));
-                }
+    for i in 0..archives.len() {
+        index_archive(&mut index, archives, i);
+    }
+    index
+}
+
+fn index_archive(index: &mut Index, archives: &[PathBuf], i: usize) {
+    let path = &archives[i];
+    let names = match entry_names(path) {
+        Ok(names) => names,
+        // 读不懂的目录结构交给 zip 库
+        Err(_) => match File::open(path).map(zip::ZipArchive::new) {
+            Ok(Ok(zip)) => zip.file_names().map(str::to_owned).collect(),
+            _ => return,
+        },
+    };
+    for name in &names {
+        if !name.ends_with(".java") {
+            continue;
+        }
+        index
+            .entry(name.to_owned())
+            .or_insert_with(|| (i, name.to_owned()));
+        // JDK 的 src.zip 按模块分目录：`java.base/java/lang/String.java`
+        if let Some((first, rest)) = name.split_once('/') {
+            if first.contains('.') {
+                index
+                    .entry(rest.to_owned())
+                    .or_insert_with(|| (i, name.to_owned()));
             }
         }
     }
-    index
 }
 
 /// 源码包里所有条目的名字：只读文件末尾的中央目录，一次读进内存再解析。
 /// `zip::ZipArchive::new` 每个条目要好几次小的读和 seek：几百个源码包、十几万个条目就是
 /// 几十万次系统调用，Windows 上（加上杀毒软件的过滤）要好几秒。
-fn entry_names(path: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn entry_names(path: &Path) -> io::Result<Vec<String>> {
     fn u16_at(b: &[u8], at: usize) -> u64 {
         u16::from_le_bytes([b[at], b[at + 1]]) as u64
     }

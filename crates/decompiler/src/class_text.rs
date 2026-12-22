@@ -31,6 +31,26 @@ impl DecompileStats {
     }
 }
 
+/// 反编译结果里一个声明所在的位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclLine {
+    /// 类的二进制名（`demo/Outer$Inner`）
+    pub class: String,
+    /// 方法的名字（`<init>`、`<clinit>`）和描述符；`None` 是类声明本身
+    pub method: Option<(String, String)>,
+    /// 从 1 开始的行号
+    pub line: u32,
+}
+
+/// 输出时先记下字节偏移（`line` 里），整份文本拼好后再换成行号。
+fn mark(decls: &mut Vec<DeclLine>, class: &str, method: Option<(&str, &str)>, out: &str) {
+    decls.push(DeclLine {
+        class: class.to_owned(),
+        method: method.map(|(name, descriptor)| (name.to_owned(), descriptor.to_owned())),
+        line: out.len() as u32,
+    });
+}
+
 fn outermost(binary: &str) -> &str {
     let start = binary.rfind('/').map_or(0, |i| i + 1);
     match binary[start..].find('$') {
@@ -108,7 +128,7 @@ fn render_class(
     indent: usize,
     out: &mut String,
     stats: &mut DecompileStats,
-    depth: u32,
+    decls: &mut Vec<DeclLine>,
 ) {
     stats.classes += 1;
     let class = &d.class;
@@ -128,6 +148,7 @@ fn render_class(
         acc |= own_access & (access::ABSTRACT | access::FINAL);
     }
     push_annotations(names, env, &class.annotations, &pad, out);
+    mark(decls, &class.name, None, out);
     out.push_str(&pad);
     let mut mods = modifiers(acc, false);
     if acc & access::ABSTRACT != 0 {
@@ -243,6 +264,7 @@ fn render_class(
             Some(Ok(text)) => {
                 stats.decompiled += 1;
                 out.push('\n');
+                mark(decls, &class.name, Some(("<clinit>", "()V")), out);
                 out.push_str(&inner_pad);
                 out.push_str("static ");
                 out.push_str(&text);
@@ -271,6 +293,7 @@ fn render_class(
         let param_names = declared_names(d, idx);
         out.push('\n');
         push_annotations(names, env, &m.annotations, &inner_pad, out);
+        mark(decls, &class.name, Some((&m.name, &m.descriptor)), out);
         out.push_str(&inner_pad);
         out.push_str(&method_header(names, env, class, m, &param_names));
         if m.code.is_none() {
@@ -291,7 +314,7 @@ fn render_class(
             }
         }
     }
-    if depth < 8 {
+    if indent < 8 {
         for ic in &class.inner_classes {
             if ic.outer.as_deref() != Some(class.name.as_str()) || ic.inner_name.is_none() {
                 continue;
@@ -303,7 +326,7 @@ fn render_class(
                 continue;
             };
             out.push('\n');
-            render_class(&nested, env, names, indent + 1, out, stats, depth + 1);
+            render_class(&nested, env, names, indent + 1, out, stats, decls);
         }
     }
     out.push_str(&pad);
@@ -316,10 +339,19 @@ pub fn decompile_class_text(
     env: &dyn ClassEnv,
     stats: &mut DecompileStats,
 ) -> Result<String, ClassFileError> {
+    decompile_class_with_lines(bytes, env, stats).map(|(text, _)| text)
+}
+
+/// 同 [`decompile_class_text`]，另外给出类和方法的声明各在哪一行。
+pub fn decompile_class_with_lines(
+    bytes: &[u8],
+    env: &dyn ClassEnv,
+    stats: &mut DecompileStats,
+) -> Result<(String, Vec<DeclLine>), ClassFileError> {
     let d = ClassDecompiler::new(bytes)?;
     if d.class.name == "module-info" || d.class.access & access::MODULE != 0 {
         stats.classes += 1;
-        return crate::module_info::decompile_module_text(bytes);
+        return crate::module_info::decompile_module_text(bytes).map(|text| (text, Vec::new()));
     }
     let package = classfile::package_of(&d.class.name).to_owned();
     let mut names = NameTable::new(&package);
@@ -332,7 +364,8 @@ pub fn decompile_class_text(
         }
     }
     let mut body = String::new();
-    render_class(&d, env, &mut names, 0, &mut body, stats, 0);
+    let mut decls = Vec::new();
+    render_class(&d, env, &mut names, 0, &mut body, stats, &mut decls);
     let mut out = String::new();
     if !package.is_empty() {
         out.push_str(&format!("package {};\n\n", package.replace('/', ".")));
@@ -344,6 +377,16 @@ pub fn decompile_class_text(
     if !imports.is_empty() {
         out.push('\n');
     }
+    // 声明按输出顺序记录，偏移递增，扫一遍就能都换成行号
+    let newlines = |text: &str| text.bytes().filter(|&b| b == b'\n').count() as u32;
+    let mut line = newlines(&out) + 1;
+    let mut scanned = 0;
+    for decl in &mut decls {
+        let offset = decl.line as usize;
+        line += newlines(&body[scanned..offset]);
+        scanned = offset;
+        decl.line = line;
+    }
     out.push_str(&body);
-    Ok(out)
+    Ok((out, decls))
 }

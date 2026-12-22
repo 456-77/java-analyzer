@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::{
     breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
+    decompiled::{outermost, Decompiled},
     hotswap::ClassFiles,
     jdwp::{
         self, event_kind, signature_to_type_name, simple_name, suspend_policy, Connection, Event,
@@ -676,10 +677,16 @@ impl Session {
             .jdk
             .clone()
             .or_else(|| project_model::discover_jdk(None));
-        if let Some(src_zip) = jdk.and_then(|jdk| jdk.src_zip) {
-            archives.push(src_zip);
-        }
+        archives.extend(jdk.as_ref().and_then(|jdk| jdk.src_zip.clone()));
         self.sources = SourceLocator::new(roots, archives);
+        // 启动时的类路径在前：同一个类在几个 jar 里时，JVM 用的是类路径上的第一份
+        let jars = class_path
+            .iter()
+            .chain(module_paths)
+            .map(PathBuf::from)
+            .chain(graph.libraries.iter().map(|lib| lib.jar.clone()))
+            .collect();
+        self.sources.set_libraries(jars, jdk);
         for (path, source) in &self.breakpoints {
             self.sources
                 .add_file(&source.classes.relative_path(), path.clone());
@@ -1515,9 +1522,19 @@ impl Session {
             // 不是最底下的帧，自己和调用方都不是 native 方法
             let can_restart = can_pop && depth + 1 < total && !native[depth] && !native[depth + 1];
             entry["canRestart"] = json!(can_restart);
-            match self.source_of_class(&vm, location.class) {
-                Some(source) => entry["source"] = source,
-                None => entry["presentationHint"] = json!("subtle"),
+            if let Some(source) = self.source_of_class(&vm, location.class) {
+                entry["source"] = source;
+            } else if let Some((source, decompiled)) = self.decompiled_source(&class_name) {
+                let line = decompiled.line_of(
+                    &class_name,
+                    method
+                        .as_ref()
+                        .map(|m| (m.name.as_str(), m.signature.as_str())),
+                );
+                entry["source"] = source;
+                entry["line"] = json!(self.line_to_client(line));
+            } else {
+                entry["presentationHint"] = json!("subtle");
             }
             result.push(entry);
         }
@@ -1526,39 +1543,68 @@ impl Session {
 
     /// 栈帧里显示的源码：源码根下的文件，或者源码包里的条目（按 `sourceReference` 取）。
     fn source_of_class(&mut self, vm: &Vm, class: u64) -> Option<Value> {
-        if let Some(source) = self.class_sources.get(&class) {
-            return source.clone();
-        }
-        let source = (|| {
+        let mut source = match self.class_sources.get(&class) {
+            Some(Some(source)) => return Some(source.clone()),
+            Some(None) => None,
+            None => self.locate_source(vm, class),
+        };
+        if source.is_none() {
+            // 会话开始之后可能才下载好源码包（没有源码的类不多，每次都看一眼）
             let class_name = vm.class_name(class).ok()?;
-            let source_file = vm.source_file(class).ok().flatten();
-            let relative = relative_source_path(&class_name, source_file.as_deref());
-            let found = match self.matching_file(vm, class, &class_name, &relative) {
-                Some(path) => FoundSource::File(path),
-                None => self.sources.find(&relative)?,
-            };
-            match found {
-                FoundSource::File(path) => Some(json!({
-                    "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    "path": path,
-                })),
-                FoundSource::Archive { reference, name } => {
-                    let origin = self
-                        .sources
-                        .reference_origin(reference)
-                        .and_then(Path::file_name)
-                        .map(|n| n.to_string_lossy().into_owned());
-                    Some(json!({
-                        "name": name,
-                        "sourceReference": reference,
-                        "origin": origin,
-                        "presentationHint": "deemphasize",
-                    }))
-                }
+            if self.sources.add_new_sources(&class_name) {
+                self.class_sources.retain(|_, source| source.is_some());
+                source = self.locate_source(vm, class);
             }
-        })();
+        }
         self.class_sources.insert(class, source.clone());
         source
+    }
+
+    fn locate_source(&mut self, vm: &Vm, class: u64) -> Option<Value> {
+        let class_name = vm.class_name(class).ok()?;
+        let source_file = vm.source_file(class).ok().flatten();
+        let relative = relative_source_path(&class_name, source_file.as_deref());
+        let found = match self.matching_file(vm, class, &class_name, &relative) {
+            Some(path) => FoundSource::File(path),
+            None => self.sources.find(&relative)?,
+        };
+        Some(match found {
+            FoundSource::File(path) => json!({
+                "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                "path": path,
+            }),
+            FoundSource::Archive { reference, name } => {
+                let origin = self
+                    .sources
+                    .reference_origin(reference)
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned());
+                json!({
+                    "name": name,
+                    "sourceReference": reference,
+                    "origin": origin,
+                    "presentationHint": "deemphasize",
+                })
+            }
+        })
+    }
+
+    /// 没有源码的库类：反编译的文本（也按 `sourceReference` 取）。
+    fn decompiled_source(&mut self, class_name: &str) -> Option<(Value, Rc<Decompiled>)> {
+        let (reference, decompiled) = self.sources.decompile(class_name)?;
+        let outermost = outermost(class_name)?;
+        let container = decompiled
+            .container
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let source = json!({
+            "name": format!("{}.java", classfile::simple_name(&outermost)),
+            "sourceReference": reference,
+            "origin": tr!("从 {} 反编译", "decompiled from {}", container),
+            "presentationHint": "deemphasize",
+        });
+        Some((source, decompiled))
     }
 
     /// 几个源码根里都有这个相对路径（两个工程声明了同名的类）时，挑和 VM 里加载的类的行号表

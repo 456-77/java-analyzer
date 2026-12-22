@@ -337,7 +337,9 @@ version = "0.3.32"
 dependencies = [
  "anyhow",
  "base-db",
+ "classfile",
  "crossbeam-channel",
+ "decompiler",
  "project-model",
  "serde",
  "serde_json",

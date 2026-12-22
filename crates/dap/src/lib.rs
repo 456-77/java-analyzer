@@ -11,6 +11,7 @@
 
 mod breakpoints;
 mod completions;
+mod decompiled;
 mod eval;
 mod evaluator;
 mod hibernate;
