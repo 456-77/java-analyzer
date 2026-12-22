@@ -259,7 +259,7 @@ fn join_path(prefix: &str, path: &str) -> String {
     out
 }
 
-fn spring_verb(annotation: &str) -> Option<&'static str> {
+pub(crate) fn spring_verb(annotation: &str) -> Option<&'static str> {
     Some(match annotation {
         "GetMapping" => "GET",
         "PostMapping" => "POST",
@@ -1282,7 +1282,7 @@ fn endpoint_ranges(db: &dyn Db, file: SourceFile) -> Arc<Vec<TextRange>> {
 }
 
 /// 文件所属的模块（端点带上它，匹配服务名和 context-path 时用）。
-fn file_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
+pub(crate) fn file_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
     match workspace(db).files(db).get(file_id).map(|entry| entry.kind) {
         Some(FileKind::Workspace { module, .. }) => module,
         _ => None,

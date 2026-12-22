@@ -212,6 +212,18 @@ pub fn signature_help(
 
 pub fn hover(snap: Snapshot, params: lsp::HoverParams) -> anyhow::Result<Option<lsp::Hover>> {
     let (position, doc) = position(&snap, &params.text_document_position_params)?;
+    // 视图名是字符串字面量，普通悬停只会显示 `String`
+    if let Some((range, view)) = view_template(&snap, position)? {
+        let (kind, value) = if snap.config.markdown_hover {
+            (lsp::MarkupKind::Markdown, format!("`{}`", view.display))
+        } else {
+            (lsp::MarkupKind::PlainText, view.display)
+        };
+        return Ok(Some(lsp::Hover {
+            contents: lsp::HoverContents::Markup(lsp::MarkupContent { kind, value }),
+            range: Some(doc.range(range)),
+        }));
+    }
     let Some(RangeInfo { range, info }) = snap.analysis.hover(position)? else {
         return Ok(None);
     };
@@ -292,7 +304,45 @@ pub fn goto_definition(
 ) -> anyhow::Result<Option<lsp::GotoDefinitionResponse>> {
     let (position, doc) = position(&snap, &params.text_document_position_params)?;
     let result = snap.analysis.goto_definition(position)?;
+    if result.is_none() {
+        if let Some((range, view)) = view_template(&snap, position)? {
+            return view_response(&snap, &doc, range, &view).map(Some);
+        }
+    }
     goto_response(&snap, &doc, result)
+}
+
+/// 光标处的视图名对应的模板文件：候选里第一个存在的。
+fn view_template(
+    snap: &Snapshot,
+    position: FilePosition,
+) -> anyhow::Result<Option<(TextRange, ide::ViewCandidate)>> {
+    let Some(view) = snap.analysis.view_at(position)? else {
+        return Ok(None);
+    };
+    let found = view.candidates.into_iter().find(|c| c.path.is_file());
+    Ok(found.map(|candidate| (view.range, candidate)))
+}
+
+/// 模板不在数据库里，直接指向文件开头。
+fn view_response(
+    snap: &Snapshot,
+    doc: &Doc,
+    range: TextRange,
+    view: &ide::ViewCandidate,
+) -> anyhow::Result<lsp::GotoDefinitionResponse> {
+    let uri = proto::path_to_url(&view.path)?;
+    let start = lsp::Range::default();
+    Ok(if snap.config.location_links {
+        lsp::GotoDefinitionResponse::Link(vec![lsp::LocationLink {
+            origin_selection_range: Some(doc.range(range)),
+            target_uri: uri,
+            target_range: start,
+            target_selection_range: start,
+        }])
+    } else {
+        lsp::GotoDefinitionResponse::Array(vec![lsp::Location { uri, range: start }])
+    })
 }
 
 pub fn goto_declaration(

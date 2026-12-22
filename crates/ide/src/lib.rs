@@ -47,6 +47,7 @@ mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod views;
 
 use std::{
     panic::AssertUnwindSafe,
@@ -70,6 +71,8 @@ pub use ide_completion::{
     CompletionConfig, CompletionItem, CompletionItemKind, CompletionList,
     CompletionResolve as DefKey,
 };
+pub use views::{ViewCandidate, ViewReference};
+
 pub use ide_db::{editorconfig::EditorConfig, QueryExecutions, SymbolKind, TextEdit};
 
 /// 不依赖工程的纯文本格式化：解析 `text` 并返回格式化的修改。
@@ -682,6 +685,11 @@ impl Analysis {
             Some(r) => config_file::hover(db, &r, position.offset),
             None => hover::hover(db, position),
         })
+    }
+
+    /// 光标在控制器返回的视图名上时，模板文件可能的位置（文件在不在由调用方检查）。
+    pub fn view_at(&self, position: FilePosition) -> Cancellable<Option<ViewReference>> {
+        self.with_db(|db| views::view_at(db, Self::file(db, position.file_id)?, position.offset))
     }
 
     pub fn goto_definition(

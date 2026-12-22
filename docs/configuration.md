@@ -212,6 +212,22 @@ can use `${key:default}` placeholders. Client paths can include the server's
 `server.servlet.context-path` prefix. Matching uses the source annotations and works even
 if Spring is absent from the class path.
 
+## Spring MVC view names
+
+In a `@Controller` or `@ControllerAdvice` class, go to definition on a view name opens the
+template file, and hover shows its path. This covers string literals returned by
+request-mapping and `@ExceptionHandler` methods and the first argument of
+`new ModelAndView(...)`.
+
+- Thymeleaf templates use `spring.thymeleaf.prefix` and `spring.thymeleaf.suffix`
+  (default `classpath:/templates/` and `.html`). A fragment selector such as `:: items` is ignored.
+- Other views, such as JSP, use `spring.mvc.view.prefix` and `spring.mvc.view.suffix` when set.
+- `forward:` paths open static files. `redirect:` paths, and views with no matching file, have
+  no target.
+
+Templates are looked up in the controller's module and the modules it depends on, under
+`src/main/resources` and the webapp directory (`src/main/webapp`, `WebContent` or `WebRoot`).
+
 ## Spring bean injection
 
 The analyzer indexes the following workspace declarations as beans.

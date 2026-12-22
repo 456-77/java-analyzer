@@ -1691,6 +1691,114 @@ const APP_PROPERTIES: &str = "package app;\n\nimport org.springframework.boot.co
 const CONFIGURATION_PROPERTIES: &str = "package org.springframework.boot.context.properties;\n\npublic @interface ConfigurationProperties {\n    String value() default \"\";\n    String prefix() default \"\";\n}\n";
 
 #[test]
+fn spring_view_names_open_templates() {
+    let text = r#"package app;
+
+@Controller
+class PageController {
+    @GetMapping("/a") String list(boolean b) { return b ? "order/list" : ("order/detail :: items"); }
+    @GetMapping("/b") ModelAndView jsp() { return new ModelAndView("user/page"); }
+    @GetMapping("/c") String forward() { return "forward:/index.html"; }
+    @GetMapping("/d") String redirect() { return "redirect:order/list2"; }
+    @GetMapping("/e") String missing() { return "order/nothing"; }
+    @GetMapping("/f") @ResponseBody String body() { return "order/body"; }
+    @GetMapping("/g") String lambda() { run(() -> { return "order/lambda"; }); return null; }
+    @GetMapping("/h") String outside() { return "../secret"; }
+    String helper() { return "order/helper"; }
+}
+
+@RestController
+class Api {
+    @GetMapping("/i") String rest() { return "order/rest"; }
+}
+"#;
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/PageController.java", text),
+        (
+            "src/main/resources/application.properties",
+            "spring.mvc.view.prefix=/WEB-INF/views/\nspring.mvc.view.suffix=.jsp\n",
+        ),
+        ("src/main/webapp/WEB-INF/views/user/page.jsp", ""),
+        ("src/main/resources/static/index.html", ""),
+        ("src/main/resources/secret.html", ""),
+    ];
+    for name in [
+        "list", "detail", "list2", "body", "lambda", "helper", "rest",
+    ] {
+        let path = format!("src/main/resources/templates/order/{name}.html");
+        files.push((path.leak(), ""));
+    }
+    let project = TempProject::new(&files);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/PageController.java");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": url, "languageId": "java", "version": 1, "text": text } }),
+    );
+    let params = |needle: &str| {
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(text, needle, 0, 3),
+        })
+    };
+    for () in polling() {
+        let found = client.request_raw("textDocument/definition", params("\"order/list\""));
+        if !found.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for (needle, target, display) in [
+        (
+            "\"order/list\"",
+            "src/main/resources/templates/order/list.html",
+            "templates/order/list.html",
+        ),
+        (
+            "\"order/detail ::",
+            "src/main/resources/templates/order/detail.html",
+            "templates/order/detail.html",
+        ),
+        (
+            "\"user/page\"",
+            "src/main/webapp/WEB-INF/views/user/page.jsp",
+            "WEB-INF/views/user/page.jsp",
+        ),
+        (
+            "\"forward:",
+            "src/main/resources/static/index.html",
+            "index.html",
+        ),
+    ] {
+        let found = client.request_raw("textDocument/definition", params(needle));
+        assert_eq!(
+            found[0]["uri"],
+            json!(project.url(target)),
+            "{needle}: {found}"
+        );
+        let hover = client.request_raw("textDocument/hover", params(needle));
+        let value = hover["contents"]["value"].as_str().unwrap_or_default();
+        assert_eq!(value.trim_matches('`'), display, "{needle}: {hover}");
+    }
+    for needle in [
+        "\"redirect:",
+        "\"order/nothing\"",
+        "\"order/body\"",
+        "\"order/lambda\"",
+        "\"../secret\"",
+        "\"order/helper\"",
+        "\"order/rest\"",
+    ] {
+        let found = client.request_raw("textDocument/definition", params(needle));
+        assert!(found.is_null(), "{needle}: {found}");
+        let hover = client.request_raw("textDocument/hover", params(needle));
+        let value = hover["contents"]["value"].as_str().unwrap_or_default();
+        assert!(!value.contains(".html"), "{needle}: {hover}");
+    }
+}
+
+#[test]
 fn spring_config_file_completion_hover_and_diagnostics() {
     let config = "app.ti\n";
     let project = TempProject::new(&[
