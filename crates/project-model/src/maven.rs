@@ -1083,6 +1083,75 @@ struct Effective {
     toolchain: Option<u32>,
     /// 这个模块或它的父 POM 声明了编译 `src/main/groovy` 的插件
     groovy_sources: bool,
+    /// 继承链上有找不到的父 POM 或导入的 BOM：缺版本号可能只是因为没读全
+    incomplete: bool,
+    /// 本地仓库里的这个 POM 会被 Maven 判为无效（见 [`invalid_reason`]）
+    invalid: bool,
+}
+
+/// `value` 里 Maven 也肯定插值不出来的 `${..}`。系统属性、环境变量和这里没写进属性表的
+/// 模型字段（`${project.name}`、不带前缀的 `${version}`）Maven 可能认得，不算。
+fn has_undefined_property(value: &str) -> bool {
+    const SYSTEM: &[&str] = &[
+        "project.", "pom.", "parent.", "env.", "java.", "javax.", "jdk.", "sun.", "os.", "user.",
+        "file.", "path.", "line.", "native.", "maven.", "awt.", "http.", "https.", "library.",
+    ];
+    const MODEL: &[&str] = &[
+        "modelVersion",
+        "groupId",
+        "artifactId",
+        "version",
+        "packaging",
+        "name",
+        "description",
+        "url",
+        "inceptionYear",
+        "basedir",
+    ];
+    value.split("${").skip(1).any(|rest| {
+        rest.split_once('}').is_some_and(|(key, _)| {
+            !SYSTEM.iter().any(|prefix| key.starts_with(prefix)) && !MODEL.contains(&key)
+        })
+    })
+}
+
+/// Maven 会不会把依赖的描述 POM 判为无效：无效时它只警告一句，这个 POM 的传递依赖全部忽略。
+/// 返回第一条原因。规则按 Maven 3.9 实测：
+///
+/// - `<dependencies>` 和 `<dependencyManagement>` 里的 `groupId` / `artifactId` 插值后仍有
+///   没定义的属性；版本号、scope、classifier 里有则不影响有效性
+/// - 导入的 BOM 没写版本号
+/// - `<dependencies>` 里（包括 optional 和 test 的）有依赖没有版本号，也没有受管的版本号
+///
+/// 导入的 BOM 自己无效时也无效，由调用方判断。
+fn invalid_reason(eff: &Effective) -> Option<String> {
+    let managed = eff
+        .raw_managed
+        .iter()
+        .map(|dep| interpolate_dep(dep, &eff.properties));
+    for dep in managed {
+        if has_undefined_property(&dep.group) || has_undefined_property(&dep.artifact) {
+            return Some(format!("{}:{}", dep.group, dep.artifact));
+        }
+        let import = dep.kind.as_deref() == Some("pom") && dep.scope.as_deref() == Some("import");
+        if import && dep.version.is_none() {
+            return Some(format!("{}:{} (no version)", dep.group, dep.artifact));
+        }
+    }
+    for dep in &eff.deps {
+        if has_undefined_property(&dep.group) || has_undefined_property(&dep.artifact) {
+            return Some(format!("{}:{}", dep.group, dep.artifact));
+        }
+        let versioned = dep.version.is_some()
+            || eff
+                .managed
+                .get(&dep.managed_key())
+                .is_some_and(|managed| managed.version.is_some());
+        if !versioned && !eff.incomplete {
+            return Some(format!("{}:{} (no version)", dep.group, dep.artifact));
+        }
+    }
+    None
 }
 
 fn interpolate(value: &str, properties: &FxHashMap<String, String>) -> String {
@@ -1706,6 +1775,10 @@ impl Resolver {
         let mut eff = Effective {
             dir,
             artifact: raw.artifact.clone(),
+            incomplete: match &parent {
+                Some(parent) => parent.incomplete,
+                None => raw.parent.is_some(),
+            },
             ..Effective::default()
         };
         if let Some(parent) = &parent {
@@ -1803,6 +1876,7 @@ impl Resolver {
                 system_path: dep.system_path,
             });
         }
+        let mut invalid_bom = None;
         for bom in boms {
             let Some(version) = bom
                 .version
@@ -1819,6 +1893,10 @@ impl Resolver {
             };
             match self.effective_as(&path, depth + 1, bom_role) {
                 Some(imported) => {
+                    eff.incomplete |= imported.incomplete;
+                    if imported.invalid {
+                        invalid_bom = Some(format!("{}:{}", bom.group, bom.artifact));
+                    }
                     for (key, managed) in &imported.managed {
                         eff.managed
                             .entry(key.clone())
@@ -1827,7 +1905,7 @@ impl Resolver {
                 }
                 // 依赖库自己（或它的父 POM）导入的 BOM 只影响它没写版本号的那些传递依赖，
                 // Maven 遇到这种缺件也只是跳过：不算缺件，免得为此去跑 `mvn`
-                None if pom_path.starts_with(&self.repo) => {}
+                None if pom_path.starts_with(&self.repo) => eff.incomplete = true,
                 None => self.note_missing(MissingArtifact {
                     group: bom.group.clone(),
                     artifact: bom.artifact.clone(),
@@ -1852,6 +1930,13 @@ impl Resolver {
             .iter()
             .map(|dep| interpolate_dep(dep, &eff.properties))
             .collect();
+        // 工程自己的 POM 无效时 Maven 直接失败，这里照常尽量解析；只看本地仓库里的
+        if pom_path.starts_with(&self.repo) {
+            if let Some(reason) = invalid_bom.or_else(|| invalid_reason(&eff)) {
+                eff.invalid = true;
+                tracing::info!("无效的 POM {}：{reason}", pom_path.display());
+            }
+        }
         for (raw_dir, eff_dir) in [
             (&raw.source_dir, &mut eff.source_dir),
             (&raw.test_source_dir, &mut eff.test_source_dir),
@@ -1990,6 +2075,9 @@ impl Resolver {
         let Some(dep_pom) = self.effective_as(&pom_path, 0, PomRole::Descriptor) else {
             return;
         };
+        if dep_pom.invalid {
+            return;
+        }
         for (position, transitive) in dep_pom.deps.iter().enumerate() {
             if transitive.optional.as_deref().map(str::trim) == Some("true") {
                 continue;
@@ -5700,6 +5788,125 @@ The following files have been resolved:\n\
             "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
              <version>{version}</version></dependency></dependencies>"
         )
+    }
+
+    /// #811：Maven 忽略无效 POM 的传递依赖。哪些写法算无效和 Maven 3.9.16 的结果逐条比过。
+    #[test]
+    fn invalid_descriptor_brings_no_transitive_dependencies() {
+        let dir = temp_dir("invalid-pom");
+        let repo = dir.join("repo");
+        let raw = |group: &str, artifact: &str, extra: &str| {
+            format!(
+                "<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId>\
+                 {extra}</dependency>"
+            )
+        };
+        let managed = |deps: &str| {
+            format!(
+                "<dependencyManagement><dependencies>{deps}</dependencies></dependencyManagement>"
+            )
+        };
+        let deps = |extra: &str| format!("<dependencies>{}{extra}</dependencies>", dep("t", ""));
+        let parent = |name: &str| {
+            format!(
+                "<parent><groupId>g</groupId><artifactId>{name}</artifactId>\
+                 <version>1</version></parent>"
+            )
+        };
+        let import = "<type>pom</type><scope>import</scope>";
+        install(&repo, "t", "");
+        let bad = managed(&raw("${nope}", "z", "<version>1</version>"));
+        install_version(&repo, "bad-parent", "1", &bad);
+        let late = managed(&raw("${late}", "z", "<version>1</version>"));
+        install_version(&repo, "late-parent", "1", &late);
+
+        let version = "<version>1</version>";
+        let undefined = "<version>${nope}</version>";
+        let cases = [
+            // 有效：传递依赖照常
+            ("plain", deps(""), true),
+            (
+                "m-version",
+                managed(&raw("g", "z", undefined)) + &deps(""),
+                true,
+            ),
+            (
+                "m-no-version",
+                managed(&raw("g", "z", "")) + &deps(""),
+                true,
+            ),
+            (
+                "m-scope",
+                managed(&raw("g", "z", "<version>1</version><scope>${nope}</scope>")) + &deps(""),
+                true,
+            ),
+            (
+                "m-unprefixed",
+                managed(&raw("${groupId}", "z", version)) + &deps(""),
+                true,
+            ),
+            (
+                "m-system",
+                managed(&raw("${java.version}", "z", version)) + &deps(""),
+                true,
+            ),
+            (
+                "late-child",
+                parent("late-parent") + "<properties><late>g</late></properties>" + &deps(""),
+                true,
+            ),
+            // 导入的 BOM 不在本地仓库里：缺版本号不能说明 POM 无效
+            (
+                "bom-missing",
+                managed(&raw("g", "no-bom", &format!("{version}{import}")))
+                    + &deps(&raw("g", "z", "<optional>true</optional>")),
+                true,
+            ),
+            // 无效：传递依赖全部忽略
+            ("m-group", bad.clone() + &deps(""), false),
+            (
+                "m-artifact",
+                managed(&raw("g", "${nope}", version)) + &deps(""),
+                false,
+            ),
+            ("m-bom", managed(&raw("g", "z", import)) + &deps(""), false),
+            (
+                "bad-bom",
+                managed(&raw("g", "bad-parent", &format!("{version}{import}"))) + &deps(""),
+                false,
+            ),
+            ("bad-child", parent("bad-parent") + &deps(""), false),
+            (
+                "d-group",
+                deps(&raw(
+                    "${nope}",
+                    "z",
+                    "<version>1</version><optional>true</optional>",
+                )),
+                false,
+            ),
+            (
+                "d-no-version",
+                deps(&raw("g", "z", "<optional>true</optional>")),
+                false,
+            ),
+        ];
+        for (name, body, valid) in cases {
+            install_version(&repo, name, "1", &body);
+            let root = format!("<dependencies>{}</dependencies>", dep(name, ""));
+            let (libs, resolver) = resolve_root(&dir, repo.clone(), &root);
+            let mut expected = vec![format!("g:{name}:1")];
+            if valid {
+                expected.push("g:t:1".to_owned());
+            }
+            assert_eq!(libs, expected, "{name}");
+            assert!(
+                resolver.missing.is_empty(),
+                "{name}: {:?}",
+                resolver.missing
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 区间取本地仓库里落在区间内的最高版本，不是下界。
