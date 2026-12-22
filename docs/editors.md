@@ -1279,6 +1279,7 @@ like `a.b().`.
 | `jdkHome` | JDK used for project import and, without `javaExec`, launch. Corresponds to the server's `jdkHome`. |
 | `mavenSettings` | Maven settings file override, equivalent to server option `maven.settings`. |
 | `mavenLocalRepository` | Local Maven repository override, equivalent to server option `maven.localRepository`. |
+| `mavenProfiles` | Array of Maven profiles, equivalent to server option `maven.profiles`. |
 
 By default the class path moves off the command line only when the command line would exceed
 the platform's limit (32,000 characters on Windows, 120,000 elsewhere). JDK 9 and later use a
@@ -1289,7 +1290,7 @@ root (`ClassLoader.getResources("")`) don't see the jars it lists.
 The adapter runs in its own process. It reads `java-analyzer.toml` and accepts editor
 settings through the launch or attach arguments. Project `[jdk]` and `[maven]` settings
 take precedence over the corresponding arguments. VS Code fills missing `jdkHome`,
-`mavenSettings` and `mavenLocalRepository` from the extension's settings.
+`mavenSettings`, `mavenLocalRepository` and `mavenProfiles` from the extension's settings.
 
 Disconnecting from a launched JVM terminates it by default. Use
 `terminateDebuggee: false` to request detachment instead.
@@ -1362,7 +1363,7 @@ java -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:500
 | `sourcePaths` | Additional source directories. |
 | `stepFilters`, `skipSynthetics` | Same as launch. Invalid patterns fail the attach request. |
 | `timeout` | Connection timeout in milliseconds. Defaults to 10,000. |
-| `jdkHome`, `mavenSettings`, `mavenLocalRepository` | Same as launch, used for project and source lookup. |
+| `jdkHome`, `mavenSettings`, `mavenLocalRepository`, `mavenProfiles` | Same as launch, used for project and source lookup. |
 
 Disconnecting leaves an attached JVM running by default. Send
 `terminateDebuggee: true` to terminate it.

@@ -70,6 +70,8 @@ pub struct MavenConfig {
     pub local_repository: Option<PathBuf>,
     /// 代替 `~/.m2/settings.xml` 的设置文件（相当于 `mvn -s`）
     pub settings: Option<PathBuf>,
+    /// 激活（`id`）和停用（`!id`）的 profile（相当于 `mvn -P`）
+    pub profiles: Vec<String>,
 }
 
 impl Default for MavenConfig {
@@ -78,6 +80,7 @@ impl Default for MavenConfig {
             use_cli: true,
             local_repository: None,
             settings: None,
+            profiles: Vec::new(),
         }
     }
 }
@@ -378,10 +381,12 @@ impl Config {
                     || user.maven.use_cli != self.user.maven.use_cli
                     || user.maven.local_repository != self.user.maven.local_repository
                     || user.maven.settings != self.user.maven.settings
+                    || user.maven.profiles != self.user.maven.profiles
                     || user.gradle.enabled != self.user.gradle.enabled;
                 project_model::set_maven_setup(project_model::MavenSetup {
                     settings: user.maven.settings.clone(),
                     local_repository: user.maven.local_repository.clone(),
+                    profiles: user.maven.profiles.clone(),
                 });
                 self.user = user;
                 reload
@@ -448,6 +453,17 @@ mod tests {
         // 包在 "java-analyzer" 键下也认
         assert!(c.update(json!({ "java-analyzer": { "encoding": "MS936" } })));
         assert_eq!(c.fallback_encoding(), vfs::encoding_for_label("GBK"));
+    }
+
+    #[test]
+    fn maven_profiles_are_parsed_and_trigger_reload() {
+        let mut c = config(json!({}));
+        let selected = json!({ "maven": { "profiles": ["test", "!dev"] } });
+        assert!(c.update(selected.clone()));
+        assert_eq!(c.user.maven.profiles, ["test", "!dev"]);
+        assert!(!c.update(selected));
+        assert!(c.update(json!({})), "清空选择也要重新导入");
+        assert!(c.user.maven.profiles.is_empty());
     }
 
     #[test]

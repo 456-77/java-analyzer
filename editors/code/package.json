@@ -140,6 +140,14 @@
           "default": null,
           "markdownDescription": "Maven settings file used instead of `~/.m2/settings.xml`, like `mvn -s`: its `<localRepository>` and mirrors are used, and it is passed to `mvn` with `-s`. Changing it re-imports the project."
         },
+        "java-analyzer.maven.profiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Maven profiles to activate (`id`) or deactivate (`!id`), like `mvn -P`. Changing it re-imports the project."
+        },
         "java-analyzer.gradle.enabled": {
           "type": "boolean",
           "default": true,
@@ -338,6 +346,13 @@
               "mavenLocalRepository": {
                 "type": "string",
                 "markdownDescription": "Maven local repository directory. Defaults to the `java-analyzer.maven.localRepository` setting; `[maven]` in `java-analyzer.toml` takes precedence."
+              },
+              "mavenProfiles": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "markdownDescription": "Maven profiles to activate (`id`) or deactivate (`!id`). Defaults to the `java-analyzer.maven.profiles` setting; `[maven]` in `java-analyzer.toml` takes precedence."
               }
             }
           },

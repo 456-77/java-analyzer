@@ -511,6 +511,7 @@ fn configured_maven_setup(root: &Path) -> Option<MavenSetup> {
     Some(MavenSetup {
         settings: absolute(setup.settings),
         local_repository: absolute(setup.local_repository),
+        profiles: setup.profiles,
     })
 }
 
@@ -1196,6 +1197,7 @@ mod tests {
             [maven]
             settings = "build/settings.xml"
             local_repository = "${user.home}/m2"
+            profiles = ["dev", "!ci"]
             "#,
         )
         .unwrap();
@@ -1204,6 +1206,7 @@ mod tests {
             Some(MavenSetup {
                 settings: Some(dir.join("build/settings.xml")),
                 local_repository: Some(PathBuf::from("${user.home}/m2")),
+                profiles: vec!["dev".to_owned(), "!ci".to_owned()],
             })
         );
         let absolute = if cfg!(windows) {
@@ -1221,6 +1224,7 @@ mod tests {
             Some(MavenSetup {
                 settings: None,
                 local_repository: Some(PathBuf::from(absolute)),
+                profiles: Vec::new(),
             })
         );
         let _ = std::fs::remove_dir_all(&dir);

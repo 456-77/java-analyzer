@@ -91,6 +91,7 @@ function serverSettings(): Record<string, unknown> {
 const DEBUG_SETTINGS: [attribute: string, setting: string][] = [
   ["jdkHome", "jdkHome"],
   ["mavenSettings", "maven.settings"],
+  ["mavenProfiles", "maven.profiles"],
   ["mavenLocalRepository", "maven.localRepository"],
 ];
 
@@ -111,8 +112,9 @@ function resolveDebugConfiguration(
     if (debugConfiguration[attribute] !== undefined) {
       continue;
     }
-    const value = settings.get<string | null>(setting)?.trim();
-    if (value) {
+    const configured = settings.get<string | string[] | null>(setting);
+    const value = typeof configured === "string" ? configured.trim() : configured;
+    if (value?.length) {
       debugConfiguration[attribute] = value;
     }
   }

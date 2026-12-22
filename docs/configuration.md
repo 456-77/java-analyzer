@@ -14,6 +14,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `maven.useCli` | `true` | Allow Maven to fetch missing artifacts and POMs during import. The importer prefers the wrapper, tries exact coordinates first, and falls back to exporting the reactor's class paths if needed. Modules in the reactor do not require a separate `mvn install`. Failed fetches are remembered for the life of the server. |
 | `maven.localRepository` | Auto-detected | Local Maven repository directory. The lookup order is described below. |
 | `maven.settings` | Unset | Override the user settings file at `~/.m2/settings.xml`. The importer reads the local repository and mirrors from this file and passes it to Maven with `-s`. For a settings file under a Maven installation's `conf/`, `${maven.home}` resolves to that installation. |
+| `maven.profiles` | `[]` | Profiles to activate (`"id"`) or deactivate (`"!id"`), like `mvn -P`. Applied after the ones in `.mvn/maven.config`. |
 | `gradle.enabled` | `true` | Allow Gradle to run during import. With this disabled, the importer uses a cached model if one is available and falls back to source-directory conventions otherwise. |
 | `completion.autoImport` | `true` | Add an import when completing an unimported type. With this disabled, completion inserts the fully qualified type name. |
 | `completion.unimportedTypes` | `true` | Include unimported types in completion. |
@@ -59,6 +60,7 @@ home = "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home"
 [maven]
 settings = "/opt/apache-maven-3.8.4/conf/settings.xml"
 local_repository = "/opt/apache-maven-3.8.4/repository"
+profiles = ["dev", "!ci"]
 
 [[module]]
 name = "app"
@@ -76,7 +78,7 @@ Any `[[module]]` entry selects manual import. A file with just `[jdk]` or `[mave
 build-tool import. With no explicit output paths, runtime lookup uses existing directories such
 as `target/classes`, `build/classes/java/main` or `bin`.
 
-The values in `[maven]` override `maven.settings` and `maven.localRepository` individually. Relative
+The values in `[maven]` override `maven.settings`, `maven.localRepository` and `maven.profiles` individually. Relative
 paths are resolved against the workspace root. With multiple workspace folders the first one
 with a `[maven]` section supplies the project-level Maven settings.
 
@@ -133,7 +135,7 @@ set `preview = true`.
   BOMs, scopes, exclusions and reactor modules. Properties defined with `-D` in
   `.mvn/maven.config` override the project's POM properties and activate
   `<activation><property>` profiles, as on Maven's command line. Profiles listed with `-P`
-  there are activated (or deactivated with `!id`) in the project's POMs and their parents.
+  there or in `maven.profiles` are activated (or deactivated with `!id`) in the project's POMs and their parents.
   The static importer uses the local repository
   and calls Maven when needed if `maven.useCli` allows it. Every Maven invocation logs its
   reason, command line and elapsed time. `JA_LOG=project_model=info` also shows module counts,

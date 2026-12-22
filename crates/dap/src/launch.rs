@@ -127,6 +127,8 @@ pub struct ProjectSettings {
     pub maven_settings: Option<PathBuf>,
     /// Maven 本地仓库的目录（`maven.localRepository`）
     pub maven_local_repository: Option<PathBuf>,
+    /// 选择的 Maven profile（`maven.profiles`）
+    pub maven_profiles: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -237,6 +239,7 @@ pub fn load_project(
     project_model::set_maven_setup(project_model::MavenSetup {
         settings: given(&settings.maven_settings),
         local_repository: given(&settings.maven_local_repository),
+        profiles: settings.maven_profiles.clone(),
     });
     let options = project_model::LoadOptions {
         jdk_home: given(&settings.jdk_home),
@@ -882,6 +885,7 @@ mod tests {
             "type": "java-analyzer", "request": "launch", "name": "x",
             "mainClass": "demo.Main", "vmArgs": "-ea",
             "jdkHome": "/opt/jdk17", "mavenSettings": "/opt/m2/settings.xml",
+            "mavenProfiles": ["dev"],
             "mavenLocalRepository": null,
         }))
         .unwrap();
@@ -891,6 +895,7 @@ mod tests {
             args.settings,
             ProjectSettings {
                 jdk_home: Some(PathBuf::from("/opt/jdk17")),
+                maven_profiles: vec!["dev".to_owned()],
                 maven_settings: Some(PathBuf::from("/opt/m2/settings.xml")),
                 maven_local_repository: None,
             }

@@ -24,6 +24,8 @@ pub struct MavenSetup {
     pub settings: Option<PathBuf>,
     /// 本地仓库的目录（相当于 `-Dmaven.repo.local`），优先于一切自动发现
     pub local_repository: Option<PathBuf>,
+    /// 激活（`id`）和停用（`!id`）的 profile（相当于 `mvn -P`），排在 `.mvn/maven.config` 的后面
+    pub profiles: Vec<String>,
 }
 
 impl MavenSetup {
@@ -35,6 +37,11 @@ impl MavenSetup {
                 .local_repository
                 .clone()
                 .or_else(|| fallback.local_repository.clone()),
+            profiles: if self.profiles.is_empty() {
+                fallback.profiles.clone()
+            } else {
+                self.profiles.clone()
+            },
         }
     }
 }
@@ -43,11 +50,13 @@ impl MavenSetup {
 static CLIENT_SETUP: RwLock<MavenSetup> = RwLock::new(MavenSetup {
     settings: None,
     local_repository: None,
+    profiles: Vec::new(),
 });
 /// 工作区里 `java-analyzer.toml` 的 `[maven]`，优先于编辑器配置。
 static PROJECT_SETUP: RwLock<MavenSetup> = RwLock::new(MavenSetup {
     settings: None,
     local_repository: None,
+    profiles: Vec::new(),
 });
 
 /// 设置编辑器配置里指定的 Maven 设置文件和本地仓库位置。
@@ -102,6 +111,8 @@ pub(crate) struct ResolvedSetup {
     pub repo: PathBuf,
     /// 显式指定、而且存在的设置文件；要用 `-s` 传给 `mvn`
     pub settings: Option<PathBuf>,
+    /// `-P` 激活和停用的 profile（见 [`MavenSetup::profiles`]）
+    pub profiles: Vec<String>,
 }
 
 impl ResolvedSetup {
@@ -116,6 +127,14 @@ impl ResolvedSetup {
         repo.push(&self.repo);
         args.push(repo);
         args
+    }
+
+    /// 在工程自己的 POM 上运行 `mvn` 时再加的 `-P`；下载构件用的临时 POM 里没有这些 profile。
+    pub fn profile_args(&self) -> Vec<OsString> {
+        if self.profiles.is_empty() {
+            return Vec::new();
+        }
+        vec![OsString::from("-P"), self.profiles.join(",").into()]
     }
 
     /// 区分不同设置的键：`mvn` 下载失败的记录按它分开。
@@ -176,7 +195,11 @@ fn resolve(explicit: &MavenSetup, env: &Environment) -> ResolvedSetup {
                 .unwrap_or_else(|| env.home.join(".m2/repository"))
         }
     };
-    ResolvedSetup { repo, settings }
+    ResolvedSetup {
+        repo,
+        settings,
+        profiles: explicit.profiles.clone(),
+    }
 }
 
 /// 所有存在的 `settings.xml`，用户级在前。
@@ -542,6 +565,7 @@ mod tests {
         let explicit = MavenSetup {
             settings: Some(other_settings.clone()),
             local_repository: None,
+            profiles: Vec::new(),
         };
         let resolved = resolve(&explicit, &env);
         assert_eq!(resolved.repo, other_install.join("repository"));
@@ -573,15 +597,18 @@ mod tests {
         let both = MavenSetup {
             settings: Some(other_settings.clone()),
             local_repository: Some(PathBuf::from("${user.home}/repo")),
+            profiles: vec!["dev".to_owned(), "!ci".to_owned()],
         };
         let resolved = resolve(&both, &env);
         assert_eq!(resolved.repo, home.join("repo"));
+        assert_eq!(resolved.profile_args(), ["-P", "dev,!ci"]);
         assert_eq!(resolved.settings.as_deref(), Some(other_settings.as_path()));
 
         // 不存在的设置文件不传给 mvn，仓库照常自动发现
         let missing = MavenSetup {
             settings: Some(dir.join("nope.xml")),
             local_repository: None,
+            profiles: Vec::new(),
         };
         let resolved = resolve(&missing, &env);
         assert_eq!(resolved.settings, None);
@@ -594,16 +621,19 @@ mod tests {
         let project = MavenSetup {
             settings: None,
             local_repository: Some(PathBuf::from("/project/repo")),
+            profiles: Vec::new(),
         };
         let client = MavenSetup {
             settings: Some(PathBuf::from("/client/settings.xml")),
             local_repository: Some(PathBuf::from("/client/repo")),
+            profiles: vec!["dev".to_owned()],
         };
         assert_eq!(
             project.or(&client),
             MavenSetup {
                 settings: Some(PathBuf::from("/client/settings.xml")),
                 local_repository: Some(PathBuf::from("/project/repo")),
+                profiles: vec!["dev".to_owned()],
             }
         );
     }

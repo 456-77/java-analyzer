@@ -373,7 +373,7 @@ pub(crate) fn pom_coordinates(path: &Path) -> Option<(String, String)> {
 /// `acme` 和 `acme-foo`）。继承 `spring-boot-starter-parent` 这类第三方 parent 的工程，同一个目录下
 /// 往往还放着许多不相干的工程也继承它，不能都当成兄弟模块。
 pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
-    set_user_properties(&root.join("pom.xml"));
+    set_user_properties(&root.join("pom.xml"), &resolved_setup().profiles);
     let _memo = LocalParentsMemo::start();
     let Some(pom) = read_raw_pom(&root.join("pom.xml")) else {
         return Vec::new();
@@ -780,8 +780,12 @@ thread_local! {
 }
 
 /// 读 `root_pom` 所在工程的 POM 之前调用：profile 激活和插值要用它的用户属性和 `-P`。
-fn set_user_properties(root_pom: &Path) {
-    let args = maven_config_args(root_pom);
+/// `profiles` 是设置里选的 profile，相当于命令行上的 `-P`，Maven 把它排在 `.mvn/maven.config` 后面。
+fn set_user_properties(root_pom: &Path, profiles: &[String]) {
+    let mut args = maven_config_args(root_pom);
+    if !profiles.is_empty() {
+        args.extend(["-P".to_owned(), profiles.join(",")]);
+    }
     USER_PROPERTIES.with(|p| *p.borrow_mut() = maven_config_properties(&args));
     EXPLICIT_PROFILES.with(|p| *p.borrow_mut() = maven_config_profiles(&args));
 }
@@ -2378,7 +2382,7 @@ fn maven_scope_rank(scope: Scope) -> u8 {
 /// 工作区根目录自己是个 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
 /// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
 pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
-    set_user_properties(&root.join("pom.xml"));
+    set_user_properties(&root.join("pom.xml"), &resolved_setup().profiles);
     let _memo = LocalParentsMemo::start();
     let mut poms = Vec::new();
     collect_reactor(&root.join("pom.xml"), &mut poms);
@@ -2601,6 +2605,7 @@ fn reactor_dependency_lists(
             .arg("-fae")
             .arg("-f")
             .arg(root_pom)
+            .args(setup.profile_args())
             .arg("dependency:list")
             .arg("-DoutputAbsoluteArtifactFilename=true")
             .arg("-DappendOutput=false")
@@ -2665,7 +2670,7 @@ fn import_with(
     setup: &ResolvedSetup,
 ) -> Option<MavenImport> {
     ACTIVATION_JDK.with(|v| v.set(jdk_version));
-    set_user_properties(root_pom);
+    set_user_properties(root_pom, &setup.profiles);
     let _memo = LocalParentsMemo::start();
     let start = Instant::now();
     let mut poms = Vec::new();
@@ -4776,6 +4781,7 @@ mod tests {
         let setup = ResolvedSetup {
             repo: repo.clone(),
             settings: None,
+            profiles: Vec::new(),
         };
         let import = import_with(&dir.join("pom.xml"), false, None, &setup).unwrap();
         let graph = base_db::ProjectGraph {
@@ -4864,6 +4870,7 @@ mod tests {
         let setup = ResolvedSetup {
             repo: repo.clone(),
             settings: None,
+            profiles: Vec::new(),
         };
         let import = import_with(&module.join("pom.xml"), false, None, &setup).unwrap();
         let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
@@ -4977,6 +4984,7 @@ mod tests {
         let setup = ResolvedSetup {
             repo: repo.clone(),
             settings: None,
+            profiles: Vec::new(),
         };
         let import = import_with(&dir.join("app/pom.xml"), false, None, &setup).unwrap();
         let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
@@ -4990,6 +4998,15 @@ mod tests {
             ]
         );
         assert!(import.unresolved.is_empty(), "{:?}", import.unresolved);
+
+        // 设置里选的 profile 排在 maven.config 后面：停用了 `dev`，激活了 `cond`
+        let setup = ResolvedSetup {
+            profiles: vec!["!dev".to_owned(), "cond".to_owned()],
+            ..setup
+        };
+        let import = import_with(&dir.join("app/pom.xml"), false, None, &setup).unwrap();
+        let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["g:managed:1", "g:lib:1", "g:conditional:1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5075,6 +5092,7 @@ mod tests {
         let setup = ResolvedSetup {
             repo: repo.clone(),
             settings: None,
+            profiles: Vec::new(),
         };
         let before = maven_runs();
         let import = import_with(&root, true, None, &setup).unwrap();
@@ -5467,6 +5485,7 @@ mod tests {
         let setup = ResolvedSetup {
             repo: repo.clone(),
             settings: None,
+            profiles: Vec::new(),
         };
         // 第一次：一次下载缺件，一次 reactor 级的 classpath，不是每个模块一次
         let before = maven_runs();
@@ -5485,6 +5504,7 @@ mod tests {
         let other = ResolvedSetup {
             repo,
             settings: Some(dir.join("settings.xml")),
+            profiles: Vec::new(),
         };
         import_with(&root, true, None, &other).unwrap();
         assert_eq!(maven_runs(), before + 2);
