@@ -927,6 +927,13 @@ fn compare_unchecked(case: &CaseOutcome, report: &mut JavacReport) {
     }
 }
 
+/// The JDK's compiler executable: `bin/javac.exe` on Windows, `bin/javac` elsewhere.
+/// A plain `bin/javac` path misses the `.exe` suffix on Windows and makes the
+/// differential bail out on a perfectly complete JDK.
+fn javac_binary(jdk_home: &Path) -> PathBuf {
+    jdk_home.join(format!("bin/javac{}", std::env::consts::EXE_SUFFIX))
+}
+
 pub fn run(
     env: &Env,
     corpus_dir: &Path,
@@ -936,7 +943,7 @@ pub fn run(
     let jdk_home = project_model::discover_jdk(None)
         .context("没有找到 JDK")?
         .home;
-    let binary = jdk_home.join("bin/javac");
+    let binary = javac_binary(&jdk_home);
     anyhow::ensure!(
         binary.is_file(),
         "{} 不存在：差分评测需要完整的 JDK",
@@ -1104,6 +1111,16 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = "class A {\n    int f(int a) throws Exception {\n        int x = 1;\n        String s = \"t\";\n        g(a);\n        return x + s.length();\n    }\n    void g(int v) {}\n}\n";
+
+    /// The compiler path carries the platform binary suffix, so `is_file()` finds it on
+    /// Windows too (`bin/javac` alone never exists there).
+    #[test]
+    fn javac_binary_has_the_platform_suffix() {
+        let binary = javac_binary(Path::new("/jdk/home"));
+        let name = binary.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("javac{}", std::env::consts::EXE_SUFFIX));
+        assert!(binary.starts_with("/jdk/home"));
+    }
 
     fn mutants(name: &str) -> Vec<String> {
         let root = ast::CompilationUnit::parse(SAMPLE).syntax_node();
