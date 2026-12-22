@@ -939,7 +939,9 @@ impl Session {
                                 // 重新安装的单步是从被过滤的方法里开始的，返回发起单步的那一行算新位置；
                                 // 用户的那次单步不会停在这里，接着走
                                 continue_step = Some(active);
-                            } else if step_suspension_readable(vm, *thread) {
+                            } else if step_suspension_readable(vm, *thread)
+                                && !left_step_location(vm, *thread, location)
+                            {
                                 merge(
                                     &mut stop,
                                     Stop {
@@ -951,7 +953,8 @@ impl Session {
                                     },
                                 );
                             } else {
-                                // 事件送到时线程已经结束、或者已经被继续运行：它的挂起不在了，
+                                // 事件送到时线程已经结束、或者已经被继续运行：它的挂起不在了
+                                // （虚拟线程的挂起计数和栈在它还跑着时也读得到，所以还要看栈顶在不在原处），
                                 // 报停止只会让客户端读不到调用栈（INVALID_THREAD / THREAD_NOT_SUSPENDED）。
                                 // 丢掉这次单步，别让请求留着再报一次
                                 tracing::debug!("单步事件的线程已经不在挂起状态，忽略这次停止");
@@ -1669,6 +1672,23 @@ fn step_suspension_readable(vm: &Vm, thread: u64) -> bool {
             .is_ok_and(|frames| !frames.is_empty())
 }
 
+/// 线程已经不在单步事件的位置：它又跑过了，事件的挂起没有真的拦住它。
+fn left_step_location(vm: &Vm, thread: u64, event: &Location) -> bool {
+    vm.frames(thread, 0, 1).is_ok_and(|frames| {
+        frames
+            .first()
+            .is_some_and(|(_, top)| moved_from(event, top))
+    })
+}
+
+/// 单步事件总是落在字节码上，所以栈顶是原生方法（下标 -1）也说明跑过了；
+/// 类被热替换后旧方法的 ID 是 0，没法比较，当作没动。
+fn moved_from(event: &Location, top: &Location) -> bool {
+    event.method != 0
+        && top.method != 0
+        && (top.class, top.method, top.index) != (event.class, event.method, event.index)
+}
+
 /// 补停的异常事件：线程当前的挂起属于谁。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SuspensionOwner {
@@ -1731,6 +1751,25 @@ fn retired_stop(suspend_count: Option<i32>, owner: SuspensionOwner) -> RetiredSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_location_is_left_once_the_thread_moves() {
+        let at = |class, method, index| Location {
+            type_tag: 1,
+            class,
+            method,
+            index,
+        };
+        let event = at(1, 2, 3);
+        assert!(!moved_from(&event, &at(1, 2, 3)));
+        assert!(moved_from(&event, &at(1, 2, 4)));
+        assert!(moved_from(&event, &at(5, 2, 3)));
+        // 原生方法
+        assert!(moved_from(&event, &at(5, 6, u64::MAX)));
+        // 热替换之后的旧方法
+        assert!(!moved_from(&event, &at(1, 0, 3)));
+        assert!(!moved_from(&at(1, 0, 3), &event));
+    }
 
     #[test]
     fn builds_step_modifiers_with_client_excludes() {

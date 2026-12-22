@@ -2938,7 +2938,14 @@ fn stepping_on_virtual_threads_stays_readable() {
                 Some("terminated") => break,
                 Some("stopped") => {
                     let thread = message["body"]["threadId"].as_i64().unwrap();
-                    // 读不到调用栈时这里会失败，正是 #250 的现象
+                    // 读不到调用栈时就是 #250 的现象：带上全部消息，偶发失败时好定位
+                    let stack = client.response("stackTrace", json!({"threadId": thread}));
+                    assert_eq!(
+                        stack["success"],
+                        json!(true),
+                        "condition: {condition:?}\n{:#?}",
+                        client.transcript
+                    );
                     let (_, name, line, _) = client.top_frame(thread);
                     stops.push((name, line));
                     client.request("continue", json!({"threadId": thread}));
