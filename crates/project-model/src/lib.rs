@@ -1469,6 +1469,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `<activeProfiles>` 跟着各个根自己的 `java-analyzer.toml`，不像本地仓库那样整个工作区共用
+    #[test]
+    fn settings_profiles_follow_each_root() {
+        let dir = std::env::temp_dir().join(format!("ja-root-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let active = "<settings><activeProfiles><activeProfile>p</activeProfile></activeProfiles></settings>";
+        for root in ["a", "b"] {
+            write(
+                &format!("{root}/pom.xml"),
+                &format!(
+                    "<project><groupId>ja.test.profiles</groupId><artifactId>{root}</artifactId>\
+                     <version>1</version><properties><maven.compiler.release>11</maven.compiler.release>\
+                     </properties><profiles><profile><id>p</id><properties>\
+                     <maven.compiler.release>17</maven.compiler.release></properties></profile></profiles></project>"
+                ),
+            );
+        }
+        write(
+            "a/java-analyzer.toml",
+            "[maven]\nsettings = \"settings.xml\"\n",
+        );
+        maven_settings::PROFILE_DIRS.with(|dirs| {
+            *dirs.borrow_mut() = (dir.join("home"), Some(dir.join("maven")));
+        });
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        for (own, home, expected) in [
+            ("<settings/>", active, [("a", 11), ("b", 17)]),
+            (active, "<settings/>", [("a", 17), ("b", 11)]),
+        ] {
+            write("a/settings.xml", own);
+            write("home/.m2/settings.xml", home);
+            for roots in [["a", "b"], ["b", "a"]] {
+                let loaded = load_projects(&roots.map(|root| dir.join(root)), &options);
+                let mut levels: Vec<_> = loaded
+                    .graph
+                    .modules
+                    .iter()
+                    .map(|m| (m.name.as_str(), m.language_level.unwrap()))
+                    .collect();
+                levels.sort();
+                assert_eq!(levels, expected, "{roots:?}");
+            }
+        }
+        maven_settings::PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn single_module_root_discovers_siblings_sharing_its_parent() {
         let dir = std::env::temp_dir().join(format!("ja-sibling-roots-{}", std::process::id()));

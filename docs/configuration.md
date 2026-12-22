@@ -13,7 +13,7 @@ Pass options in LSP `initializationOptions` or in the `settings` field of
 | `encoding` | Unset | Encoding for reading sources of modules whose build declares none (for example `"GBK"`; Java aliases such as `MS936` and `Cp1252` are accepted, spelled as in the build file). Modules with a declared encoding still use it. Explicit UTF-16 (including LE/BE) takes precedence over UTF-8 detection; for other encodings, valid UTF-8 files are still read as UTF-8. For legacy projects stored in an encoding such as GBK; the equivalent of IntelliJ's project encoding. |
 | `maven.useCli` | `true` | Allow Maven to fetch missing artifacts and POMs during import. The importer prefers the wrapper, tries exact coordinates first, and falls back to exporting the reactor's class paths if needed. Modules in the reactor do not require a separate `mvn install`. Failed fetches are remembered for the life of the server. |
 | `maven.localRepository` | Auto-detected | Local Maven repository directory. The lookup order is described below. |
-| `maven.settings` | Unset | Override the user settings file at `~/.m2/settings.xml`. The importer reads the local repository and mirrors from this file and passes it to Maven with `-s`. For a settings file under a Maven installation's `conf/`, `${maven.home}` resolves to that installation. |
+| `maven.settings` | Unset | Override the user settings file at `~/.m2/settings.xml`. The importer reads the local repository, mirrors and `<activeProfiles>` from this file and passes it to Maven with `-s`. For a settings file under a Maven installation's `conf/`, `${maven.home}` resolves to that installation. |
 | `maven.profiles` | `[]` | Profiles to activate (`"id"`) or deactivate (`"!id"`), like `mvn -P`. Applied after the ones in `.mvn/maven.config`. |
 | `gradle.enabled` | `true` | Allow Gradle to run during import. With this disabled, the importer uses a cached model if one is available and falls back to source-directory conventions otherwise. |
 | `completion.autoImport` | `true` | Add an import when completing an unimported type. With this disabled, completion inserts the fully qualified type name. |
@@ -43,6 +43,21 @@ Maven local repository lookup starts with the explicit `maven.localRepository` o
 using `MAVEN_HOME`, `M2_HOME` or `mvn` on `PATH`. The fallback is `~/.m2/repository`. Repository
 paths can use `${user.home}` and `${env.NAME}`. The importer passes the selected repository to Maven
 with `-Dmaven.repo.local` so downloaded artifacts go to the same place.
+
+Profiles listed in `<activeProfiles>` of the user and installation settings files are activated in
+the project's POMs and their parents, as with `-P` in `.mvn/maven.config`; `-P !id` there or `!id`
+in `maven.profiles` turns one off. Each project root uses the `maven.settings` of its own
+`java-analyzer.toml` for this, then the client option, not the file shared by the workspace. The
+installation is that of the first `mvn` on `PATH`, or `MAVEN_HOME` without one. No profile is
+activated this way when that installation isn't known (a Maven wrapper, a version manager's shim, no
+Maven found), when it is Maven 4, which has more ways to choose its settings files, when Maven may
+read other files or turn profiles off (`-s`, `-gs` or `-P=` in `.mvn/maven.config`; `-s`, `-gs` or
+`-P` in `MAVEN_ARGS`; `-Duser.home` or `-Dmaven.conf` in the JVM options; any of these in a
+`mavenrc` file; `M2_HOME` naming another installation), or when one of the files can't be read
+exactly: it isn't valid XML in its declared encoding or an ID contains `${...}` or non-ASCII
+characters. Profiles defined in the settings files themselves (their properties and activation) are
+not read. Edits to a settings file apply at the next import. With `JA_LOG=info` the log lists the
+requested profile IDs and where each one comes from, or why none was used.
 
 Source downloads use `mvn dependency:get` with Maven's mirror and authentication settings. If
 Maven is unavailable, the server tries `curl` against the configured mirror for `central` or

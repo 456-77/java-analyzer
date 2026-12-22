@@ -3,12 +3,12 @@
 //! 实现的部分：父 POM 继承、属性插值、`dependencyManagement`、BOM import、scope、
 //! exclusion、最近者优先的版本仲裁、构件 relocation、profile（`activeByDefault`，以及按 JDK 版本、
 //! 操作系统、属性、文件是否存在激活的）、`.mvn/maven.config` 里 `-D` 定义的属性和 `-P` 激活的 profile、
-//! 多模块 reactor。
+//! `settings.xml` 的 `<activeProfiles>`、多模块 reactor。
 //!
 //! 本地仓库缺的构件交给 `mvn` 下载（见 [`import`]）。
 //!
 //! 没有实现的部分（遇到时依赖会缺失，由调用方决定是否回退到 `mvn` 命令行）：
-//! 版本区间的完整语义、`settings.xml` 里的 profile、改变源码目录的插件。
+//! 版本区间的完整语义、`settings.xml` 自己定义的 profile、改变源码目录的插件。
 
 use std::{
     cmp::Ordering,
@@ -26,7 +26,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     jdk::parse_feature_version,
-    maven_settings::{maven_command, resolved_setup, run_maven, ResolvedSetup},
+    maven_settings::{active_profiles, maven_command, resolved_setup, run_maven, ResolvedSetup},
     xml::{self, XmlNode},
 };
 
@@ -773,21 +773,52 @@ thread_local! {
     /// 读某个工程的 POM 之前用 [`set_user_properties`] 设好
     static USER_PROPERTIES: std::cell::RefCell<FxHashMap<String, String>> =
         std::cell::RefCell::default();
-    /// `.mvn/maven.config` 里 `-P` 指定的 profile（见 [`maven_config_profiles`]），和
-    /// `USER_PROPERTIES` 一起设好
+    /// `.mvn/maven.config` 里 `-P` 指定的 profile（见 [`maven_config_profiles`]）和 `settings.xml`
+    /// 的 `<activeProfiles>`，和 `USER_PROPERTIES` 一起设好
     static EXPLICIT_PROFILES: std::cell::RefCell<ExplicitProfiles> =
         std::cell::RefCell::default();
 }
 
-/// 读 `root_pom` 所在工程的 POM 之前调用：profile 激活和插值要用它的用户属性和 `-P`。
-/// `profiles` 是设置里选的 profile，相当于命令行上的 `-P`，Maven 把它排在 `.mvn/maven.config` 后面。
-fn set_user_properties(root_pom: &Path, profiles: &[String]) {
+/// 读 `root_pom` 所在工程的 POM 之前调用：profile 激活和插值要用它的用户属性、`-P` 和
+/// `settings.xml` 的 `<activeProfiles>`。`selected` 是设置里选的 profile，相当于命令行上的 `-P`，Maven 把它排在
+/// `.mvn/maven.config` 后面。返回激活的 profile id 和它的来源，以及不用 `<activeProfiles>` 的原因，记日志用。
+fn set_user_properties(
+    root_pom: &Path,
+    selected: &[String],
+) -> (Vec<(String, String)>, Option<String>) {
     let mut args = maven_config_args(root_pom);
-    if !profiles.is_empty() {
-        args.extend(["-P".to_owned(), profiles.join(",")]);
+    let root = root_pom.parent().unwrap_or(Path::new("."));
+    let (active, skipped) = match active_profiles(root, &args, maven_config_dir(root_pom)) {
+        Ok(active) => (active, None),
+        Err(reason) => (Vec::new(), Some(reason)),
+    };
+    let configured = maven_config_profiles(&args).active;
+    if !selected.is_empty() {
+        args.extend(["-P".to_owned(), selected.join(",")]);
     }
     USER_PROPERTIES.with(|p| *p.borrow_mut() = maven_config_properties(&args));
-    EXPLICIT_PROFILES.with(|p| *p.borrow_mut() = maven_config_profiles(&args));
+    let mut profiles = maven_config_profiles(&args);
+    let mut sources: Vec<(String, String)> = profiles
+        .active
+        .iter()
+        .map(|id| {
+            let source = if configured.contains(id) {
+                ".mvn/maven.config"
+            } else {
+                "maven.profiles"
+            };
+            (id.clone(), source.to_owned())
+        })
+        .collect();
+    sources.sort();
+    for (id, file) in active {
+        // `-P !id` 优先于 `<activeProfiles>`
+        if !profiles.inactive.contains(&id) && profiles.active.insert(id.clone()) {
+            sources.push((id, file.display().to_string()));
+        }
+    }
+    EXPLICIT_PROFILES.with(|p| *p.borrow_mut() = profiles);
+    (sources, skipped)
 }
 
 /// 按哪种身份读 POM：决定 `.mvn/maven.config` 里的 `-D` 和 `-P` 怎么作用于它。
@@ -801,7 +832,7 @@ enum PomRole {
     Descriptor,
 }
 
-/// `-P` 显式激活和停用的 profile id。
+/// `-P` 和 `<activeProfiles>` 显式激活、`-P` 停用的 profile id。
 #[derive(Clone, Default, Debug, PartialEq)]
 struct ExplicitProfiles {
     active: FxHashSet<String>,
@@ -818,11 +849,7 @@ impl ExplicitProfiles {
 /// `.mvn` 和 Maven 一样从 POM 所在目录往上找。Maven 3.9 起一行一个参数，之前按空白拆分；
 /// 这里两种写法都按空白拆分。
 fn maven_config_args(root_pom: &Path) -> Vec<String> {
-    let Some(config) = root_pom
-        .parent()
-        .into_iter()
-        .flat_map(Path::ancestors)
-        .find(|dir| dir.join(".mvn").is_dir())
+    let Some(config) = maven_config_dir(root_pom)
         .and_then(|dir| std::fs::read_to_string(dir.join(".mvn/maven.config")).ok())
     else {
         return Vec::new();
@@ -834,6 +861,14 @@ fn maven_config_args(root_pom: &Path) -> Vec<String> {
         .flat_map(str::split_whitespace)
         .map(str::to_owned)
         .collect()
+}
+
+/// `root_pom` 所在目录往上最近的有 `.mvn` 的目录。
+fn maven_config_dir(root_pom: &Path) -> Option<&Path> {
+    root_pom
+        .parent()?
+        .ancestors()
+        .find(|dir| dir.join(".mvn").is_dir())
 }
 
 /// `args` 里选项 `short` / `long` 的值：`-Xv`、`-X v`、`--long v`、`--long=v` 几种写法。
@@ -2758,7 +2793,24 @@ fn import_with(
     setup: &ResolvedSetup,
 ) -> Option<MavenImport> {
     ACTIVATION_JDK.with(|v| v.set(jdk_version));
-    set_user_properties(root_pom, &setup.profiles);
+    let (profiles, skipped) = set_user_properties(root_pom, &setup.profiles);
+    if let Some(reason) = skipped {
+        tracing::info!(
+            "Maven 工程 {} 不用 settings.xml 的 <activeProfiles>：{reason}",
+            root_pom.display()
+        );
+    }
+    if !profiles.is_empty() {
+        let profiles: Vec<String> = profiles
+            .iter()
+            .map(|(id, source)| format!("{id}（{source}）"))
+            .collect();
+        tracing::info!(
+            "Maven 工程 {} 指定激活的 profile：{}",
+            root_pom.display(),
+            profiles.join("、")
+        );
+    }
     let _memo = LocalParentsMemo::start();
     let start = Instant::now();
     let mut poms = Vec::new();
@@ -5095,6 +5147,188 @@ mod tests {
         let import = import_with(&dir.join("app/pom.xml"), false, None, &setup).unwrap();
         let names: Vec<&str> = import.libraries.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["g:managed:1", "g:lib:1", "g:conditional:1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 用户级和全局 `settings.xml` 的 `<activeProfiles>` 取并集，和 `-P` 一样激活 reactor 模块和父 POM 里
+    /// 同 id 的 profile（包括 profile 里的 `<modules>`）；`-P !id` 优先
+    #[test]
+    fn settings_activate_profiles() {
+        let dir = temp_dir("settings-profiles");
+        let repo = dir.join("repo");
+        let profile = |id: &str, activation: &str, artifact: &str| {
+            format!(
+                "<profile><id>{id}</id>{activation}<dependencies>{}</dependencies></profile>",
+                dep(artifact, "")
+            )
+        };
+        for artifact in ["user", "global", "off", "by-default"] {
+            install(&repo, artifact, "");
+        }
+        let user = dir.join("home/.m2/settings.xml");
+        let global = dir.join("maven/conf/settings.xml");
+        write(
+            &user,
+            "<settings><activeProfiles><activeProfile>user</activeProfile>\
+             <activeProfile>off</activeProfile></activeProfiles></settings>",
+        );
+        write(
+            &global,
+            "<settings><activeProfiles><activeProfile>global</activeProfile></activeProfiles></settings>",
+        );
+        let root = dir.join("w/pom.xml");
+        write(
+            &root,
+            &format!(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+                 <packaging>pom</packaging><profiles>{}{}\
+                 <profile><id>global</id><modules><module>app</module></modules></profile>\
+                 </profiles></project>",
+                profile("user", "", "user"),
+                profile("off", "", "off"),
+            ),
+        );
+        write(
+            &dir.join("w/app/pom.xml"),
+            &format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId><profiles>{}{}</profiles>\
+                 </project>",
+                profile("global", "", "global"),
+                profile(
+                    "default",
+                    "<activation><activeByDefault>true</activeByDefault></activation>",
+                    "by-default"
+                ),
+            ),
+        );
+        write(&dir.join("w/.mvn/maven.config"), "-P!off\n");
+        let setup = ResolvedSetup {
+            repo,
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let import = || {
+            let import = import_with(&root, false, None, &setup).unwrap();
+            assert!(import.unresolved.is_empty(), "{:?}", import.unresolved);
+            let names: Vec<String> = import.libraries.iter().map(|l| l.name.clone()).collect();
+            (import.modules.len(), names)
+        };
+        assert_eq!(import(), (1, vec![]));
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| {
+            *dirs.borrow_mut() = (dir.join("home"), Some(dir.join("maven")));
+        });
+        assert_eq!(
+            import(),
+            (2, vec!["g:user:1".to_owned(), "g:global:1".to_owned()])
+        );
+        assert_eq!(reactor_module_dirs(&dir.join("w")).len(), 2);
+        // 按路径比较：Windows 上分隔符的写法可能不同
+        let sources: Vec<(String, PathBuf)> = set_user_properties(&root, &[])
+            .0
+            .into_iter()
+            .map(|(id, source)| (id, source.into()))
+            .collect();
+        assert_eq!(
+            sources,
+            [("user".to_owned(), user), ("global".to_owned(), global)]
+        );
+        // 设置里选的 profile 和 `mvn -P` 一样：停用 `settings.xml` 激活的 `user`，再激活 `default`
+        let selected = ResolvedSetup {
+            repo: setup.repo.clone(),
+            settings: None,
+            profiles: vec!["!user".to_owned(), "default".to_owned()],
+        };
+        let with_selected = import_with(&root, false, None, &selected).unwrap();
+        let names: Vec<&str> = with_selected
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(names, ["g:global:1", "g:by-default:1"]);
+        let sources = set_user_properties(&root, &selected.profiles).0;
+        assert_eq!(
+            sources[0],
+            ("default".to_owned(), "maven.profiles".to_owned())
+        );
+        assert_eq!(sources[1].0, "global");
+        assert_eq!(sources.len(), 2);
+        // 只跟着自己的 `java-analyzer.toml`：旁边的工程仍用用户级的设置
+        write(&dir.join("w/other.xml"), "<settings/>");
+        write(
+            &dir.join("w/java-analyzer.toml"),
+            "[maven]\nsettings = \"other.xml\"\n",
+        );
+        assert_eq!(import(), (2, vec!["g:global:1".to_owned()]));
+        write(
+            &dir.join("v/pom.xml"),
+            &format!(
+                "<project><groupId>g</groupId><artifactId>v</artifactId><version>1</version>\
+                 <profiles>{}</profiles></project>",
+                profile("user", "", "user")
+            ),
+        );
+        let beside = import_with(&dir.join("v/pom.xml"), false, None, &setup).unwrap();
+        assert_eq!(beside.libraries.len(), 1);
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maven 4 的模型：设置里激活的 profile 也管 `<subprojects>`（取代 `<modules>`）；只写 `relativePath` 的
+    /// parent 从激活后的父 POM 补版本，并继承 profile 的依赖
+    #[test]
+    fn settings_profiles_in_maven4_models() {
+        let dir = temp_dir("settings-profiles-maven4");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        write(
+            &dir.join("home/.m2/settings.xml"),
+            "<settings><activeProfiles><activeProfile>p</activeProfile></activeProfiles></settings>",
+        );
+        let root = dir.join("w/pom.xml");
+        let model = "<project><modelVersion>4.1.0</modelVersion>";
+        write(
+            &root,
+            &format!(
+                "{model}<groupId>g</groupId><artifactId>top</artifactId><version>${{revision}}</version>\
+                 <packaging>pom</packaging><properties><revision>1</revision></properties>\
+                 <modules><module>old</module></modules><profiles><profile><id>p</id>\
+                 <properties><revision>2</revision></properties>\
+                 <subprojects><subproject>app</subproject></subprojects>\
+                 <dependencies>{}</dependencies></profile></profiles></project>",
+                dep("lib", "")
+            ),
+        );
+        for name in ["old", "app"] {
+            write(
+                &dir.join(format!("w/{name}/pom.xml")),
+                &format!(
+                    "{model}<parent><relativePath>../pom.xml</relativePath></parent>\
+                     <artifactId>{name}</artifactId></project>"
+                ),
+            );
+        }
+        let setup = ResolvedSetup {
+            repo,
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let import = || {
+            let import = import_with(&root, false, None, &setup).unwrap();
+            assert!(import.unresolved.is_empty(), "{:?}", import.unresolved);
+            let child = &import.modules[1];
+            let version = read_raw_pom(&child.root.join("pom.xml"))
+                .and_then(|pom| pom.parent)
+                .unwrap()
+                .version;
+            (child.name.clone(), version, child.dependencies.len())
+        };
+        assert_eq!(import(), ("old".to_owned(), "1".to_owned(), 0));
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| {
+            *dirs.borrow_mut() = (dir.join("home"), Some(dir.join("maven")));
+        });
+        assert_eq!(import(), ("app".to_owned(), "2".to_owned(), 1));
+        crate::maven_settings::PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

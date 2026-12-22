@@ -1,4 +1,4 @@
-//! Maven 的 `settings.xml`：本地仓库位置和镜像；以及运行 `mvn` 的方式。
+//! Maven 的 `settings.xml`：本地仓库位置、镜像和 `<activeProfiles>`；以及运行 `mvn` 的方式。
 //!
 //! 和 Maven 一样有两级配置：用户级 `~/.m2/settings.xml`（或显式指定的设置文件，相当于
 //! `mvn -s`）优先，其次是安装目录下的 `conf/settings.xml`（`MAVEN_HOME` / `M2_HOME`，
@@ -209,6 +209,170 @@ pub(crate) fn existing_settings_files() -> Vec<PathBuf> {
     settings_files(&env.home, settings.as_deref(), env.install.as_deref())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 单元测试里 [`active_profiles`] 看的用户目录和 Maven 安装目录：不读开发者自己的设置
+    pub(crate) static PROFILE_DIRS: std::cell::RefCell<(PathBuf, Option<PathBuf>)> =
+        const { std::cell::RefCell::new((PathBuf::new(), None)) };
+}
+
+/// `root` 处的工程在 `<activeProfiles>` 里激活的 profile id 和写它的设置文件，用户级的在前。和 Maven 一样，
+/// 两份设置取并集；id 按原文，没有 `-P` 的逗号和 `!` 写法。
+///
+/// 和 `-P` 一样跟着工程走：只看这个根自己的 `java-analyzer.toml`，不用整个工作区共用的那份。
+/// 说不准 Maven 实际读哪份设置、或者有一份读不全时一个都不激活：只激活一部分会选错依赖。`Err` 是原因。
+/// `args` 和 `mvn_dir` 是工程的 `.mvn/maven.config` 的参数和放 `.mvn` 的目录。
+pub(crate) fn active_profiles(
+    root: &Path,
+    args: &[String],
+    mvn_dir: Option<&Path>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    #[cfg(not(test))]
+    let env = Environment::current();
+    #[cfg(test)]
+    let env = PROFILE_DIRS.with(|dirs| {
+        let (home, install) = dirs.borrow().clone();
+        Environment {
+            home,
+            install,
+            maven_opts: None,
+        }
+    });
+    // 单元测试不看开发者自己的环境变量
+    let var = |name: &str| {
+        if cfg!(test) {
+            String::new()
+        } else {
+            std::env::var(name).unwrap_or_default()
+        }
+    };
+    if maven_wrapper(root).is_some() {
+        return Err("Maven Wrapper 用自己下载的安装，不知道它的全局设置".to_owned());
+    }
+    let mvn = mvn_on_path().into_iter().next().filter(|_| !cfg!(test));
+    let Some(install) = running_installation(mvn.as_deref(), env.install.clone()) else {
+        return Err("找不到 mvn 所在的安装目录，不知道它的全局设置".to_owned());
+    };
+    if is_other_installation(&var("M2_HOME"), &install) {
+        return Err("M2_HOME 指向另一个安装".to_owned());
+    }
+    // Maven 4 的设置文件位置由多层属性文件决定，还有项目级的设置
+    if is_maven4(&install) {
+        return Err("Maven 4 可能读别的设置文件".to_owned());
+    }
+    if settings_redirected(args, mvn_dir, &env.home, var) {
+        return Err("Maven 选项可能换掉设置文件或停用 profile".to_owned());
+    }
+    let client = CLIENT_SETUP.read().map(|s| s.clone()).unwrap_or_default();
+    let user = crate::configured_maven_setup(root)
+        .unwrap_or_default()
+        .or(&client)
+        .settings
+        .map(|path| env.expand(&path))
+        .filter(|path| path.is_file());
+    let mut profiles = Vec::new();
+    for file in settings_files(&env.home, user.as_deref(), Some(&install)) {
+        let Some(ids) = active_profile_ids(&file) else {
+            return Err(format!("{} 读不全", file.display()));
+        };
+        profiles.extend(ids.into_iter().map(|id| (id, file.clone())));
+    }
+    Ok(profiles)
+}
+
+/// 设置文件里的 `<activeProfile>`；有读不准的（带前缀的元素、`${...}`、可能解错码的非 ASCII 字符）时是 `None`。
+fn active_profile_ids(file: &Path) -> Option<Vec<String>> {
+    let text = xml::read(file).filter(|text| !text.contains(":activeProfile"))?;
+    let ids: Vec<String> = xml::parse(&text)?
+        .children_named("activeProfiles")
+        .flat_map(|list| list.children_named("activeProfile"))
+        .map(|id| id.text.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.iter()
+        .all(|id| id.is_ascii() && !id.contains("${"))
+        .then_some(ids)
+}
+
+/// 实际运行的 Maven 的安装目录：`PATH` 上第一个 `mvn` 的，它不看 `MAVEN_HOME`；没有 `mvn` 时是 `fallback`。
+/// 由 mise、asdf 的 shim 推不出安装目录，不能用别的安装代替。
+fn running_installation(mvn: Option<&Path>, fallback: Option<PathBuf>) -> Option<PathBuf> {
+    mvn.map_or(fallback, installation_of)
+}
+
+/// 安装目录里是不是 Maven 4（含预览版）。
+fn is_maven4(install: &Path) -> bool {
+    std::fs::read_dir(install.join("lib"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("maven-core-4")
+        })
+}
+
+/// Maven 3.5 之前的启动脚本优先用 `M2_HOME`：它指向的是不是 `install` 之外的安装。
+fn is_other_installation(m2_home: &str, install: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    !m2_home.is_empty() && real(install) != real(Path::new(m2_home))
+}
+
+/// Maven 的命令行或 JVM 选项是否可能让它读别的设置文件，或者停用里面的 profile。`var` 读环境变量。
+fn settings_redirected(
+    args: &[String],
+    mvn_dir: Option<&Path>,
+    home: &Path,
+    var: impl Fn(&str) -> String,
+) -> bool {
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let maven_args = var("MAVEN_ARGS");
+    let mut options = args
+        .iter()
+        .map(String::as_str)
+        .chain(maven_args.split_whitespace());
+    let jvm = [
+        var("MAVEN_OPTS"),
+        var("MAVEN_DEBUG_OPTS"),
+        var("JDK_JAVA_OPTIONS"),
+        var("JAVA_TOOL_OPTIONS"),
+        var("_JAVA_OPTIONS"),
+        mvn_dir.map_or_else(String::new, |dir| read(dir.join(".mvn/jvm.config"))),
+        // `mvn` 启动脚本先读这些文件，里面可以设上面的变量
+        read(home.join(".mavenrc")),
+        read(home.join("mavenrc_pre.bat")),
+        read(home.join("mavenrc_pre.cmd")),
+        read(PathBuf::from("/etc/mavenrc")),
+        read(PathBuf::from("/usr/local/etc/mavenrc")),
+    ];
+    // `MAVEN_ARGS` 里的 `-P` 不读，里面可能有 `!id`
+    let deactivates = maven_args
+        .split_whitespace()
+        .any(|arg| arg.starts_with("-P") || arg.starts_with("--activate-profiles"));
+    // `-P=` 和 `-activate-profiles` 是 [`crate::maven`] 不认识的写法，里面可能有 `!id`
+    deactivates
+        || options.any(|arg| {
+            [
+                "-s",
+                "-gs",
+                "--settings",
+                "--global-settings",
+                "-global-settings",
+                "-P=",
+                "-activate-profiles",
+            ]
+            .iter()
+            .any(|option| arg.starts_with(option))
+        })
+        || jvm.iter().any(|text| {
+            ["-Duser.home=", "-Dmaven.conf=", "MAVEN_ARGS"]
+                .iter()
+                .any(|option| text.contains(option))
+        })
+}
+
 /// `user_settings` 是显式指定的设置文件，代替 `~/.m2/settings.xml`。
 fn settings_files(
     home: &Path,
@@ -236,19 +400,17 @@ fn maven_home_of(settings: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
+/// `dir` 或上层目录里的 Maven Wrapper。
+fn maven_wrapper(dir: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+    dir.ancestors().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
 /// 在 `dir` 里运行 Maven：优先用上层目录里的 Maven Wrapper，带上 [`ResolvedSetup::cli_args`]。
 pub(crate) fn maven_command(dir: &Path, setup: &ResolvedSetup) -> Command {
-    let (wrapper_name, mvn) = if cfg!(windows) {
-        // Windows 上 `Command` 只会补 `.exe`：批处理文件得写全名
-        ("mvnw.cmd", "mvn.cmd")
-    } else {
-        ("mvnw", "mvn")
-    };
-    let wrapper = dir
-        .ancestors()
-        .map(|d| d.join(wrapper_name))
-        .find(|p| p.is_file());
-    let mut command = Command::new(wrapper.unwrap_or_else(|| PathBuf::from(mvn)));
+    // Windows 上 `Command` 只会补 `.exe`：批处理文件得写全名
+    let mvn = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+    let mut command = Command::new(maven_wrapper(dir).unwrap_or_else(|| PathBuf::from(mvn)));
     // 语言服务器的 stdin / stdout 是 LSP 通道：子进程不能继承，Maven 的输出（尤其是失败时的
     // `[ERROR]`）写进 stdout 会把协议流弄坏，读 stdin 会吞掉客户端的消息
     command
@@ -390,16 +552,20 @@ fn maven_installation() -> Option<PathBuf> {
             }
         }
     }
-    let path = std::env::var_os("PATH")?;
+    mvn_on_path().iter().find_map(|exe| installation_of(exe))
+}
+
+/// `PATH` 上的 `mvn`，先找到的在前。
+fn mvn_on_path() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
     let names: &[&str] = if cfg!(windows) {
         &["mvn.cmd", "mvn.bat", "mvn"]
     } else {
         &["mvn"]
     };
-    std::env::split_paths(&path).find_map(|dir| {
-        let exe = names.iter().map(|n| dir.join(n)).find(|p| p.is_file())?;
-        installation_of(&exe)
-    })
+    std::env::split_paths(&path)
+        .filter_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| p.is_file()))
+        .collect()
 }
 
 /// 由 `mvn` 可执行文件推出安装目录：跟随符号链接后取 `bin` 的上一级；
@@ -613,6 +779,104 @@ mod tests {
         let resolved = resolve(&missing, &env);
         assert_eq!(resolved.settings, None);
         assert_eq!(resolved.repo, home.join(".m2/repository"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `<activeProfile>` 是一个 id 的原文：没有 `-P` 的逗号分隔和 `!` 停用。有一份设置读不准、或者选项可能换掉
+    /// 设置文件、或者不知道实际运行哪个安装（Maven Wrapper、shim）时一个都不激活
+    #[test]
+    fn active_profile_ids_and_files() {
+        let dir = std::env::temp_dir().join(format!("ja-active-profiles-{}", std::process::id()));
+        let write = |name: &str, content: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+        };
+        let settings = |ids: &[&str]| {
+            let ids: String = ids
+                .iter()
+                .map(|id| format!("<activeProfile>{id}</activeProfile>"))
+                .collect();
+            format!("<settings><activeProfiles>{ids}</activeProfiles></settings>")
+        };
+        let user = "home/.m2/settings.xml";
+        let plain = settings(&["\n a \n", "", "b,c", "!d"]);
+        write(user, &plain);
+        write("maven/conf/settings.xml", &settings(&["global"]));
+        let wrapper = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+        write(&format!("wrapped/{wrapper}"), "");
+        PROFILE_DIRS.with(|dirs| {
+            *dirs.borrow_mut() = (dir.join("home"), Some(dir.join("maven")));
+        });
+        let ids = |root: &str, args: &[&str]| -> Vec<String> {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            active_profiles(&dir.join(root), &args, Some(&dir.join(root)))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let all = ["a", "b,c", "!d", "global"];
+        assert_eq!(ids("w", &["-B", "-ntp", "-Dx=-s", "-P!z"]), all);
+        assert!(ids("wrapped/app", &[]).is_empty());
+        for option in [
+            "-sx",
+            "--settings=x",
+            "-gs",
+            "-strict-checksums",
+            "-P=!a",
+            "-activate-profiles=!a",
+        ] {
+            assert!(ids("w", &[option]).is_empty(), "{option}");
+        }
+        for unclear in [
+            settings(&["a", "${env.X}"]),
+            settings(&["a", "\u{e9}"]),
+            "<settings xmlns:s='u'><s:activeProfiles/></settings>".to_owned(),
+            "not xml".to_owned(),
+        ] {
+            write(user, &unclear);
+            assert!(ids("w", &[]).is_empty(), "{unclear}");
+        }
+        write(user, &plain);
+        write("maven/lib/maven-core-3.9.16.jar", "");
+        let maven4 = "maven/lib/maven-core-4.0.0-rc-7.jar";
+        write(maven4, "");
+        assert!(ids("w", &[]).is_empty());
+        std::fs::remove_file(dir.join(maven4)).unwrap();
+        assert_eq!(ids("w", &[]), all);
+        write("w/.mvn/jvm.config", "-Xmx1g -Duser.home=/x");
+        assert!(ids("w", &[]).is_empty());
+        let home = dir.join("home");
+        let redirected = |name: &str, value: &str| {
+            settings_redirected(&[], None, &home, |var| {
+                if var == name { value } else { "" }.to_owned()
+            })
+        };
+        assert!(redirected("MAVEN_ARGS", "-B -s x"));
+        assert!(redirected("MAVEN_OPTS", "-Duser.home=/x"));
+        assert!(redirected("JDK_JAVA_OPTIONS", "-Dmaven.conf=/x"));
+        assert!(redirected("_JAVA_OPTIONS", "-Duser.home=/x"));
+        assert!(redirected("MAVEN_DEBUG_OPTS", "-Duser.home=/x"));
+        assert!(redirected("MAVEN_ARGS", "-B -P!a"));
+        let maven = dir.join("maven");
+        let m2_home = maven.join("conf/..");
+        let shim = dir.join("shims/mvn");
+        assert_eq!(running_installation(Some(&shim), Some(maven.clone())), None);
+        assert_eq!(
+            running_installation(Some(&maven.join("bin/mvn")), None).as_ref(),
+            Some(&maven)
+        );
+        assert!(!is_other_installation("", &maven));
+        assert!(!is_other_installation(m2_home.to_str().unwrap(), &maven));
+        assert!(is_other_installation(home.to_str().unwrap(), &maven));
+        assert!(!redirected("MAVEN_OPTS", "-Xmx1g -Dmaven.repo.local=/x"));
+        for rc in [".mavenrc", "mavenrc_pre.cmd"] {
+            write(&format!("home/{rc}"), "MAVEN_ARGS=\"-s x\"");
+            assert!(redirected("", ""), "{rc}");
+            std::fs::remove_file(home.join(rc)).unwrap();
+        }
+        PROFILE_DIRS.with(|dirs| *dirs.borrow_mut() = Default::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
