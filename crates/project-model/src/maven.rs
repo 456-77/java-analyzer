@@ -2396,16 +2396,21 @@ impl Resolver {
     }
 }
 
+/// 依赖类型对应的文件扩展名。只有 POM 和已知的非 jar 归档类型按类型名取扩展名，
+/// 未知类型（如 `hk2-jar`、`bundle`）照旧按 `jar`。只有 `jar` 进类路径。
+fn artifact_extension(kind: &str) -> &str {
+    match kind {
+        "pom" | "war" | "ear" | "rar" | "zip" | "tar.gz" | "tgz" | "aar" => kind,
+        _ => "jar",
+    }
+}
+
 /// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`、`.war`、`.zip`……
-/// 只有已知的非 jar 归档类型按类型名取扩展名，未知类型（如 `hk2-jar`、`bundle`）照旧按 `.jar` 查找。
 fn artifact_suffix(dep: &RawDep) -> String {
     let kind = dep.kind.as_deref().unwrap_or("jar");
-    let ext = match kind {
-        "pom" => return ".pom".to_owned(),
-        "war" | "ear" | "rar" | "zip" | "tar.gz" | "tgz" | "aar" => kind,
-        _ => "jar",
-    };
+    let ext = artifact_extension(kind);
     match (&dep.classifier, kind) {
+        (_, "pom") => ".pom".to_owned(),
         (Some(c), _) => format!("-{c}.{ext}"),
         (None, "test-jar") => "-tests.jar".to_owned(),
         _ => format!(".{ext}"),
@@ -3194,6 +3199,10 @@ fn import_once(
                         DependencyTarget::Module(id)
                     }
                 } else {
+                    // 列表里也有 `<type>pom</type>`、zip 这类依赖，它们不进类路径
+                    if artifact_extension(&dep.kind) != "jar" {
+                        continue;
+                    }
                     let Some(jar) = dep.file.clone().filter(|f| f.is_file()) else {
                         continue;
                     };
@@ -5928,10 +5937,17 @@ The following files have been resolved:\n\
         let servlet = jar("servlet", "1");
         let junit = jar("junit", "4");
         let installed_core = jar("core", "1");
+        // BOM 和资源包也在列表里，但不进类路径
+        let bom = dir.join("elsewhere/bom-1.pom");
+        write(&bom, "<project/>");
+        let assets = dir.join("elsewhere/assets-1.zip");
+        write(&assets, "");
         let line = |coords: &str, path: &Path| format!("   {coords}:{}\n", path.display());
         let listing = line("g:core:jar:1:compile", &installed_core)
             + &line("g:lib:jar:2:compile", &lib2)
             + &line("g:absent:jar:1:runtime", &absent)
+            + &line("g:bom:pom:1:compile", &bom)
+            + &line("g:assets:zip:1:runtime", &assets)
             + &line("g:servlet:jar:1:provided", &servlet)
             + &line("g:junit:jar:4:test", &junit)
             + &line(
