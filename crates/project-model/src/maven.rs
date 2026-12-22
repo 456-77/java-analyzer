@@ -1079,7 +1079,7 @@ struct Effective {
     properties: FxHashMap<String, String>,
     deps: Vec<RawDep>,
     managed: FxHashMap<ManagedKey, Managed>,
-    /// 继承链上没插值的 `<dependencies>`（祖先在前）和 `<dependencyManagement>`（自己在前）。
+    /// 继承链上没插值的 `<dependencies>` 和 `<dependencyManagement>`，都是自己在前、祖先在后。
     /// Maven 先合并继承链、再用最终的属性插值：子模块覆盖的属性（`<logback.version>`）
     /// 对父 POM 里写的依赖和受管版本、以及父 POM 导入哪个版本的 BOM 都生效
     raw_deps: Vec<RawDep>,
@@ -1960,13 +1960,13 @@ impl Resolver {
 
         eff.groovy_sources |= raw.groovy_sources;
         // #673: a child's own dependency declaration overrides an inherited one.
-        // Parent declarations were copied above and resolution keeps the first
-        // declaration, so drop parent entries the child redeclares (same
-        // group:artifact:type:classifier) before appending the child's.
+        // Like Maven, the child's declarations come first and the inherited ones it
+        // doesn't redeclare (same group:artifact:type:classifier) follow: between two
+        // equally near versions the first declaration wins, and the class path keeps this order.
         let local_keys: FxHashSet<_> = raw.deps.iter().map(|dep| dep.managed_key()).collect();
         eff.raw_deps
             .retain(|dep| !local_keys.contains(&dep.managed_key()));
-        eff.raw_deps.extend(raw.deps.iter().cloned());
+        eff.raw_deps.splice(0..0, raw.deps.iter().cloned());
         eff.deps = eff
             .raw_deps
             .iter()
@@ -5147,10 +5147,10 @@ mod tests {
         assert_eq!(
             names,
             [
-                "g:from-parent:1",
                 "g:managed:1",
                 "g:lib:1",
-                "g:from-module:1"
+                "g:from-module:1",
+                "g:from-parent:1"
             ]
         );
         assert!(import.unresolved.is_empty(), "{:?}", import.unresolved);
@@ -6759,6 +6759,81 @@ The following files have been resolved:\n\
                 artifact: "a".into()
             }
         ));
+    }
+
+    /// Maven puts a module's own dependencies before the ones it inherits. At the same depth the
+    /// first declaration decides the version, so `near` (-> `shared` 2) wins over the parent's `far`
+    /// (-> `shared` 1). A dependency the child redeclares stays at the child's position.
+    #[test]
+    fn own_dependencies_come_before_inherited_ones() {
+        let dir = temp_dir("own-deps-first");
+        let repo = dir.join("repo");
+        let shared = |version: &str| {
+            format!(
+                "<dependency><groupId>g</groupId><artifactId>shared</artifactId>\
+                 <version>{version}</version></dependency>"
+            )
+        };
+        for artifact in ["grand", "both", "own"] {
+            install(&repo, artifact, "");
+        }
+        install_version(&repo, "shared", "1", "");
+        install_version(&repo, "shared", "2", "");
+        install(&repo, "far", &shared("1"));
+        install(&repo, "near", &shared("2"));
+        let parent = |artifact: &str| {
+            format!(
+                "<parent><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version></parent>"
+            )
+        };
+        let pom = |parent: &str, artifact: &str, deps: String| {
+            format!(
+                "<project>{parent}<groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version><dependencies>{deps}</dependencies></project>"
+            )
+        };
+        write(
+            &dir.join("pom.xml"),
+            &pom("", "top", dep("grand", "") + &dep("both", "")),
+        );
+        write(
+            &dir.join("mid/pom.xml"),
+            &pom(&parent("top"), "mid", dep("far", "")),
+        );
+        let app = dir.join("mid/app/pom.xml");
+        write(
+            &app,
+            &pom(
+                &parent("mid"),
+                "app",
+                dep("near", "") + &dep("both", "") + &dep("own", ""),
+            ),
+        );
+        let (import, missing) = import_once(&[app], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        let names: Vec<&str> = import.modules[0]
+            .dependencies
+            .iter()
+            .filter_map(|dep| match dep.target {
+                DependencyTarget::Library(id) => {
+                    Some(import.libraries[id.0 as usize].name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "g:near:1",
+                "g:shared:2",
+                "g:both:1",
+                "g:own:1",
+                "g:far:1",
+                "g:grand:1"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #673: a child module must be able to override an inherited dependency (version,
