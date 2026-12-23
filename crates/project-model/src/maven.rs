@@ -1231,9 +1231,28 @@ fn interpolate_dep(dep: &RawDep, properties: &FxHashMap<String, String>) -> RawD
         // 和 Maven 一样把空的 classifier（常见于默认值为空的属性）当作没有 classifier
         classifier: dep.classifier.as_ref().map(i).filter(|c| !c.is_empty()),
         optional: dep.optional.as_ref().map(i),
-        exclusions: dep.exclusions.clone(),
+        exclusions: dep
+            .exclusions
+            .iter()
+            .map(|e| Coord {
+                group: own_coordinates(&e.group, properties),
+                artifact: own_coordinates(&e.artifact, properties),
+            })
+            .collect(),
         system_path: dep.system_path.as_ref().map(i),
     }
+}
+
+/// 只展开 ${project.groupId} 和 ${project.artifactId}。别的属性可能被这里读不到的命令行或 settings.xml
+/// 改掉，展开错了会排除 Maven 保留的依赖；不展开只是排除项不生效。
+fn own_coordinates(value: &str, properties: &FxHashMap<String, String>) -> String {
+    let mut value = value.to_owned();
+    for key in ["project.groupId", "project.artifactId"] {
+        if let Some(own) = properties.get(key) {
+            value = value.replace(&format!("${{{key}}}"), own);
+        }
+    }
+    value
 }
 
 /// 区间的一端：（版本，是否包含它）；`None` 是没有这一端（`(,1.0]`、`[1.0,)`）。
@@ -6045,6 +6064,84 @@ The following files have been resolved:\n\
             "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
              <version>{version}</version></dependency></dependencies>"
         )
+    }
+
+    /// <exclusion> 里的 ${project.groupId}、${project.artifactId} 是写它的那个 POM 的坐标；别的属性不展开。
+    #[test]
+    fn exclusions_expand_own_coordinates() {
+        let dir = temp_dir("exclusion-coordinates");
+        let repo = dir.join("repo");
+        let mid = |group: &str, artifact: &str| {
+            dep(
+                "mid",
+                &format!(
+                    "<exclusions><exclusion><groupId>{group}</groupId>\
+                     <artifactId>{artifact}</artifactId></exclusion></exclusions>"
+                ),
+            )
+        };
+        let deps = |deps: &str| format!("<dependencies>{deps}</dependencies>");
+        let managed = |list: &str| {
+            format!(
+                "<dependencyManagement>{}</dependencyManagement>",
+                deps(list)
+            )
+        };
+        install(&repo, "low", "");
+        install(&repo, "app-other", "");
+        install(&repo, "mid", &(dep("low", "") + &dep("app-other", "")));
+        install(&repo, "lib", &mid("${project.groupId}", "low"));
+        install_version(
+            &repo,
+            "bom",
+            "1",
+            &managed(&mid("${project.groupId}", "low")),
+        );
+        // 命令行给的值：Maven 4 不用在依赖库的 POM 里
+        install(&repo, "undefined", &mid("g", "${excluded}"));
+
+        let unversioned = deps(&dep("mid", "").replace("<version>1</version>", ""));
+        let import = "<type>pom</type><scope>import</scope>";
+        for (name, body, expected) in [
+            (
+                "group",
+                deps(&mid("${project.groupId}", "low")),
+                &["g:mid:1", "g:app-other:1"][..],
+            ),
+            (
+                "artifact",
+                deps(&mid("g", "${project.artifactId}-other")),
+                &["g:mid:1", "g:low:1"],
+            ),
+            (
+                "managed",
+                managed(&mid("${project.groupId}", "low")) + &unversioned,
+                &["g:mid:1", "g:app-other:1"],
+            ),
+            (
+                "library",
+                deps(&dep("lib", "")),
+                &["g:lib:1", "g:mid:1", "g:app-other:1"],
+            ),
+            (
+                "bom",
+                managed(&dep("bom", import)) + &unversioned,
+                &["g:mid:1", "g:app-other:1"],
+            ),
+            (
+                "undefined",
+                deps(&dep("undefined", "")),
+                &["g:undefined:1", "g:mid:1", "g:low:1", "g:app-other:1"],
+            ),
+        ] {
+            let app = dir.join(name);
+            write(&app.join("app/.mvn/maven.config"), "-Dexcluded=low\n");
+            set_user_properties(&app.join("app/pom.xml"), &[]);
+            let (libs, _) = resolve_root(&app, repo.clone(), &body);
+            assert_eq!(libs, expected, "{name}");
+        }
+        USER_PROPERTIES.with(|p| p.borrow_mut().clear());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #811：Maven 忽略无效 POM 的传递依赖。哪些写法算无效和 Maven 3.9.16 的结果逐条比过。
