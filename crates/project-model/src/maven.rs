@@ -63,13 +63,22 @@ struct RawDep {
 }
 
 impl RawDep {
-    fn managed_key(&self) -> ManagedKey {
+    /// POM 里写的坐标：没有插值，写了但为空的 type、classifier 和没写的不同。
+    fn raw_key(&self) -> ManagedKey {
         (
             self.group.clone(),
             self.artifact.clone(),
             self.kind.clone().unwrap_or_else(|| "jar".to_owned()),
             self.classifier.clone(),
         )
+    }
+
+    fn managed_key(&self) -> ManagedKey {
+        let (group, artifact, mut kind, classifier) = self.raw_key();
+        if kind.is_empty() {
+            kind = "jar".to_owned();
+        }
+        (group, artifact, kind, classifier.filter(|c| !c.is_empty()))
     }
 
     fn coord(&self) -> Coord {
@@ -159,8 +168,8 @@ fn read_dep(node: &XmlNode) -> Option<RawDep> {
         artifact: text(node, "artifactId")?,
         version: text(node, "version"),
         scope: text(node, "scope"),
-        kind: text(node, "type"),
-        classifier: text(node, "classifier"),
+        kind: node.child("type").map(|n| n.text.clone()),
+        classifier: node.child("classifier").map(|n| n.text.clone()),
         optional: text(node, "optional"),
         system_path: text(node, "systemPath"),
         exclusions: node
@@ -730,12 +739,12 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
         } else {
             triggered
         };
+        let (deps, managed) = (pom.deps.len(), pom.managed.len());
         for profile in active {
-            let (deps, managed) = (pom.deps.len(), pom.managed.len());
             read_common(profile, &mut pom);
-            merge_profile_deps(&mut pom.deps, deps);
-            merge_profile_deps(&mut pom.managed, managed);
         }
+        merge_profile_deps(&mut pom.deps, deps);
+        merge_profile_deps(&mut pom.managed, managed);
     }
     // 和 Maven 4 一样：激活 profile 之后有 `<subprojects>` 就只用它
     if !pom.subprojects.is_empty() {
@@ -744,16 +753,24 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
     Some(pom)
 }
 
-/// `deps[start..]` 是刚从 profile 读到的依赖声明。和 Maven 注入 profile 一样，与已有声明
-/// （同一 groupId、artifactId、type、classifier）重复的合并进去，profile 里写了的项优先；
-/// 其余的追加在后面。
+/// `deps[start..]` 是各个激活的 profile 里的依赖声明，依次并进前面 POM 本体的声明。和 Maven 一样，
+/// 与已有声明（同一 groupId、artifactId、type、classifier）重复的整条取代它，不保留它的 version、
+/// scope、exclusions；其余的追加在后面。
+///
+/// 同一个 POM 里还有别的声明可能是同一个依赖时（坐标里有属性，或者写了空的 type、classifier），
+/// Maven 3 和 Maven 4 对哪些算重复看法不同，照旧逐项合并，profile 里写了的项优先。
 fn merge_profile_deps(deps: &mut Vec<RawDep>, start: usize) {
+    let keys: Vec<ManagedKey> = deps.iter().map(RawDep::raw_key).collect();
     for dep in deps.split_off(start) {
         let key = dep.managed_key();
         let Some(existing) = deps.iter_mut().find(|d| d.managed_key() == key) else {
             deps.push(dep);
             continue;
         };
+        if !keys.iter().any(|other| may_be_same_dependency(other, &key)) {
+            *existing = dep;
+            continue;
+        }
         existing.version = dep.version.or(existing.version.take());
         existing.scope = dep.scope.or(existing.scope.take());
         existing.optional = dep.optional.or(existing.optional.take());
@@ -764,6 +781,21 @@ fn merge_profile_deps(deps: &mut Vec<RawDep>, start: usize) {
             }
         }
     }
+}
+
+/// `other` 里有属性或者写了空的 type、classifier，因此看不出和 `key` 是不是同一个依赖。
+fn may_be_same_dependency(other: &ManagedKey, key: &ManagedKey) -> bool {
+    let unclear = |part: &str| part.is_empty() || part.contains("${");
+    let parts = [
+        (Some(other.0.as_str()), Some(key.0.as_str())),
+        (Some(other.1.as_str()), Some(key.1.as_str())),
+        (Some(other.2.as_str()), Some(key.2.as_str())),
+        (other.3.as_deref(), key.3.as_deref()),
+    ];
+    parts.iter().any(|(part, _)| part.is_some_and(unclear))
+        && parts
+            .iter()
+            .all(|(part, of)| part == of || part.is_some_and(unclear))
 }
 
 thread_local! {
@@ -1227,7 +1259,7 @@ fn interpolate_dep(dep: &RawDep, properties: &FxHashMap<String, String>) -> RawD
         artifact: i(&dep.artifact),
         version: dep.version.as_ref().map(i),
         scope: dep.scope.as_ref().map(i),
-        kind: dep.kind.clone(),
+        kind: dep.kind.clone().filter(|k| !k.is_empty()),
         // 和 Maven 一样把空的 classifier（常见于默认值为空的属性）当作没有 classifier
         classifier: dep.classifier.as_ref().map(i).filter(|c| !c.is_empty()),
         optional: dep.optional.as_ref().map(i),
@@ -3542,7 +3574,7 @@ mod tests {
     }
 
     /// 激活的 profile 里的 `<dependencyManagement>` / `<dependencies>` 和工程本身的声明是同一个构件时，
-    /// 合并进去且 profile 里写了的项优先（`org.xmlunit:xmlunit-parent` 在按 JDK 激活的 profile 里
+    /// 用 profile 里的那条（`org.xmlunit:xmlunit-parent` 在按 JDK 激活的 profile 里
     /// 覆盖了 `mockito-core` 的受管版本），不是留下工程本身的那条。
     #[test]
     fn active_profile_overrides_same_dependency_declarations() {
@@ -3575,6 +3607,218 @@ mod tests {
         assert_eq!(libs, ["g:lib:2", "g:other:3"]);
         assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// profile 里重复声明的依赖整条取代 POM 本体的那条，不逐项合并。期望值和 Maven 3.9.16、
+    /// 4.0.0-rc-7 一致。
+    #[test]
+    fn profile_declaration_replaces_the_one_of_the_pom() {
+        let dir = temp_dir("profile-replaces");
+        let repo = dir.join("repo");
+        let no_low = "<exclusions><exclusion><groupId>g</groupId><artifactId>low</artifactId>\
+                      </exclusion></exclusions>";
+        let test = "<scope>test</scope>";
+        for version in ["1", "3"] {
+            install_version(&repo, "low", version, "");
+        }
+        install(&repo, "mid", &dep("low", ""));
+        let low = || dep("low", "");
+        let low_test = deps(&dep("low", test));
+        install_version(
+            &repo,
+            "lib",
+            "1",
+            &(low_test.clone() + &profile("p", &deps(&low()))),
+        );
+        install_version(
+            &repo,
+            "bom",
+            "1",
+            &(managed(&dep("mid", no_low)) + &profile("p", &managed(&dep("mid", "")))),
+        );
+
+        use Scope::Compile;
+        for (name, body, expected) in [
+            (
+                "scope",
+                low_test + &profile("p", &deps(&low())),
+                &[("low:1", Compile)][..],
+            ),
+            (
+                "exclusions",
+                deps(&dep("mid", no_low)) + &profile("p", &deps(&dep("mid", ""))),
+                &[("mid:1", Compile), ("low:1", Compile)],
+            ),
+            (
+                "version",
+                managed(&with_version(low(), "3"))
+                    + &deps(&low())
+                    + &profile("p", &deps(&with_version(low(), ""))),
+                &[("low:3", Compile)],
+            ),
+            (
+                "managed",
+                managed(&dep("mid", no_low))
+                    + &deps(&with_version(dep("mid", ""), ""))
+                    + &profile("p", &managed(&dep("mid", ""))),
+                &[("mid:1", Compile), ("low:1", Compile)],
+            ),
+            (
+                "two-profiles",
+                deps(&dep("low", test))
+                    + &profile("p", &deps(&dep("low", "<scope>provided</scope>")))
+                    + &profile("q", &deps(&with_version(low(), "3"))),
+                &[("low:3", Compile)],
+            ),
+            (
+                "library",
+                deps(&dep("lib", "")),
+                &[("lib:1", Compile), ("low:1", Compile)],
+            ),
+            (
+                "bom",
+                managed(&dep("bom", "<type>pom</type><scope>import</scope>"))
+                    + &deps(&with_version(dep("mid", ""), "")),
+                &[("mid:1", Compile), ("low:1", Compile)],
+            ),
+        ] {
+            assert_libraries(&dir, &repo, name, &body, expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 坐标里有属性或者写了空的 type、classifier 时，Maven 3 和 Maven 4 对哪些算重复看法不同，
+    /// 照旧逐项合并。期望值和 Maven 3.9.16 一致；`empty-type` 它不接受，和 4.0.0-rc-7 一致。
+    #[test]
+    fn unclear_profile_declarations_do_not_replace() {
+        let dir = temp_dir("profile-unclear");
+        let repo = dir.join("repo");
+        let test = "<scope>test</scope>";
+        let empty = "<classifier></classifier>";
+        let import = "<type>pom</type><scope>import</scope>";
+        for version in ["1", "2"] {
+            install_version(&repo, "a", version, "");
+            install_version(&repo, "x", version, "");
+        }
+        install(&repo, "ax", &dep("x", ""));
+        install_version(
+            &repo,
+            "bom",
+            "1",
+            &managed(&with_version(dep("x", ""), "2")),
+        );
+        let a = |extra: &str| dep("a", extra);
+        let a_without_version = |extra: &str| with_version(dep("a", extra), "");
+        install_version(
+            &repo,
+            "lib",
+            "1",
+            &(deps(&a(test))
+                + &profile("p", &deps(&a("<type></type>")))
+                + &profile("q", &deps(&a(""))))
+                .replace("</profiles><profiles>", ""),
+        );
+
+        use Scope::{Compile, Test};
+        for (name, body, expected) in [
+            (
+                "property",
+                "<properties><key>a</key></properties>".to_owned()
+                    + &deps(&a(test))
+                    + &profile("p", &deps(&dep("${key}", ""))),
+                &[("a:1", Test)][..],
+            ),
+            (
+                "empty-classifier",
+                deps(&a(test)) + &profile("p", &deps(&with_version(a(empty), "2"))),
+                &[("a:2", Test)],
+            ),
+            (
+                "empty-classifier-import",
+                managed(&dep("bom", import))
+                    + &deps(&dep("ax", ""))
+                    + &profile(
+                        "p",
+                        &managed(&dep("bom", &format!("<type>pom</type>{empty}"))),
+                    ),
+                &[("ax:1", Compile), ("x:2", Compile)],
+            ),
+            (
+                "empty-classifier-import-two-profiles",
+                managed(&dep("bom", "<type>pom</type>"))
+                    + &deps(&dep("ax", ""))
+                    + &profile("p", &managed(&dep("bom", &format!("{import}{empty}"))))
+                    + &profile("q", &managed(&dep("bom", "<type>pom</type>"))),
+                &[("ax:1", Compile), ("x:2", Compile)],
+            ),
+            (
+                "empty-classifier-managed",
+                managed(&a(""))
+                    + &deps(&a_without_version(empty))
+                    + &profile("p", &managed(&with_version(a(empty), "2")))
+                    + &profile("q", &managed(&a_without_version(""))),
+                &[("a:2", Compile)],
+            ),
+            (
+                "empty-type",
+                managed(&a("<type></type>"))
+                    + &deps(&a_without_version(""))
+                    + &profile("p", &managed(&with_version(a(""), "2")))
+                    + &profile("q", &managed(&a_without_version("<type></type>"))),
+                &[("a:2", Compile)],
+            ),
+            (
+                "library-empty-type",
+                deps(&dep("lib", "")),
+                &[("lib:1", Compile)],
+            ),
+        ] {
+            assert_libraries(&dir, &repo, name, &body, expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn deps(list: &str) -> String {
+        format!("<dependencies>{list}</dependencies>")
+    }
+
+    fn managed(list: &str) -> String {
+        format!(
+            "<dependencyManagement>{}</dependencyManagement>",
+            deps(list)
+        )
+    }
+
+    /// 一直激活的 profile。
+    fn profile(id: &str, body: &str) -> String {
+        format!(
+            "<profiles><profile><id>{id}</id><activation><activeByDefault>true</activeByDefault>\
+             </activation>{body}</profile></profiles>"
+        )
+    }
+
+    fn with_version(dep: String, version: &str) -> String {
+        dep.replace(
+            "<version>1</version>",
+            &format!("<version>{version}</version>"),
+        )
+    }
+
+    fn assert_libraries(
+        dir: &Path,
+        repo: &Path,
+        name: &str,
+        body: &str,
+        expected: &[(&str, Scope)],
+    ) {
+        // 几个 profile 放进同一个 `<profiles>`
+        let body = body.replace("</profiles><profiles>", "");
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(lib, scope)| (format!("g:{lib}"), *scope))
+            .collect();
+        let graph = import_graph(&dir.join(name), repo, &body);
+        assert_eq!(library_scopes(&graph), expected, "{name}");
     }
 
     #[test]
