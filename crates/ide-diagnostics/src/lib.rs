@@ -6146,7 +6146,7 @@ class P1 {
         assert_eq!(found, ["@A"], "{diags:?}");
     }
 
-    /// #621：容器注解的 `@Target` 必须是可重复注解的超集，保留策略不能更短。
+    /// #621：容器注解能用的位置不能比可重复注解多，保留策略不能更短。
     #[test]
     fn repeatable_container_targets_and_retention() {
         let messages = invalid_annotation_messages(

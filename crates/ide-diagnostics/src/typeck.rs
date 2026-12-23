@@ -25,9 +25,9 @@ use hir::{
     all_super_tys, class_data, class_header, class_supertypes, find_super_keeping_raw,
     is_accessible, is_accessible_via, is_assignable, is_constructor_accessible, is_subclass_of,
     is_subtype, lower_modifiers, lower_type_ref, method_sig, non_interface_components, this_ty,
-    type_param_bounds, BodyId, ClassId, ClassKind, Definition, GenericOwner, InferenceResult,
-    LocalKind, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics, Subst, Ty, TypeNs,
-    TypeScope, Visibility, Wildcard,
+    type_param_bounds, AnnotationTargets, BodyId, ClassId, ClassKind, Definition, GenericOwner,
+    InferenceResult, LocalKind, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
+    Subst, Ty, TypeNs, TypeScope, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -9634,6 +9634,31 @@ fn repeatable_declaration_checks(
                 message,
             ));
         }
+        // 容器注解能用的位置，可重复注解也都要能用（JLS 9.6.3）。只影响声明：
+        // 使用处另外看容器能不能写在那里。
+        if let (Some(repeated_data), Some(container_data)) =
+            (class_header(db, class), class_header(db, container))
+        {
+            if container_data.kind == ClassKind::Annotation
+                && container_exceeds_repeated(
+                    db,
+                    sema,
+                    (class, &repeated_data),
+                    (container, &container_data),
+                )
+            {
+                out.push(error(
+                    annotation.syntax().text_range(),
+                    DiagnosticCode::InvalidAnnotation,
+                    base_db::tr!(
+                        "包含注解接口（{}）比可重复注解接口（{}）适用的目标更多",
+                        "containing annotation interface ({}) is applicable to more targets than repeatable annotation interface ({})",
+                        container_data.name,
+                        repeated_data.name
+                    ),
+                ));
+            }
+        }
         // 容器注解的保留策略不能比可重复注解的短（JLS 9.6.3）。只影响声明：
         // javac 仍然认为重复使用是合法的，不在使用处再报。
         if let (Some(repeated), Some(container_retention)) = (
@@ -9660,6 +9685,92 @@ fn repeatable_declaration_checks(
             }
         }
     }
+}
+
+/// 注解写明的 `@Target`；没写时用 `default`。取值认不出来、或者 `@Target` 是别的同名注解时
+/// 返回 `None`，不下结论。
+fn known_targets(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    class: ClassId,
+    data: &hir::ClassHeader,
+    default: u16,
+) -> Option<u16> {
+    match data.targets {
+        None => Some(default),
+        Some(targets) => (targets != AnnotationTargets::ALL
+            && (!data.is_source || written_targets_are_jdk(db, sema, class)))
+        .then_some(targets.0),
+    }
+}
+
+/// 注解声明上每个写成 `Target` 的都是 `java.lang.annotation.Target`。取值是按名字记下的，混着自己声明的
+/// `Target` 时不知道记的是哪一个。
+fn written_targets_are_jdk(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> bool {
+    let Some((file, decl)) = annotation_type_decl_of(db, class) else {
+        return false;
+    };
+    let Some(list) = ast::TypeDecl::AnnotationTypeDecl(decl).modifier_list() else {
+        return false;
+    };
+    list.annotations()
+        .filter(|annotation| {
+            annotation
+                .name()
+                .is_some_and(|name| name.segments().last().is_some_and(|it| it == "Target"))
+        })
+        .all(|annotation| {
+            resolve_annotation_class(db, sema, file, &annotation)
+                .is_some_and(|it| &*it.binary_name(db) == "java/lang/annotation/Target")
+        })
+}
+
+/// 容器注解能用在可重复注解用不了的位置（JLS 9.6.3）。
+fn container_exceeds_repeated(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    (repeated, repeated_data): (ClassId, &hir::ClassHeader),
+    (container, container_data): (ClassId, &hir::ClassHeader),
+) -> bool {
+    use AnnotationTargets as T;
+    // javac 在这里的默认位置不含 `TYPE_PARAMETER`
+    let default = T::DEFAULT.0 & !T::TYPE_PARAMETER;
+    // `MODULE`、`RECORD_COMPONENT` 是 Java 9、16 才有的位置：容器没写 `@Target` 时不算，
+    // 否则按 Java 8 列全了位置的注解会误报
+    let container_default = default & !(T::MODULE | T::RECORD_COMPONENT);
+    let (Some(mut covered), Some(targets)) = (
+        known_targets(db, sema, repeated, repeated_data, default),
+        known_targets(db, sema, container, container_data, container_default),
+    ) else {
+        return false;
+    };
+    if covered & T::TYPE_USE != 0 {
+        covered |= T::TYPE | T::TYPE_PARAMETER;
+    }
+    if covered & T::TYPE != 0 {
+        covered |= T::ANNOTATION_TYPE;
+    }
+    targets & !covered != 0
+}
+
+/// 重复使用时隐含的容器注解也要能写在那个位置（JLS 9.7.5），不能时返回容器的名字。
+fn inapplicable_container(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    class: ClassId,
+    annotation: &ast::Annotation,
+) -> Option<String> {
+    let site = ide_db::annotations::annotation_site(annotation.syntax())?;
+    // javac 不检查记录组件上隐含的容器
+    if site.accepts & AnnotationTargets::RECORD_COMPONENT != 0 {
+        return None;
+    }
+    let (file, repeatable) = repeatable_annotation_of(db, sema, class)?;
+    let container = repeatable_container(db, sema, file, &repeatable)?;
+    let data = class_header(db, container)?;
+    let targets = known_targets(db, sema, container, &data, AnnotationTargets::DEFAULT.0)?;
+    // 类型注解能不能写在这里，`annotation_site` 判断得不完整，不据此报错
+    (targets & (site.accepts | AnnotationTargets::TYPE_USE) == 0).then(|| data.name.to_string())
 }
 
 /// 同一个声明上重复使用同一个注解（JLS 9.6.3）：不是 `@Repeatable` 的注解只能出现一次；
@@ -9714,7 +9825,21 @@ fn repeated_annotation_checks(
                     ),
                 ));
             }
-            Repeatability::Repeatable | Repeatability::Unknown => {}
+            Repeatability::Repeatable => {
+                if let Some(container) = inapplicable_container(db, sema, class, &uses[0]) {
+                    out.push(error(
+                        uses[0].syntax().text_range(),
+                        DiagnosticCode::InvalidAnnotation,
+                        base_db::tr!(
+                            "重复使用注解 {} 时，它的包含注解接口 {} 不能用在这里",
+                            "repeated annotation {} needs its container {}, which is not applicable here",
+                            name,
+                            container
+                        ),
+                    ));
+                }
+            }
+            Repeatability::Unknown => {}
         }
     }
 }
@@ -9869,19 +9994,6 @@ fn repeatable_container_problems(
             container_name,
             repeated_name
         )];
-    }
-    // 容器注解的 @Target 必须是可重复注解 @Target 的超集（JLS 9.6.3）。
-    if let Some(repeated_data) = class_header(db, repeated) {
-        let repeated_targets = repeated_data.annotation_targets();
-        let container_targets = container_data.annotation_targets();
-        if repeated_targets.0 & !container_targets.0 != 0 {
-            return vec![base_db::tr!(
-                "包含注解接口（{}）比可重复注解接口（{}）适用的目标更多",
-                "containing annotation interface ({}) is applicable to more targets than repeatable annotation interface ({})",
-                container_name,
-                repeated_name
-            )];
-        }
     }
     // 其余元素都要有默认值。javac 对同一位置只留最后一条，这里也只报最后一个。
     if let Some((_, decl)) = annotation_type_decl_of(db, container) {
