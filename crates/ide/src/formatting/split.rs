@@ -195,10 +195,13 @@ pub(super) fn joined_line_breaks(
         let mut mark = |first: TextSize, last: TextSize| {
             broken[line_of(first)..=line_of(last)].fill(true);
         };
+        let root = parse.syntax_node();
         for error in errors {
-            mark(error.range.start(), error.range.end());
+            if !is_trailing_comma_error(&root, error.range) {
+                mark(error.range.start(), error.range.end());
+            }
         }
-        for element in parse.syntax_node().descendants_with_tokens() {
+        for element in root.descendants_with_tokens() {
             let range = element.text_range();
             if matches!(element.kind(), ERROR | ERROR_TOKEN) && !range.is_empty() {
                 mark(range.start(), range.end() - TextSize::from(1));
@@ -271,6 +274,27 @@ pub(super) fn joined_line_breaks(
     edits.sort_by_key(|edit| edit.range.start());
     edits.dedup_by_key(|edit| edit.range.start());
     edits
+}
+
+/// 列表末尾多了逗号（`f(1, )`）：括号是配对的，后面的语句和成员不受影响，不妨碍拆行。
+fn is_trailing_comma_error(root: &SyntaxNode, range: TextRange) -> bool {
+    use SyntaxKind::*;
+    root.token_at_offset(range.start())
+        .right_biased()
+        .filter(|t| t.text_range() == range && matches!(t.kind(), R_PAREN | GT))
+        .is_some_and(|close| {
+            close.parent().is_some_and(|list| {
+                matches!(
+                    list.kind(),
+                    ARG_LIST
+                        | ANNOTATION_ARG_LIST
+                        | PARAM_LIST
+                        | TYPE_ARG_LIST
+                        | TYPE_PARAM_LIST
+                        | RECORD_PATTERN
+                )
+            }) && syntax::algo::prev_non_trivia_token(&close).is_some_and(|t| t.kind() == COMMA)
+        })
 }
 
 /// `joined_line_breaks` 的拆点都在同一行上相邻的两个 token 之间（中间只有不含换行的空白），前一个

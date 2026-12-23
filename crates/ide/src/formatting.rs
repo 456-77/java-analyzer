@@ -2089,6 +2089,52 @@ mod tests {
     }
 
     #[test]
+    fn trailing_commas_do_not_keep_lines_joined() {
+        for call in [
+            "f(1, );",
+            "f(1, /* next */);",
+            "new A<B, >();",
+            "g((a, ) -> 1);",
+            "if (o instanceof P(int a, )) {}",
+        ] {
+            let text = method(&format!("        {call} int a = 2; int b = 3;\n"));
+            let expected = method(&format!(
+                "        {call}\n        int a = 2;\n        int b = 3;\n"
+            ));
+            let once = {
+                let parse = CompilationUnit::parse(&text);
+                apply(
+                    &text,
+                    format(&parse, &text, None, &FormatOptions::default()),
+                )
+            };
+            // 括号里的空格怎么排不是这里要测的
+            let squeeze = |s: &str| s.replace(", )", ",)").replace(", >", ",>");
+            assert_eq!(squeeze(&once), squeeze(&expected));
+            check(&once, &once);
+        }
+        check(
+            "class A {\n    @B(1, ) void f() { int a = 2; }\n}\n",
+            "class A {\n    @B(1,) void f() {\n        int a = 2;\n    }\n}\n",
+        );
+        // `for` 的更新部分不是这种列表，和别的语法错误一样整行不拆
+        let text = method("        for (; ; i++,) {} int a = 2; int b = 3;\n");
+        check(&text, &text);
+        // 只选了后面的语句
+        let text = method("        f(1,); int a=2; int b=3;\n");
+        let start = text.find("int a").unwrap() as u32;
+        let range = TextRange::new(start.into(), (text.find("b=3;").unwrap() as u32 + 4).into());
+        let parse = CompilationUnit::parse(&text);
+        assert_eq!(
+            apply(
+                &text,
+                format(&parse, &text, Some(range), &FormatOptions::default())
+            ),
+            method("        f(1,); int a = 2;\n        int b = 3;\n")
+        );
+    }
+
+    #[test]
     fn splitting_reaches_a_fixed_point_with_margins_braces_and_ranges() {
         let options = FormatOptions {
             max_line_length: Some(25),

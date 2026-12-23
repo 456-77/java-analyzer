@@ -1,6 +1,6 @@
 //! 表达式：赋值 → 条件 / lambda → 二元（优先级爬升）→ 一元 / 强转 → 后缀 → 基本表达式。
 
-use super::{annotation, items, name, name_ref, patterns, statements, types};
+use super::{annotation, items, list_comma, name, name_ref, patterns, statements, types};
 use crate::{
     parser::{CompletedMarker, Marker, Parser},
     SyntaxKind::{self, *},
@@ -470,7 +470,7 @@ fn lambda_expr(p: &mut Parser<'_>) -> CompletedMarker {
             } else {
                 items::param(p);
             }
-            if p.pos() == before || !p.eat(T![,]) {
+            if p.pos() == before || !list_comma(p, T![')'], "此处应为参数") {
                 break;
             }
         }
@@ -493,7 +493,7 @@ pub(super) fn arg_list(p: &mut Parser<'_>) {
         if expr(p).is_none() && !p.at(T![,]) {
             break;
         }
-        if !p.eat(T![,]) {
+        if !list_comma(p, T![')'], "此处应为表达式") {
             break;
         }
     }

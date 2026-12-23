@@ -1,6 +1,6 @@
 //! 模式：类型模式、记录模式、未命名模式 `_`。
 
-use super::{modifiers, name, types};
+use super::{list_comma, modifiers, name, types};
 use crate::{parser::Parser, SyntaxKind::*, T};
 
 /// `instanceof` 右侧或 `case` 之后是否是模式（而不是类型 / 常量表达式）。
@@ -37,7 +37,7 @@ pub(super) fn pattern(p: &mut Parser<'_>) {
         while !p.at(EOF) && !p.at(T![')']) {
             let before = p.pos();
             pattern(p);
-            if p.pos() == before || !p.eat(T![,]) {
+            if p.pos() == before || !list_comma(p, T![')'], "此处应为模式") {
                 break;
             }
         }

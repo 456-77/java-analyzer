@@ -306,6 +306,7 @@ pub(super) fn param_list(p: &mut Parser<'_>) {
     while !p.at(EOF) && !p.at(T![')']) {
         let before = p.pos();
         param(p);
+        // 末尾多余的逗号由 ide-diagnostics 的 declaration_syntax 报
         if p.pos() == before || !p.eat(T![,]) {
             break;
         }

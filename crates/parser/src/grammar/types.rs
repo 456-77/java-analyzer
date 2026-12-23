@@ -1,6 +1,6 @@
 //! 类型的语法，以及不产生事件的类型前瞻（用于消解声明/表达式歧义）。
 
-use super::{annotation, name, name_ref};
+use super::{annotation, list_comma, name, name_ref};
 use crate::{
     parser::{CompletedMarker, Marker, Parser},
     SyntaxKind::*,
@@ -99,7 +99,7 @@ pub(super) fn type_arg_list(p: &mut Parser<'_>) {
     while !p.at(EOF) && !p.at(T![>]) {
         let before = p.pos();
         type_arg(p);
-        if p.pos() == before || !p.eat(T![,]) {
+        if p.pos() == before || !list_comma(p, T![>], "此处应为类型") {
             break;
         }
     }
@@ -131,7 +131,7 @@ pub(super) fn type_param_list(p: &mut Parser<'_>) {
     while !p.at(EOF) && !p.at(T![>]) {
         let before = p.pos();
         type_param(p);
-        if p.pos() == before || !p.eat(T![,]) {
+        if p.pos() == before || !list_comma(p, T![>], "此处应为名字") {
             break;
         }
     }

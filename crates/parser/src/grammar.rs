@@ -171,6 +171,20 @@ fn qualified_name_list(p: &mut Parser<'_>) {
     }
 }
 
+/// 吃掉两项之间的逗号，没有逗号时返回 `false`。
+///
+/// 只有数组初值和枚举常量列表允许末尾有逗号（JLS 10.6、8.9.1），别的列表里逗号后面直接是
+/// `close` 就是少了一项：在 `close` 处报 `missing`，和这里缺一项时的其他写法一致。
+fn list_comma(p: &mut Parser<'_>, close: SyntaxKind, missing: &str) -> bool {
+    if !p.eat(T![,]) {
+        return false;
+    }
+    if p.at(close) {
+        p.error(missing);
+    }
+    true
+}
+
 // ---- 名字 ----
 
 fn name(p: &mut Parser<'_>) {
@@ -272,7 +286,7 @@ fn annotation(p: &mut Parser<'_>) {
             }
             element_value(p);
             arg.complete(p, ANNOTATION_ARG);
-            if !p.eat(T![,]) || p.pos() == before {
+            if !list_comma(p, T![')'], "此处应为表达式") || p.pos() == before {
                 break;
             }
         }
