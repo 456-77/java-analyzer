@@ -25,8 +25,10 @@ pub(super) fn type_(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         while p.at(T![@]) {
             annotation(p);
         }
-        p.bump(T!['[']);
-        p.bump(T![']']);
+        // 前瞻只配对括号；注解实参有语法错误时，注解会在 `)` 之前结束
+        if p.expect(T!['[']) {
+            p.expect(T![']']);
+        }
         cm = m.complete(p, ARRAY_TYPE);
     }
     Some(cm)
@@ -112,7 +114,7 @@ fn type_arg(p: &mut Parser<'_>) {
         while p.at(T![@]) {
             annotation(p);
         }
-        p.bump(T![?]);
+        p.expect(T![?]);
         if p.at(T![extends]) || p.at(T![super]) {
             p.bump_any();
             type_(p);
@@ -162,8 +164,9 @@ pub(super) fn dims(p: &mut Parser<'_>) {
         while p.at(T![@]) {
             annotation(p);
         }
-        p.bump(T!['[']);
-        p.bump(T![']']);
+        if p.expect(T!['[']) {
+            p.expect(T![']']);
+        }
     }
 }
 

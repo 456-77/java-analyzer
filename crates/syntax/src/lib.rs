@@ -644,6 +644,13 @@ class A {
             "\"unterminated\nclass A {}",
             "class A { void f() { switch (x) { case -> ; default } } }",
             "a -> -> b",
+            // 注解实参有语法错误，后面跟着 `[]` 或 `?`
+            "class A { int x @B(#) []; }",
+            "class A { int x @B([) []; }",
+            "class A { int @B(1 2) [] x; }",
+            "class A { int @B([) [] x; }",
+            "class A { Object x = new int @B(#) [1]; }",
+            "class A { List<@B(#) ?> x; }",
         ] {
             check_lossless(text);
         }

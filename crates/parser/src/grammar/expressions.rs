@@ -399,11 +399,12 @@ fn new_expr_rest(p: &mut Parser<'_>, m: Marker) -> CompletedMarker {
                 annotation(p);
             }
             let d = p.start();
-            p.bump(T!['[']);
-            if !p.at(T![']']) {
-                expr(p);
+            if p.expect(T!['[']) {
+                if !p.at(T![']']) {
+                    expr(p);
+                }
+                p.expect(T![']']);
             }
-            p.expect(T![']']);
             d.complete(p, DIM_EXPR);
         }
         if p.at(T!['{']) {
