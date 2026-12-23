@@ -432,6 +432,9 @@ impl Ctx<'_> {
                         method.modifier_list(),
                         method.param_list(),
                     ));
+                    if has_builder_after_type_params(&method) {
+                        data.flags.insert(Modifiers::LOMBOK_MEMBER_GENERATES);
+                    }
                     let owner = Some(data.methods.len() as u32 - 1);
                     self.lower_local_types(method.syntax(), binary_name, owner);
                 }
@@ -935,6 +938,19 @@ pub fn lower_modifiers(list: Option<ast::ModifierList>) -> (Modifiers, Vec<SmolS
         }
     }
     (flags, annotations)
+}
+
+/// 泛型方法的 `@Builder` 写在类型参数后面（`static <T> @Builder Foo of(T t)`，语法树里在返回类型上）。
+/// 这种还不生成构建器，只记下类里有看不见的成员类型。
+fn has_builder_after_type_params(method: &ast::MethodDecl) -> bool {
+    method.type_param_list().is_some()
+        && method.return_type().is_some_and(|ty| {
+            ty.syntax()
+                .descendants()
+                .filter_map(ast::Annotation::cast)
+                .filter_map(|annotation| annotation.name())
+                .any(|name| crate::lombok::is_builder_annotation(&name.text()))
+        })
 }
 
 /// 带 `@Builder` 的构造器 / 方法：记下方法和各形参上的注解，交给 Lombok 生成构建器。

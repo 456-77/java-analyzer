@@ -994,6 +994,57 @@ fn class_may_have_lombok_members(db: &dyn base_db::Db, class: ClassId) -> bool {
             .any(|method| !method.is_constructor && method.flags.contains(Modifiers::SYNTHETIC))
 }
 
+/// 这些 Lombok 类注解只加方法和构造器，不加字段和成员类型。不在这里的（`@Builder`、
+/// `@FieldNameConstants`、日志注解等）加的静态成员，名字可能由 `lombok.config` 决定，不一定算得准。
+const LOMBOK_WITHOUT_STATIC_MEMBERS: &[&str] = &[
+    "Getter",
+    "Setter",
+    "With",
+    "Data",
+    "Value",
+    "ToString",
+    "EqualsAndHashCode",
+    "NoArgsConstructor",
+    "AllArgsConstructor",
+    "RequiredArgsConstructor",
+    "Accessors",
+    "FieldDefaults",
+    "StandardException",
+    "UtilityClass",
+];
+
+/// Lombok 是否可能给类加了源码里看不见的静态字段或成员类型（方法不算）。
+/// 外层类也看：`@FieldNameConstants` 会往手写的 `Fields` 里补常量，成员上的 `@Builder` 会往手写的
+/// 构建器里补字段。
+fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) -> bool {
+    if class_header(db, class).is_none_or(|data| data.flags.contains(Modifiers::SYNTHETIC)) {
+        return true;
+    }
+    std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).any(|class| {
+        let Some(data) = class_header(db, class) else {
+            return true;
+        };
+        if data.flags.contains(Modifiers::LOMBOK_MEMBER_GENERATES) {
+            return true;
+        }
+        let scope = class_source_file(db, class).map(|file| hir_def::file_scope(db, file));
+        // 在 Lombok 自己的包里，注解不用 import，认不出来
+        if scope
+            .as_ref()
+            .is_some_and(|scope| scope.package().split(['.', '/']).next() == Some("lombok"))
+        {
+            return true;
+        }
+        data.annotations.iter().any(|annotation| {
+            let name = annotation_path(annotation).rsplit(['.', '/', '$']).next();
+            scope
+                .as_ref()
+                .is_some_and(|scope| scope.is_lombok_annotation(annotation))
+                && !name.is_some_and(|name| LOMBOK_WITHOUT_STATIC_MEMBERS.contains(&name))
+        })
+    })
+}
+
 /// 类及其所有祖先的声明父类型是否都解析成功。
 /// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 读它）。
 #[salsa::tracked]
@@ -2206,7 +2257,7 @@ impl InferCtx<'_> {
                         .insert(range, Resolution::Class(nested));
                     return Value::Type(nested);
                 }
-                if self.can_report_missing_member(&ty) {
+                if self.can_report_missing_static(class, &name) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -2287,6 +2338,23 @@ impl InferCtx<'_> {
             Ty::TypeParam(param) => self.type_param_bounds_are_certain(*param),
             _ => false,
         }
+    }
+
+    /// `Type.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`] 宽松：
+    /// 只生成方法的 Lombok 注解（枚举上的 `@Getter`）不影响静态字段和枚举常量的查找。
+    fn can_report_missing_static(&self, class: ClassId, name: &str) -> bool {
+        let db = self.db;
+        if self.can_report_missing_member(&Ty::class(class)) {
+            return true;
+        }
+        // `$` 开头的名字可能是 Lombok 生成的（`@Synchronized` / `@Locked` 的 `$LOCK`）
+        !self.suppress_unresolved
+            && !self.extension_methods
+            && !name.starts_with('$')
+            && self.hierarchy_is_resolved(class)
+            && std::iter::once(class)
+                .chain(all_supers(db, class).iter().copied())
+                .all(|class| !class_may_have_lombok_static_members(db, class))
     }
 
     /// 报"实参不匹配"时候选是否完整：继承关系都解析成功即可，Lombok 注解不阻止

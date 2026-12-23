@@ -1351,6 +1351,16 @@ pub(crate) fn apply(
     config: &LombokConfig,
 ) -> Vec<ClassData> {
     let mut generated = Vec::new();
+    // 构建器的类名可能算不准；旧版本（1.18.4 之前）的 `@FieldNameConstants` 可以写在字段上，
+    // 生成静态常量。成员上的注解不进 `ClassData`，在这里记下来
+    if !input.builder_methods.is_empty()
+        || input
+            .fields
+            .iter()
+            .any(|f| has(&f.annotations, "FieldNameConstants"))
+    {
+        data.flags.insert(Modifiers::LOMBOK_MEMBER_GENERATES);
+    }
     // 实例方法（链式设置方法、`withX`）返回的本类类型，泛型类带上自己的类型参数
     let generic = generic_self(data);
     let self_ty = &generic;

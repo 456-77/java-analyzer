@@ -208,6 +208,8 @@ impl Modifiers {
     pub const NOT_NULL: u32 = 1 << 22;
     /// 匿名类（`new T() { ... }`、枚举常量的类体）；同时带 `LOCAL_CLASS`
     pub const ANONYMOUS: u32 = 1 << 23;
+    /// 类的成员上有会让 Lombok 往类里加成员类型或静态字段的注解（见 [`crate::lombok`]）
+    pub const LOMBOK_MEMBER_GENERATES: u32 = 1 << 24;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {
