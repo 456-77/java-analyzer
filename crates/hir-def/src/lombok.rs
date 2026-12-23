@@ -778,49 +778,89 @@ fn extends(ty: TypeRef) -> TypeRef {
     TypeRef::Wildcard(WildcardBound::Extends(Box::new(ty)))
 }
 
+/// `@Singular` 没写名字时的复数 → 单数规则，和 Lombok 的 `singulars.txt` 内容、顺序一致，先匹配的生效。
+/// `-` 开头的只匹配后缀（前面要有别的字符），值替换掉后缀；大写开头的要从驼峰单词的开头匹配；
+/// 其余的匹配任意结尾（`bases` 也匹配 `databases`）。`!` 是推不出单数。
+const SINGULARS: &[(&str, &str)] = &[
+    ("quizzes", "quiz"),
+    ("matrices", "matrix"),
+    ("indices", "index"),
+    ("vertices", "vertex"),
+    ("statuses", "status"),
+    ("aliases", "alias"),
+    ("alias", "!"),
+    ("species", "!"),
+    ("Axes", "!"),
+    ("-axes", "axe"),
+    ("sexes", "sex"),
+    ("Testes", "testis"),
+    ("movies", "movie"),
+    ("octopodes", "octopus"),
+    ("buses", "bus"),
+    ("Mice", "mouse"),
+    ("Lice", "louse"),
+    ("News", "!"),
+    ("Men", "man"),
+    ("Women", "woman"),
+    ("minutiae", "minutia"),
+    ("shoes", "shoe"),
+    ("synopses", "synopsis"),
+    ("prognoses", "prognosis"),
+    ("theses", "thesis"),
+    ("diagnoses", "diagnosis"),
+    ("bases", "base"),
+    ("analyses", "analysis"),
+    ("Crises", "crisis"),
+    ("children", "child"),
+    ("moves", "move"),
+    ("zombies", "zombie"),
+    ("-quies", "quy"),
+    ("-us", "!"),
+    ("-is", "!"),
+    ("series", "!"),
+    ("-ies", "y"),
+    ("-oes", "o"),
+    ("hives", "hive"),
+    ("-tives", "tive"),
+    ("-sses", "ss"),
+    ("-ches", "ch"),
+    ("-xes", "x"),
+    ("-shes", "sh"),
+    ("-lves", "lf"),
+    ("-rves", "rf"),
+    ("saves", "save"),
+    ("Leaves", "leaf"),
+    ("-ves", "!"),
+    ("-ss", "!"),
+    ("-us", "!"),
+    ("-s", ""),
+];
+
 /// 英文复数 → 单数（`@Singular` 没写名字时）。推不出来时为 `None`（Lombok 此时要求显式写名字）。
 fn singularize(plural: &str) -> Option<String> {
-    const IRREGULAR: &[(&str, &str)] = &[
-        ("people", "person"),
-        ("children", "child"),
-        ("men", "man"),
-        ("women", "woman"),
-        ("indices", "index"),
-        ("matrices", "matrix"),
-        ("vertices", "vertex"),
-        ("criteria", "criterion"),
-    ];
-    // 驼峰名只看最后一个单词
-    let split = plural
-        .char_indices()
-        .rfind(|(_, c)| c.is_uppercase())
-        .map_or(0, |(i, _)| i);
-    let (head, word) = plural.split_at(split);
-    let lower = word.to_lowercase();
-    let restore = |single: &str| -> String {
-        // 保留原来首字母的大小写
-        if word.starts_with(char::is_uppercase) {
-            format!("{head}{}", capitalize(single))
-        } else {
-            format!("{head}{single}")
+    for (rule, single) in SINGULARS {
+        let suffix = rule.strip_prefix('-');
+        let ending = suffix.unwrap_or(rule);
+        let Some((head, word)) = plural
+            .len()
+            .checked_sub(ending.len())
+            .and_then(|at| plural.split_at_checked(at))
+            .filter(|(_, word)| word.eq_ignore_ascii_case(ending))
+        else {
+            continue;
+        };
+        let capital = word.starts_with(|c: char| c.is_ascii_uppercase());
+        let whole_word = ending.starts_with(|c: char| c.is_ascii_uppercase());
+        if head.is_empty() && suffix.is_some() || whole_word && !head.is_empty() && !capital {
+            continue;
         }
-    };
-    if let Some((_, single)) = IRREGULAR.iter().find(|(p, _)| *p == lower) {
-        return Some(restore(single));
+        return match *single {
+            "!" => None,
+            single if capital => Some(format!("{head}{}", capitalize(single))),
+            single => Some(format!("{head}{single}")),
+        };
     }
-    let single = if let Some(stem) = lower.strip_suffix("ies").filter(|s| s.len() > 1) {
-        format!("{stem}y")
-    } else if ["sses", "shes", "ches", "xes", "zzes"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-    {
-        lower[..lower.len() - 2].to_owned()
-    } else if lower.ends_with('s') && !lower.ends_with("ss") && lower.len() > 1 {
-        lower[..lower.len() - 1].to_owned()
-    } else {
-        return None;
-    };
-    Some(restore(&single))
+    None
 }
 
 /// 构建器的一个设置项（字段或者被 `@Builder` 标注的方法的形参）。
@@ -2450,7 +2490,29 @@ mod tests {
             ("addresses", Some("address")),
             ("boxes", Some("box")),
             ("userIds", Some("userId")),
-            ("people", Some("person")),
+            ("statuses", Some("status")),
+            ("hostAliases", Some("hostAlias")),
+            ("movies", Some("movie")),
+            ("cookies", Some("cooky")),
+            ("heroes", Some("hero")),
+            ("databases", Some("database")),
+            ("Bases", Some("Base")),
+            ("wolves", Some("wolf")),
+            ("treeLeaves", Some("treeLeaf")),
+            ("sleaves", None),
+            ("women", Some("woman")),
+            ("salesMen", Some("salesMan")),
+            ("specimen", None),
+            ("rotationAxes", None),
+            ("pickaxes", Some("pickaxe")),
+            ("status", None),
+            ("series", None),
+            ("news", None),
+            ("ies", Some("ie")),
+            ("s", None),
+            ("été", None),
+            ("étés", Some("été")),
+            ("people", None),
             ("data", None),
         ];
         for (plural, single) in cases {
