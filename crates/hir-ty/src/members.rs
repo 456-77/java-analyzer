@@ -12,7 +12,7 @@ use hir_def::{
 use rustc_hash::FxHashSet;
 
 use crate::{
-    lower::{field_ty, method_data, method_sig, type_param_bounds},
+    lower::{field_ty, method_data, method_flags, method_sig, this_ty, type_param_bounds},
     subtype::all_super_tys,
     ty::{Subst, Ty, Wildcard},
 };
@@ -295,10 +295,10 @@ fn inherited_interface_static(db: &dyn Db, class: ClassId, receiver: &Ty) -> boo
 
 /// 同一个签名的方法后找到的 `found` 是否取代先找到的 `existing`。
 ///
-/// 父类的方法压过接口的（见 [`class_method_wins`]）；两个都来自接口时取返回类型更具体的那个
-/// （JLS §9.4.1.3）：AWS SDK 的 `PutObjectRequest.Builder` 从 `S3Request.Builder` 继承
-/// `S3Request build()`，又从 `SdkBuilder<Builder, PutObjectRequest>` 继承 `PutObjectRequest build()`，
-/// 调用得到的是后者。
+/// 父类的方法压过接口的（见 [`class_method_wins`]）；两个都来自接口时，子接口的声明压过它覆写的
+/// 那个，互不覆写的取返回类型更具体的（JLS §9.4.1.3）：AWS SDK 的 `PutObjectRequest.Builder` 从
+/// `S3Request.Builder` 继承 `S3Request build()`，又从 `SdkBuilder<Builder, PutObjectRequest>` 继承
+/// `PutObjectRequest build()`，调用得到的是后者。
 fn inherited_wins(
     db: &dyn Db,
     platform: hir_def::Platform,
@@ -309,6 +309,11 @@ fn inherited_wins(
         return true;
     }
     let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
+    // 被子接口覆写掉的声明不会继承下来，和 `implements` 里的先后无关（JLS §8.4.8、§9.4.1）：
+    // `class C implements AutoCloseable, Startable` 的 `close()` 是 `Startable` 的
+    if sub_interface_overrides(db, platform, found.id, existing.id) {
+        return true;
+    }
     // 先找到的声明在后者的子接口里：它覆写了后者（`Node.OfPrimitive` 的 `T_SPLITR spliterator()`
     // 覆写 `Node` 的 `Spliterator<T> spliterator()`）
     if !is_interface(existing.id.class)
@@ -324,6 +329,57 @@ fn inherited_wins(
         && !existing_ret.contains_unknown()
         && !matches!(existing_ret, Ty::TypeParam(_))
         && crate::subtype::is_subtype(db, platform, &found_ret, &existing_ret)
+}
+
+/// `sub` 所在的接口继承 `sup` 所在的接口，并且 `sub` 覆写了 `sup`（JLS §9.4.1.1）。
+///
+/// 接收者代换之后参数相同不等于覆写（`B<T> extends A<T>` 里的 `m(String)` 是 `m(T)` 的重载），
+/// 要站在 `sub` 的接口里比较。只认能确定的：泛型方法、一边是变参一边是数组、`throws` 里有类型
+/// 参数、形参解析不出来的都不算，按没有覆写处理。
+fn sub_interface_overrides(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    sub: MethodId,
+    sup: MethodId,
+) -> bool {
+    let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
+    if sub.class == sup.class
+        || !is_interface(sub.class)
+        || !is_interface(sup.class)
+        || !hir_def::is_subclass_of(db, sub.class, sup.class)
+    {
+        return false;
+    }
+    let inherited = |method: MethodId| {
+        method_flags(db, method).is_some_and(|flags| {
+            flags.visibility() != hir_def::Visibility::Private && !flags.is_static()
+        })
+    };
+    let (sub_sig, sup_sig) = (method_sig(db, sub), method_sig(db, sup));
+    if !inherited(sub)
+        || !inherited(sup)
+        || sub_sig.n_type_params != 0
+        || sup_sig.n_type_params != 0
+        || sub_sig.varargs != sup_sig.varargs
+        || sub_sig
+            .throws
+            .iter()
+            .chain(&sup_sig.throws)
+            .any(|ty| !matches!(ty, Ty::Class(..)))
+        || sub_sig.params.iter().any(Ty::contains_unknown)
+    {
+        return false;
+    }
+    let Some(view) = crate::subtype::find_super(db, platform, &this_ty(db, sub.class), sup.class)
+    else {
+        return false;
+    };
+    let subst = Subst::for_receiver(db, platform, &view);
+    sup_sig
+        .params
+        .iter()
+        .map(|param| param.subst(&subst))
+        .eq(sub_sig.params.iter().cloned())
 }
 
 /// 同一个签名先在接口里、后在父类里找到时，父类的方法才是继承下来的那个（JLS §8.4.8）：
