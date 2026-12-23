@@ -5921,8 +5921,8 @@ fn has_enclosing_instance(db: &dyn Db, class: ClassId, required: ClassId) -> boo
 /// - 只有 sealed 类型才能写 `permits`；
 /// - `final` 不能和 sealed / non-sealed 同时出现，sealed 和 non-sealed 也不能同时出现。
 ///
-/// 语言级别低于 17 时由 `language_level` 报特性不可用，这里不重复。父类型解析不全或
-/// 涉及 Lombok 的地方不下结论。
+/// 语言级别低于 17 时由 `language_level` 报特性不可用，这里不重复。父类型解析不全的
+/// 地方不下结论。
 fn sealed_modifier_checks(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -5937,9 +5937,6 @@ fn sealed_modifier_checks(
     let Some(data) = class_header(db, class) else {
         return;
     };
-    if uses_lombok(db, class) {
-        return;
-    }
     let modifier = |kind: SyntaxKind| {
         decl.modifier_list()
             .into_iter()
@@ -6023,7 +6020,9 @@ fn sealed_modifier_checks(
     // sealed 类型必须至少有一个子类型（javac: sealed class must have subclasses）。
     // 没写 permits 时允许的直接子类型只算同一个编译单元里的类型，别的文件里的子类型不算。
     // 只在工作区源码上下结论：依赖库附带的源码不完整，可能还有没打开的子类型。
+    // 带 Lombok 注解的也不下结论：子类型可能是生成的（`@SuperBuilder` 的构建器实现类）。
     if data.flags.contains(Modifiers::SEALED)
+        && !uses_lombok(db, class)
         && decl.permits_clause().is_none()
         && hir::permitted_subclasses(db, class).is_some_and(|permitted| permitted.is_empty())
         && hir::class_source_file(db, class).is_some_and(|file| {
@@ -6140,15 +6139,12 @@ fn class_type_name_range(ty: &ast::Type) -> TextRange {
     }
 }
 
-/// `class` 的直接父类型里有没有 sealed 的。父类型解析不全或涉及 Lombok 时返回 `None`。
+/// `class` 的直接父类型里有没有 sealed 的。父类型解析不全时返回 `None`。
 fn has_sealed_direct_super(db: &dyn Db, class: ClassId) -> Option<bool> {
     if !hierarchy_is_resolved(db, class) {
         return None;
     }
     for sup in hir::direct_supers(db, class).iter() {
-        if uses_lombok(db, *sup) {
-            return None;
-        }
         let data = class_header(db, *sup)?;
         if data.flags.contains(Modifiers::SEALED) {
             return Some(true);
@@ -6160,7 +6156,7 @@ fn has_sealed_direct_super(db: &dyn Db, class: ClassId) -> Option<bool> {
 /// `class` 是 sealed 类型允许的直接子类型、却没写 final / sealed / non-sealed 时的诊断文本。
 fn sealed_subclass_modifier_violation(db: &dyn Db, class: ClassId) -> Option<String> {
     let data = class_header(db, class)?;
-    if !hierarchy_is_resolved(db, class) || uses_lombok(db, class)
+    if !hierarchy_is_resolved(db, class)
         || data.flags.contains(Modifiers::FINAL)
         || data.flags.contains(Modifiers::SEALED)
         || data.flags.contains(Modifiers::NON_SEALED)
@@ -6170,9 +6166,6 @@ fn sealed_subclass_modifier_violation(db: &dyn Db, class: ClassId) -> Option<Str
         return None;
     }
     for sup in hir::direct_supers(db, class).iter() {
-        if uses_lombok(db, *sup) {
-            return None;
-        }
         let Some(sup_data) = class_header(db, *sup) else {
             continue;
         };
