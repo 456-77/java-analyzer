@@ -2309,7 +2309,10 @@ impl InferCtx<'_> {
                     }
                     return Value::Ty(Ty::Unknown);
                 }
-                if self.can_report_missing_member(&ty) {
+                let can_report = self.can_report_missing_member(&ty)
+                    || matches!(&ty, Ty::Class(class, _)
+                        if !ty.contains_unknown() && self.can_report_missing_field(*class, &name));
+                if can_report {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -2345,7 +2348,7 @@ impl InferCtx<'_> {
                         .insert(range, Resolution::Class(nested));
                     return Value::Type(nested);
                 }
-                if self.can_report_missing_static(class, &name) {
+                if self.can_report_missing_field(class, &name) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -2428,9 +2431,9 @@ impl InferCtx<'_> {
         }
     }
 
-    /// `Type.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`] 宽松：
-    /// 只生成方法的 Lombok 注解（枚举上的 `@Getter`）不影响静态字段和枚举常量的查找。
-    fn can_report_missing_static(&self, class: ClassId, name: &str) -> bool {
+    /// `Type.name`、`value.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`]
+    /// 宽松：只生成方法的 Lombok 注解（`@Getter`、`@Data`）不影响字段和枚举常量的查找。
+    fn can_report_missing_field(&self, class: ClassId, name: &str) -> bool {
         let db = self.db;
         if self.can_report_missing_member(&Ty::class(class)) {
             return true;

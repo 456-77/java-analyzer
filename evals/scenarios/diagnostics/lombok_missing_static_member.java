@@ -127,6 +127,14 @@ class Main {
         int min = Limits./*@field*/MIN + Child./*@inherited*/MIN;
     }
 
+    /** 从值上访问字段也一样；带 `@Builder` 的类型仍然不报。 */
+    void values(Limits limits, Child child, Built built) {
+        int ok = limits.MAX + limits.getCurrent();
+        Object a = limits./*@value*/gone;
+        Object b = child./*@inherited_value*/gone;
+        Object c = built.gone;
+    }
+
     /** Lombok 生成的静态成员，名字不一定算得准：不报。 */
     void generated() {
         Object a = Named.Fields.title;
@@ -148,4 +156,6 @@ class Guarded {
 //? diag unresolved-field bare
 //? diag unresolved-field field
 //? diag unresolved-field inherited
+//? diag unresolved-field value
+//? diag unresolved-field inherited_value
 //? diag exact
