@@ -233,6 +233,11 @@ fn outer_chain_is_generic(db: &dyn Db, class: ClassId) -> bool {
     false
 }
 
+/// 内部类的外层有类型参数：它的成员和上界里可能出现外层的类型参数。
+pub(crate) fn has_generic_outer(db: &dyn Db, class: ClassId) -> bool {
+    is_inner_member(db, class) && outer_chain_is_generic(db, class)
+}
+
 /// 内部类 `inner` 经由 `site`（外层实例的类型或限定的类型）拿到时外层类的类型实参：把
 /// `site` 看成声明 `inner` 的外层类（javac 的 `Types.asOuterSuper`）。`Sub extends Base<String>`
 /// 上的 `Inner` 是 `[String]`；继承链经过原始类型时外层类型参数擦除。`site` 就是外层类本身、

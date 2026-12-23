@@ -3409,6 +3409,23 @@ impl InferCtx<'_> {
                         resolved.inference.approximate.retain(|p| *p != param);
                     }
                 }
+                let anonymous = args
+                    .syntax()
+                    .parent()
+                    .and_then(ast::NewExpr::cast)
+                    .is_some_and(|new| new.body().is_some());
+                // 具名类的菱形构造照旧：推断出的类型实参不影响诊断；匿名类的父类型决定要实现哪些方法
+                if let Some(expected) = expected.filter(|_| anonymous) {
+                    let sig = method_sig(db, resolved.method);
+                    let mentions_params = sig
+                        .params
+                        .iter()
+                        .chain(&sig.throws)
+                        .any(|ty| ty.mentions_params_where(&|_| true));
+                    if !mentions_params {
+                        self.bind_declared_bounds(&mut resolved.inference, class, expected);
+                    }
+                }
                 let ty = if standalone && expected.is_none() {
                     let constraining = constraining_args(Some(args.clone()));
                     resolved.finish_standalone(db, self.platform, &generic, &constraining)
@@ -3426,6 +3443,72 @@ impl InferCtx<'_> {
             Some(_) => class_ty.clone(),
             None if diamond => diamond_fallback(),
             None => class_ty.clone(),
+        }
+    }
+
+    /// 目标类型只给出 `?` 或更宽的 `? extends X` 的类型参数取声明的上界（JLS §18.4）：
+    /// `L<?> l = new L<>() { .. }`（`L<T extends Msg>`）的父类型是 `L<Msg>`，不是 `L<Object>`。
+    ///
+    /// 只处理除了声明的上界没有别的约束的参数：调用处保证构造器的签名不提类型参数，这里再要求
+    /// 上界是一个非泛型类、别的参数的上界不提它。其余的要一起求解，照旧由 `unify_with_expected` 决定。
+    fn bind_declared_bounds(&self, inference: &mut Inference, class: ClassId, expected: &Ty) {
+        let db = self.db;
+        let owner = GenericOwner::Class(class);
+        let generic = this_ty(db, class);
+        let Ty::Class(target, target_args) = expected else {
+            return;
+        };
+        if crate::lower::has_generic_outer(db, class) {
+            return;
+        }
+        let lifted = if class == *target {
+            Some(generic.clone())
+        } else {
+            crate::subtype::find_super_keeping_raw(db, self.platform, &generic, *target)
+        };
+        let Some(lifted) = lifted else {
+            return;
+        };
+        let non_generic = |ty: &Ty| match ty {
+            Ty::Class(class, args) if args.is_empty() => class_header(db, *class)
+                .is_some_and(|d| d.type_params.is_empty())
+                .then_some(*class)
+                .filter(|class| !crate::lower::has_generic_outer(db, *class)),
+            _ => None,
+        };
+        for (arg, wildcard) in lifted.type_args().iter().zip(target_args.iter()) {
+            let (Ty::TypeParam(id), Ty::Wildcard(wildcard)) = (arg, wildcard) else {
+                continue;
+            };
+            let mentions = |ty: &Ty| ty.mentions_params_where(&|p| p == *id);
+            let constrained = id.owner != owner
+                || inference.bindings.contains(*id)
+                || lifted
+                    .type_args()
+                    .iter()
+                    .filter(|arg| mentions(arg))
+                    .count()
+                    != 1
+                || generic.type_args().iter().any(|other| {
+                    matches!(other, Ty::TypeParam(other)
+                        if type_param_bounds(db, *other).iter().any(mentions))
+                });
+            let bounds = type_param_bounds(db, *id);
+            let ([declared], false) = (bounds.as_slice(), constrained) else {
+                continue;
+            };
+            let Some(declared_class) = non_generic(declared) else {
+                continue;
+            };
+            let fits = match wildcard {
+                Wildcard::Unbounded => true,
+                Wildcard::Extends(bound) => non_generic(bound)
+                    .is_some_and(|bound| hir_def::is_subclass_of(db, declared_class, bound)),
+                Wildcard::Super(_) | Wildcard::Capture { .. } => false,
+            };
+            if fits {
+                inference.bindings.insert(*id, declared.clone());
+            }
         }
     }
 
