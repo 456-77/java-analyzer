@@ -2925,15 +2925,30 @@ impl InferCtx<'_> {
                             continue;
                         }
                         let range = arg.syntax().text_range();
-                        let known =
-                            self.result.expr_types.get(&range).is_some_and(|t| {
-                                !t.contains_unknown() && !t.type_args().is_empty()
-                            });
-                        if known {
+                        let own = self.result.expr_types.get(&range);
+                        if own.is_some_and(|t| !t.contains_unknown() && !t.type_args().is_empty()) {
                             continue;
                         }
+                        let own_class = own.and_then(Ty::as_class);
                         let param = resolved.param_ty(idx);
-                        let arg_ty = resolved.finish_ty(db, self.platform, &param, None);
+                        let mut arg_ty = resolved.finish_ty(db, self.platform, &param, None);
+                        // 被构造的是形参类型的子类型（形参 `Map<K, V>`，实参
+                        // `new LinkedHashMap<>() {}`）：父类型仍是被构造的类，只取它的类型实参
+                        if let Some(class) = own_class.filter(|c| arg_ty.as_class() != Some(*c)) {
+                            let generic = this_ty(db, class);
+                            let owner = GenericOwner::Class(class);
+                            let Some(target) =
+                                self.target_subst_from_expected(&generic, &arg_ty, owner)
+                            else {
+                                continue;
+                            };
+                            arg_ty = generic.subst(&target);
+                            if arg_ty.mentions_params_where(&|param| {
+                                param.owner == owner && !self.type_param_in_scope(param)
+                            }) {
+                                continue;
+                            }
+                        }
                         if !arg_ty.contains_unknown() && !arg_ty.type_args().is_empty() {
                             self.result.expr_types.insert(range, arg_ty);
                         }
