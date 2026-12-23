@@ -4297,7 +4297,7 @@ fn override_checks(
     let Some(data) = class_header(db, method.class) else {
         return;
     };
-    if decl.is_constructor || uses_lombok(db, method.class) {
+    if decl.is_constructor {
         return;
     }
     let sig = method_sig(db, method);
@@ -4335,9 +4335,11 @@ fn override_checks_of(
     override_range: Option<TextRange>,
     out: &mut Vec<Diagnostic>,
 ) {
-    if own.is_constructor || uses_lombok(db, own.class) {
+    if own.is_constructor {
         return;
     }
+    // Lombok 可能改掉方法的修饰符和类型，用了它的类只检查 @Override 有没有覆写到方法
+    let annotation_only = uses_lombok(db, own.class);
     if own.params.iter().any(Ty::contains_unknown) {
         return;
     }
@@ -4387,6 +4389,9 @@ fn override_checks_of(
                 || super_rank == 3)
         {
             unmatched_annotation = None;
+        }
+        if annotation_only {
+            continue;
         }
         let super_sig = method_sig(db, candidate_id);
         let owner_name = &owner_data.name;
@@ -4468,9 +4473,12 @@ fn override_checks_of(
     if let Some(range) = unmatched_annotation.filter(|_| {
         hierarchy_is_resolved(db, own.hierarchy)
             && hir::lookup_class(db, platform, "java/lang/Object").is_some()
-            && !std::iter::once(own.hierarchy)
-                .chain(hir::all_supers(db, own.hierarchy).iter().copied())
-                .any(|class| lombok_involved(db, class))
+            && !(!own.root_is_self && lombok_involved(db, own.hierarchy))
+            && !hir::all_supers(db, own.hierarchy)
+                .iter()
+                .any(|class| *class != own.hierarchy && lombok_involved(db, *class))
+            && (!(annotation_only || lombok_involved(db, own.hierarchy))
+                || certainly_overrides_nothing(db, own))
             // JLS 9.6.4.4 也允许显式声明的记录组件访问器标注 @Override。
             && !(own.kind == ClassKind::Record
                 && own.params.is_empty()
@@ -6821,6 +6829,21 @@ fn static_type_param(
             }
         }
     }
+}
+
+/// 用了 Lombok 的类里，`@Override` 的方法肯定没有覆写任何方法：父类型里没有同名的方法，也没有哪个父类型
+/// 所在的文件提到 Lombok（字段、方法上写全名的注解和补全手写的 builder 都会生成方法，类头上看不出来）。
+fn certainly_overrides_nothing(db: &dyn Db, own: &OwnMethod) -> bool {
+    std::iter::once(own.hierarchy)
+        .chain(hir::all_supers(db, own.hierarchy).iter().copied())
+        .filter(|class| !(own.root_is_self && *class == own.hierarchy))
+        .all(|class| {
+            let same_name = class_data(db, class)
+                .is_none_or(|data| data.methods.iter().any(|m| m.name == own.name));
+            let mentions_lombok = hir::class_source_file(db, class)
+                .is_some_and(|file| file.text(db).contains("lombok"));
+            !same_name && !mentions_lombok
+        })
 }
 
 /// 类或它所在的文件用了 Lombok（可能生成构造器）。

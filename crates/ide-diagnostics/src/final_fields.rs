@@ -12,7 +12,7 @@
 //!   或者用 `this.x` 之外的限定形式赋值的，不判断；
 //! - 确定赋值沿用局部变量的保守分析（拿不准就算已赋值），lambda、匿名类 / 局部类里的读取、
 //!   `return` 前是否已赋值不检查；构造器有序言（`super(...)` 之前的语句）的类不检查读取；
-//! - 用了 Lombok 的类、记录类、接口、匿名类和局部类不检查。
+//! - 用了 Lombok 的类只检查没有静态初始化块时哪里都没有赋值的静态字段，记录类、接口、匿名类和局部类不检查。
 
 use base_db::{Db, SourceFile};
 use hir::{body_syntax, class_data, BodyId, ClassId, ClassKind, FieldId, Resolution, Semantics};
@@ -181,6 +181,59 @@ struct FieldUses {
     reads: FxHashSet<TextRange>,
 }
 
+fn uninitialized_static(range: TextRange, field_name: &str) -> Diagnostic {
+    Diagnostic {
+        range,
+        message: base_db::tr!(
+            "静态 final 字段 `{field_name}` 可能尚未初始化：静态初始化块里没有给它赋值",
+            "Variable `{field_name}` might not have been initialized: no static initializer assigns it"
+        ),
+        severity: Severity::Error,
+        code: DiagnosticCode::UninitializedFinalField,
+        unused: false,
+    }
+}
+
+/// 用了 Lombok 的类里写了 `static final`、没有初值、类体里哪里都没有赋值的字段。Lombok 生成的构造器只给实例
+/// 字段赋值，不碰它们。有赋值或者有静态初始化块（可能总是抛异常）时要看控制流，仍然不检查。
+fn unassigned_static_fields(body: &ast::ClassBody, out: &mut Vec<Diagnostic>) {
+    let has_static_block = body
+        .members()
+        .any(|member| matches!(member, ast::Member::InitializerBlock(block) if block.is_static()));
+    if has_static_block {
+        return;
+    }
+    for member in body.members() {
+        let ast::Member::FieldDecl(field) = member else {
+            continue;
+        };
+        if !has_modifier(field.syntax(), SyntaxKind::FINAL_KW)
+            || !has_modifier(field.syntax(), SyntaxKind::STATIC_KW)
+        {
+            continue;
+        }
+        for declarator in field.declarators() {
+            let Some(name) = declarator
+                .name()
+                .filter(|_| declarator.initializer().is_none())
+            else {
+                continue;
+            };
+            let assigned = body
+                .syntax()
+                .descendants()
+                .filter_map(|node| target_name(&assignment_target(&node)?))
+                .any(|(target, _)| target.text() == name.text());
+            if !assigned {
+                out.push(uninitialized_static(
+                    name.syntax().text_range(),
+                    &name.text(),
+                ));
+            }
+        }
+    }
+}
+
 /// 要看整个文件（`view` 是整个文件）。
 pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
@@ -198,12 +251,14 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
         let Some(data) = class_data(db, class) else {
             continue;
         };
-        if !matches!(data.kind, ClassKind::Class | ClassKind::Enum)
-            || crate::typeck::lombok_involved(db, class)
-        {
+        if !matches!(data.kind, ClassKind::Class | ClassKind::Enum) {
             continue;
         }
         let Some(body) = decl.body() else { continue };
+        if crate::typeck::lombok_involved(db, class) {
+            unassigned_static_fields(&body, out);
+            continue;
+        }
         let mut any = false;
         for member in body.members() {
             let ast::Member::FieldDecl(field) = member else {
@@ -405,16 +460,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 if check_reads {
                     report_reads(&analysis.bad_reads, field_name, out);
                 }
-                out.push(Diagnostic {
-                    range: name_range,
-                    message: base_db::tr!(
-                        "静态 final 字段 `{field_name}` 可能尚未初始化：静态初始化块里没有给它赋值",
-                        "Variable `{field_name}` might not have been initialized: no static initializer assigns it"
-                    ),
-                    severity: Severity::Error,
-                    code: DiagnosticCode::UninitializedFinalField,
-                    unused: false,
-                });
+                out.push(uninitialized_static(name_range, field_name));
                 continue;
             }
             if ctors.is_empty() {

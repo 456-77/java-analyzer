@@ -14742,6 +14742,84 @@ public @interface Delegate {}
         );
     }
 
+    /// Lombok 不给类加父类型，也不碰写了 `static` 的字段：用了 Lombok 的类照样检查 `@Override` 有没有
+    /// 覆写到方法、`static final` 字段有没有初始化。父类型用了 Lombok 时，被覆写的可能是生成的方法，不报。
+    #[test]
+    fn lombok_class_override_annotation_and_static_final() {
+        let diags = check(
+            r#"
+//- /app/Service.java
+package app;
+import lombok.Data;
+@Data
+class Service implements Runnable {
+    static final int UNSET;
+    static final int SET;
+    static int first = (SET = 1);
+    final int id;
+    @Override public void run() {}
+    @Override public void run(int times) {}
+    @Override public String toString() { return ""; }
+    @Override public void renamed() {}
+    Object task = new Runnable() {
+        @Override public void run() {}
+        @Override public void gone() {}
+    };
+}
+@Data
+class Disabled {
+    static final int NEVER;
+    static { if (true) throw null; }
+}
+//- /app/Admin.java
+package app;
+import lombok.Data;
+@Data
+class Admin extends User {
+    @Override public String generated() { return ""; }
+    Object box = new Box<>("") {
+        @Override public String generated() { return ""; }
+    };
+}
+//- /app/User.java
+package app;
+import lombok.Data;
+@Data
+class User {}
+//- /app/Box.java
+package app;
+import lombok.Data;
+@Data
+class Box<T> {
+    Box(T value) {}
+}
+//- /app/Worker.java
+package app;
+@lombok.Data
+class Worker extends Parent {
+    @Override public void run() {}
+}
+//- /app/Parent.java
+package app;
+class Parent {
+    @lombok.Data Runnable task;
+}
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::UninitializedFinalField, "UNSET".to_owned()),
+                (DiagnosticCode::InvalidOverride, "Override".to_owned()),
+                (DiagnosticCode::InvalidOverride, "Override".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// `@ExtensionMethod` 给任意接收者类型加方法：带它的类（以及嵌套在里面的类）里不报找不到成员。
     #[test]
     fn lombok_extension_method_keeps_member_suppression() {
