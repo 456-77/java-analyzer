@@ -4584,6 +4584,9 @@ impl InferCtx<'_> {
                     continue;
                 }
                 let first = first.clone();
+                if self.primitive_arg_fixes_param(call, idx, arg_exprs, &first) {
+                    continue;
+                }
                 if let Some(refined) = self.retarget_known_arg(call, idx, arg, &first, expected) {
                     arg_tys[idx] = Some(refined);
                     continue;
@@ -4787,6 +4790,44 @@ impl InferCtx<'_> {
             call.inference.from_raw.retain(|p| *p != param);
             call.inference.approximate.retain(|p| *p != param);
         }
+    }
+
+    /// 基本类型的调用实参（`foldLeft(o.longValue(), (p, n) -> ..)`）是否已经定下了形参 `U`：返回
+    /// 类型就是 `U` 时目标类型只给出上界，别的实参又都是以 `U` 为形参的 lambda 时，要先解出 `U`
+    /// 才能检查 lambda（JLS §18.5.2.2），`U` 就是装箱后的实参类型，不能按目标类型放宽。
+    /// 方法引用等会给 `U` 带来别的下界，返回 `false`，仍按目标类型调整。
+    fn primitive_arg_fixes_param(
+        &self,
+        call: &Call,
+        idx: usize,
+        arg_exprs: &[ast::Expr],
+        first: &Ty,
+    ) -> bool {
+        let formal = call.formal_param_ty(idx);
+        let Ty::TypeParam(param) = formal else {
+            return false;
+        };
+        let owner = GenericOwner::Method(call.method);
+        if !matches!(first, Ty::Primitive(_)) || param.owner != owner || call.sig.ret != formal {
+            return false;
+        }
+        let mentions = |ty: &Ty| ty.mentions_params_where(&|p| p == param);
+        // `V extends U`：`V` 的下界也是 `U` 的下界
+        let bounds_other = (0..call.sig.n_type_params)
+            .map(|idx| TypeParamId { owner, idx })
+            .filter(|other| *other != param)
+            .any(|other| type_param_bounds(self.db, other).iter().any(mentions));
+        !bounds_other
+            && arg_exprs.iter().enumerate().all(|(other, arg)| {
+                let formal = call.formal_param_ty(other);
+                if other == idx || !mentions(&formal) {
+                    return true;
+                }
+                matches!(arg, ast::Expr::LambdaExpr(_))
+                    && self
+                        .functional_sig(&formal)
+                        .is_some_and(|(params, _)| params.iter().any(mentions))
+            })
     }
 
     /// 类型已经完整的泛型调用实参（`List.of(List.of("a"))` 里单独推出 `List<String>` 的

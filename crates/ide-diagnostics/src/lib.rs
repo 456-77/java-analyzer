@@ -13914,6 +13914,111 @@ class Main {
         assert_eq!(diags.len(), 2, "{diags:?}");
     }
 
+    /// 返回基本类型的调用作实参（`o.longValue()`）时，lambda 的形参要等 `U` 定下来，`U` 就是下界
+    /// `Long`，不能按期望类型 `Number` 改成 `Number`，否则 `p * n` 误报。javac 都编译通过
+    /// （vavr `Traversable.product`）。
+    #[test]
+    fn boxed_primitive_call_argument_keeps_its_lower_bound() {
+        let fx = fixture(
+            r#"
+interface BiFunction<T, U, R> { R apply(T t, U u); }
+interface It<T> {
+    default <U> U foldLeft(U zero, BiFunction<? super U, ? super T, ? extends U> f) { return zero; }
+}
+class Main {
+    static int len() { return 1; }
+    static <U extends T, T> U bounded(T t, U zero, BiFunction<U, T, U> f) { return zero; }
+    Number a(It<Number> it, Number o) {
+        return it.foldLeft(o.longValue(), (p, n) -> p * n.longValue());
+    }
+    Object b(It<String> it) {
+        Object r = it.foldLeft(len(), ((p, s) -> p + s.length()));
+        return r;
+    }
+    Number c(Number n, Number o) {
+        return bounded(n, o.longValue(), (p, x) -> p * x.longValue());
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["o.longValue()", "len()"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["long", "int"]);
+    }
+
+    /// 别的约束也作用在 `U` 上时 `U` 是 `Number`，仍按目标类型调整基本类型实参，javac 都编译通过：
+    /// 目标类型给出等式（`Box<Number>`）、方法引用和构造器引用的返回类型、显式类型的 lambda、
+    /// 不以 `U` 为形参的 lambda 的结果、别的实参、别的类型参数的上界。
+    #[test]
+    fn primitive_call_argument_follows_the_target_when_otherwise_constrained() {
+        let fx = fixture(
+            r#"
+interface BiFunction<T, U, R> { R apply(T t, U u); }
+interface Function<T, R> { R apply(T t); }
+interface Supplier<T> { T get(); }
+interface Box<T> {}
+class Wrap extends Number {
+    Wrap(Number a, Number b) {}
+    public int intValue() { return 0; }
+    public long longValue() { return 0; }
+    public float floatValue() { return 0; }
+    public double doubleValue() { return 0; }
+}
+class Base { Number sup(Number a, Number b) { return a; } }
+class Main extends Base {
+    static <U, T> U fold(T t, U zero, BiFunction<U, T, U> f) { return zero; }
+    static <U, T> Box<U> foldBox(T t, U zero, BiFunction<U, T, U> f) { return null; }
+    static <U> U orGet(U zero, Supplier<U> s) { return zero; }
+    static <U, T> U both(T t, U zero, BiFunction<U, T, U> f, BiFunction<? super U, T, ? extends U> g) { return zero; }
+    static <U, T> U mapped(T t, U zero, BiFunction<U, T, U> f, Function<T, U> m) { return zero; }
+    static <U> U pair(U a, U b, BiFunction<U, U, U> f) { return a; }
+    static <U, V extends U> U bounded(U a, BiFunction<U, U, U> f, Supplier<V> s) { return a; }
+    static Number mul(Number a, Number b) { return a; }
+    static Number over(Number a, Number b) { return a; }
+    static Number over(String a, String b) { return 1; }
+    void f(Number n, Number o) {
+        Box<Number> r1 = foldBox(n, o.longValue(), (p, x) -> { p = x; return p; });
+        Number r2 = fold(n, o.longValue(), Main::mul);
+        Number r3 = fold(n, o.longValue(), super::sup);
+        Number r4 = fold(n, o.longValue(), Wrap::new);
+        Number r5 = both(n, o.longValue(), (q, x) -> { q = x; return q; }, (Number p, Number x) -> x);
+        Number r6 = orGet(o.longValue(), () -> o);
+        Number r7 = mapped(n, o.longValue(), (p, x) -> { p = x; return p; }, x -> x);
+        Number r8 = pair(o.longValue(), n, (p, x) -> { p = n; return p; });
+        Number r9 = bounded(o.longValue(), (w, x) -> { w = n; return w; }, () -> n);
+        Number r10 = Main.<Number, Number>fold(n, o.longValue(), (p, x) -> { p = x; return p; });
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["q", "w"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["Number", "Number"]);
+    }
+
+    /// 初值本身就是 `Number` 时 `U` 是 `Number`，`p * n` 照样报错（javac 也报 bad operand）。
+    #[test]
+    fn reference_call_argument_bound_still_reports_bad_operand() {
+        let diags = type_diags(check(
+            r#"
+interface BiFunction<T, U, R> { R apply(T t, U u); }
+interface It<T> {
+    default <U> U foldLeft(U zero, BiFunction<? super U, ? super T, ? extends U> f) { return zero; }
+}
+class Main {
+    static Number zero() { return 0; }
+    Number a(It<Number> it) {
+        return it.foldLeft(zero(), (p, n) -> p * n.longValue());
+    }
+}
+"#,
+        ));
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].0, DiagnosticCode::BadOperand, "{diags:?}");
+    }
+
     /// #168：绑定的类型里带着类型变量时也要检查方法类型参数的上界。`Iterable<X>` 不可能是
     /// `Throwable`，`f(T extends Throwable)` 不适用；javac 三次都选 `f(Iterable<? extends E>)`。
     #[test]
