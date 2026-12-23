@@ -2106,6 +2106,33 @@ impl InferCtx<'_> {
         }
     }
 
+    /// 第 `depth` 层是没有登记成类的匿名类（`Frame::anonymous`），而且不继承 `field`：它的帧用
+    /// 父类型代表，父类型自己的私有字段、别的包里包私有的字段查得到，但继承不到（JLS §8.2）。
+    /// 有类型未知的层（匿名类体里声明的类）时不下结论：字段可能是那一层继承来的，外层的
+    /// 类型实参也不可靠。它的父类型还有同名字段时也不下结论：外层找到的可能正是匿名类继承
+    /// 来的那个，类型要按匿名类的类型实参算。
+    fn frame_lacks_field(&self, depth: usize, field: hir_def::FieldId) -> bool {
+        self.frames[depth].anonymous
+            && crate::lower::field_flags(self.db, field).is_some_and(|flags| {
+                match flags.visibility() {
+                    hir_def::Visibility::Private => true,
+                    hir_def::Visibility::Package => {
+                        !crate::members::same_package(self.db, field.class, self.class)
+                    }
+                    _ => false,
+                }
+            })
+            && self
+                .frames
+                .iter()
+                .all(|frame| frame.this_ty.as_class().is_some())
+            && crate::lower::field_data(self.db, field).is_some_and(|data| {
+                class_supertypes(self.db, field.class)
+                    .iter()
+                    .all(|sup| lookup_field(self.db, self.platform, sup, &data.name).is_none())
+            })
+    }
+
     fn resolve_simple_name(&mut self, name_ref: &ast::NameRef) -> Value {
         let db = self.db;
         let name = name_ref.text();
@@ -2129,6 +2156,7 @@ impl InferCtx<'_> {
             let receiver = self.frames[depth].this_ty.clone();
             // 内层类继承不到的字段（别的包里包私有的）不遮蔽外层的局部变量
             match self.visible_field(&receiver, &name) {
+                InheritedField::One(field) if self.frame_lacks_field(depth, field.id) => {}
                 InheritedField::One(field) => {
                     self.result
                         .resolutions
@@ -6137,7 +6165,8 @@ impl InferCtx<'_> {
                 match self.result.resolution(name.syntax().text_range()) {
                     Some(Resolution::Local(local)) => !self.uncertain_locals.contains(local),
                     Some(Resolution::Field(field)) => {
-                        self.field_is_static(*field) || self.implicit_receiver_certain(field.class)
+                        self.field_is_static(*field)
+                            || self.implicit_receiver_certain(field.class, Some(*field))
                     }
                     _ => false,
                 }
@@ -6176,7 +6205,7 @@ impl InferCtx<'_> {
                 method_flags(self, *method).is_static()
                     || match it.receiver() {
                         Some(receiver) => self.receiver_certain(&receiver, method.class),
-                        None => self.implicit_receiver_certain(method.class),
+                        None => self.implicit_receiver_certain(method.class, None),
                     }
             }
             _ => false,
@@ -6298,7 +6327,12 @@ impl InferCtx<'_> {
     }
 
     /// 不带限定符地访问 `declaring` 类的实例成员（接收者是某一层的 `this`）时，成员的类型是确定的。
-    pub(crate) fn implicit_receiver_certain(&self, declaring: ClassId) -> bool {
+    /// 成员是字段时给出 `field`，跳过看不到它的层，和 [`Self::resolve_simple_name`] 选同一层。
+    pub(crate) fn implicit_receiver_certain(
+        &self,
+        declaring: ClassId,
+        field: Option<hir_def::FieldId>,
+    ) -> bool {
         // 泛型外层类的内部类的成员可能用到外层类的类型参数；只有在内部类本身或它的外层类里
         // 访问时这些类型参数才就是作用域里的那个，通过子类（`class Y<B> extends Red<B>.Orange`）
         // 继承来的成员里外层类的类型参数没有代换
@@ -6308,7 +6342,10 @@ impl InferCtx<'_> {
         if class_header(self.db, declaring).is_some_and(|d| d.type_params.is_empty()) {
             return true;
         }
-        for frame in self.frames.iter().rev() {
+        for (depth, frame) in self.frames.iter().enumerate().rev() {
+            if field.is_some_and(|field| self.frame_lacks_field(depth, field)) {
+                continue;
+            }
             if crate::subtype::find_super_keeping_raw(
                 self.db,
                 self.platform,
@@ -6537,7 +6574,7 @@ impl InferCtx<'_> {
         }
         match receiver {
             // 隐式接收者自己会看外层类的类型参数有没有代换
-            super::CallReceiver::Implicit => self.implicit_receiver_certain(method.class),
+            super::CallReceiver::Implicit => self.implicit_receiver_certain(method.class, None),
             // 泛型外层类的内部类：成员类型里外层类的类型参数没有按接收者代换
             _ if self.inner_of_generic(method.class) => false,
             _ if class_header(self.db, method.class).is_some_and(|d| d.type_params.is_empty()) => {
