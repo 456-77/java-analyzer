@@ -1079,6 +1079,12 @@ impl GlobalState {
                 let Ok(path) = proto::url_to_path(&p.text_document.uri) else {
                     return;
                 };
+                // 源码目录里的文件回到磁盘上的当前内容。VFS 的磁盘侧可能是旧的：打开之后才建的文件
+                // 不一定有监听事件，磁盘侧还是空的，关闭会被当成删除
+                if self.project.source_root_of(&path).is_some() {
+                    let contents = self.read_from_disk(&path);
+                    self.vfs_mut().set_disk_contents(&path, contents);
+                }
                 let file_id = self.vfs_mut().set_overlay(&path, None);
                 self.open_files.remove(&file_id);
                 self.signatures
@@ -1175,11 +1181,7 @@ impl GlobalState {
             } else if path.extension().is_some_and(|ext| ext == "java")
                 || vfs::is_resource_file(&path)
             {
-                let contents = if path.is_file() {
-                    vfs::read_file(&path, self.source_encodings.for_path(&path))
-                } else {
-                    None
-                };
+                let contents = self.read_from_disk(&path);
                 // 从未见过、现在也不存在的文件不必登记
                 if contents.is_none() && self.vfs_mut().file_id(&path).is_none() {
                     continue;
@@ -1193,6 +1195,13 @@ impl GlobalState {
         if reload {
             self.start_project_load();
         }
+    }
+
+    /// 磁盘上的当前内容，按文件所在模块的编码解码；文件不存在时为 `None`。
+    fn read_from_disk(&self, path: &Path) -> Option<String> {
+        path.is_file()
+            .then(|| vfs::read_file(path, self.source_encodings.for_path(path)))
+            .flatten()
     }
 
     /// 路径是不是类路径上的某个容器（依赖 jar 等）。

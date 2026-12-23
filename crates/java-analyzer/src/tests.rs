@@ -7382,6 +7382,11 @@ fn start_with_caller(project: &TempProject) -> (Client, Url) {
 
 /// 反复拉取诊断，直到 `unresolved-method` 的个数是 `expected`。没有 JDK 时不报语义诊断，不检查。
 fn wait_pulled_unresolved(client: &mut Client, url: &Url, expected: usize) {
+    wait_pulled(client, url, "unresolved-method", expected);
+}
+
+/// 反复拉取诊断，直到 `code` 的个数是 `expected`。没有 JDK 时同样不检查。
+fn wait_pulled(client: &mut Client, url: &Url, code: &str, expected: usize) {
     if std::env::var_os("JAVA_HOME").is_none() {
         return;
     }
@@ -7390,18 +7395,15 @@ fn wait_pulled_unresolved(client: &mut Client, url: &Url, expected: usize) {
             "textDocument/diagnostic",
             json!({ "textDocument": { "uri": url } }),
         );
-        let unresolved = report["items"].as_array().map_or(0, |items| {
-            items
-                .iter()
-                .filter(|d| d["code"] == "unresolved-method")
-                .count()
+        let count = report["items"].as_array().map_or(0, |items| {
+            items.iter().filter(|d| d["code"] == code).count()
         });
-        if unresolved == expected {
+        if count == expected {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("unresolved-method 一直不是 {expected} 个");
+    panic!("{code} 一直不是 {expected} 个");
 }
 
 #[test]
@@ -7620,6 +7622,41 @@ fn saved_edits_are_kept_when_the_editor_closes() {
         json!({ "textDocument": { "uri": meta } }),
     );
     wait_pulled_unresolved(&mut client, &caller, 1);
+    client.shutdown();
+}
+
+/// 磁盘上新建的文件只经过 didOpen / didClose、没有监听事件（#851）：关闭后仍在工程里。
+/// 打开期间在磁盘上被删掉的，关闭后不再留着旧内容。
+#[test]
+fn closing_a_file_falls_back_to_its_current_disk_contents() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Caller.java", CALLER),
+    ]);
+    // 声明支持动态注册，服务器就不启动自带的监听器
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let caller = project.url("src/app/Caller.java");
+    let meta = project.url("src/app/Meta.java");
+    let close = json!({ "textDocument": { "uri": meta } });
+    client.open(&caller, CALLER);
+    wait_pulled(&mut client, &caller, "unresolved-type", 1);
+
+    std::fs::write(project.path("src/app/Meta.java"), META_WITH_SETTER).unwrap();
+    client.open(&meta, META_WITH_SETTER);
+    wait_pulled(&mut client, &caller, "unresolved-type", 0);
+    client.notify_raw("textDocument/didClose", close.clone());
+    // 等主循环处理完关闭，免得读到关闭前的诊断
+    std::thread::sleep(Duration::from_millis(500));
+    wait_pulled(&mut client, &caller, "unresolved-type", 0);
+
+    client.open(&meta, META_WITH_SETTER);
+    std::fs::remove_file(project.path("src/app/Meta.java")).unwrap();
+    client.notify_raw("textDocument/didClose", close);
+    wait_pulled(&mut client, &caller, "unresolved-type", 1);
     client.shutdown();
 }
 
