@@ -70,7 +70,8 @@ pub fn lower_class_file(class: &ClassFile) -> ClassData {
     let name: Name = self_inner
         .and_then(|ic| ic.inner_name.as_deref())
         .map(Name::new)
-        .unwrap_or_else(|| Name::new(classfile::simple_name(&class.name)));
+        // 匿名类没有名字，名字里带 `$` 的顶层类（`Foo$`）没有这一项：都用整个类名
+        .unwrap_or_else(|| Name::new(class.name.rsplit('/').next().unwrap_or(&class.name)));
 
     let fields = class
         .fields
@@ -334,6 +335,35 @@ mod tests {
     use classfile::{FieldInfo, InnerClassInfo, MethodInfo};
 
     use super::*;
+
+    #[test]
+    fn class_without_an_inner_name_uses_its_whole_name() {
+        let name_of = |binary: &str, inner_classes: Vec<InnerClassInfo>| {
+            lower_class_file(&ClassFile {
+                name: binary.into(),
+                inner_classes,
+                ..ClassFile::default()
+            })
+            .name
+        };
+        let entry = |binary: &str, inner_name: Option<&str>| {
+            vec![InnerClassInfo {
+                inner: binary.into(),
+                outer: None,
+                inner_name: inner_name.map(Into::into),
+                access: 0,
+            }]
+        };
+        assert_eq!(name_of("p/Outer$1", entry("p/Outer$1", None)), "Outer$1");
+        assert_eq!(
+            name_of("p/Outer$1Local", entry("p/Outer$1Local", Some("Local"))),
+            "Local"
+        );
+        // 名字里带 `$` 的顶层类
+        assert_eq!(name_of("p/Foo$", Vec::new()), "Foo$");
+        assert_eq!(name_of("p/$Gson$Types", Vec::new()), "$Gson$Types");
+        assert_eq!(name_of("Main", Vec::new()), "Main");
+    }
 
     #[test]
     fn lowers_generic_class() {

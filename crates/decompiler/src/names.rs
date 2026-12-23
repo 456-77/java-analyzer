@@ -14,8 +14,8 @@ pub struct NameTable {
     bound: FxHashMap<String, String>,
     /// 不能再绑定的简单名（当前类的成员类型等）
     reserved: FxHashSet<String>,
-    /// 当前文件的顶层类：它的成员类在整个文件里都能省掉外层类名
-    top: Option<String>,
+    /// 当前文件的顶层类和它声明的名字：它的成员类在整个文件里都能省掉外层类名
+    top: Option<(String, String)>,
     imports: BTreeSet<String>,
 }
 
@@ -59,10 +59,11 @@ impl NameTable {
             .or_insert_with(|| binary_outermost.to_owned());
     }
 
-    /// 当前文件的顶层类（也会绑定它的简单名）。
-    pub fn set_top(&mut self, binary_outermost: &str) {
-        self.bind(binary_outermost);
-        self.top = Some(binary_outermost.to_owned());
+    /// 当前文件的顶层类和它声明的名字（也会绑定这个名字）。单独渲染的嵌套类也算：
+    /// `a/B$C` 声明成 `C`。
+    pub fn set_top(&mut self, binary: &str, name: &str) {
+        self.bound.insert(name.to_owned(), binary.to_owned());
+        self.top = Some((binary.to_owned(), name.to_owned()));
     }
 
     /// 这个简单名在当前文件里另有所指（例如当前类的成员类型）。
@@ -101,8 +102,11 @@ impl NameTable {
 
     /// 类在源码里的写法。
     pub fn class_name(&mut self, binary: &str, env: &dyn ClassEnv) -> String {
+        if let Some((_, name)) = self.top.as_ref().filter(|(top, _)| top == binary) {
+            return name.clone();
+        }
         let (outer, nested) = Self::split(binary, env);
-        if !nested.is_empty() && self.top.as_deref() == Some(outer.as_str()) {
+        if !nested.is_empty() && self.top.as_ref().is_some_and(|(top, _)| *top == outer) {
             return nested.join(".");
         }
         let simple = simple_of(&outer).to_owned();

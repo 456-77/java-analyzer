@@ -319,9 +319,10 @@ The response is `{ "uri": "file:///..." }`, or `null` if the class cannot be fou
   when several jars on the class path contain the same class.
 - A class file outside the workspace and the class path, given as a directory `archive`
   with an `entry` or as the `archive` itself, gets a stub like a library class without
-  sources. Only that file is read, so `binaryName` alone does not find it, and nested
-  classes in other files are left out.
-- Nested, local and anonymous classes map to the outermost source file. The request
+  sources. Only that file is read, so `binaryName` alone does not find it, nested
+  classes in other files are left out, and the file of a nested, local or anonymous class
+  (`Outer$Inner.class`, `Outer$1.class`) gets a stub of that class alone.
+- Otherwise nested, local and anonymous classes map to the outermost source file. The request
   accepts archive entry prefixes for multi-release jars (`META-INF/versions/N/`), jmods
   (`classes/`) and JDK images (the module name).
 - A `module-info.class` entry is a module descriptor, not a class: it is decompiled to a

@@ -566,6 +566,7 @@ fn nested_names(db: &dyn Db, class: ClassId, out: &mut Vec<String>) {
 
 /// 生成一份桩代码（顶层类及其全部嵌套类）：签名来自签名模型；`decompile` 为真时
 /// 方法体从字节码反编译，反编译不了的方法退回空方法体。
+/// `container` 里有 `binary_name` 却没有它的顶层类时，只渲染 `binary_name`。
 pub(crate) fn class_stub(
     db: &dyn Db,
     binary_name: &str,
@@ -573,16 +574,18 @@ pub(crate) fn class_stub(
     decompile: bool,
 ) -> Option<String> {
     let outermost = outermost_name(binary_name);
-    let class = container
-        .and_then(|c| {
-            hir::class_in_origin(db, outermost, hir::ClassOrigin::Binary { container: c })
-        })
+    let in_container = |name: &str| {
+        container
+            .and_then(|c| hir::class_in_origin(db, name, hir::ClassOrigin::Binary { container: c }))
+    };
+    let class = in_container(outermost)
         .or_else(|| {
             hir::Platform::all(db).find_map(|platform| {
                 hir::binary_class(db, platform, outermost)
                     .or_else(|| lookup_class(db, platform, outermost))
             })
-        })?;
+        })
+        .or_else(|| in_container(binary_name))?;
     // 找到类以后按它自己的平台渲染
     let platform = hir::Platform::of_class(db, class);
     let data = class_data(db, class)?;
@@ -594,7 +597,7 @@ pub(crate) fn class_stub(
     let mut body = String::new();
     let mut bodies = decompile.then(|| {
         let mut names = decompiler::NameTable::new(package);
-        names.set_top(outermost);
+        names.set_top(&data.binary_name, &data.name);
         for import in &imports {
             names.bind(&import.replace('.', "/"));
         }

@@ -2418,6 +2418,86 @@ fn decompiled_library_class_keeps_declaration_annotations() {
     client.shutdown();
 }
 
+/// 类路径之外单独一个嵌套类、局部类、匿名类的 class 文件各自成桩（#843）；类路径上外层类在
+/// 另一个 jar 里时，桩仍然是整个外层类。
+#[test]
+fn nested_class_file_alone_opens_as_its_own_stub() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/nested.jar\", \"../lib/outer.jar\"]\n";
+    let source = "package demo;\n\npublic class Outer {\n    public static class Inner {\n        Inner next;\n\n        Inner copy() {\n            return new Inner();\n        }\n    }\n\n    static Object local() {\n        class Local {\n            Object self() {\n                return new Local();\n            }\n        }\n        return new Local();\n    }\n\n    static Runnable anonymous() {\n        return new Runnable() {\n            public void run() {\n            }\n        };\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", "package app;\nclass Main {}\n"),
+        ("build/demo/Outer.java", source),
+        ("build/split/Outer.java", &source.replace("demo", "split")),
+    ]);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(javac)
+        .current_dir(project.path("build"))
+        .args(["-d", "classes", "demo/Outer.java", "split/Outer.java"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let class =
+        |name: &str| std::fs::read(project.path(&format!("build/classes/{name}.class"))).unwrap();
+    write_jar(
+        &project.path("lib/nested.jar"),
+        &[("split/Outer$Inner.class", class("split/Outer$Inner"))],
+    );
+    write_jar(
+        &project.path("lib/outer.jar"),
+        &[("split/Outer.class", class("split/Outer"))],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let mut stub = |params: Value| -> String {
+        let result = client.request_raw("java-analyzer/classFile", params);
+        let uri: Url = serde_json::from_value(result["uri"].clone())
+            .unwrap_or_else(|_| panic!("expected a uri: {result}"));
+        std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap()
+    };
+    for (name, expected) in [
+        (
+            "Outer$Inner",
+            ["public static class Inner {", "Inner next;", "new Inner()"],
+        ),
+        (
+            "Outer$1Local",
+            ["class Local {", "Local() {", "new Local()"],
+        ),
+        (
+            "Outer$1",
+            [
+                "class Outer$1 implements Runnable {",
+                "Outer$1() {",
+                "public void run() {",
+            ],
+        ),
+    ] {
+        let text = stub(json!({
+            "archive": project.path("build/classes"),
+            "entry": format!("demo/{name}.class"),
+        }));
+        for expected in expected {
+            assert!(text.contains(expected), "{name}: `{expected}`:\n{text}");
+        }
+        assert!(!text.contains("class Outer {"), "{name}:\n{text}");
+    }
+    let split = stub(json!({
+        "archive": project.path("lib/nested.jar"),
+        "entry": "split/Outer$Inner.class",
+    }));
+    assert!(split.contains("public class Outer {"), "{split}");
+    client.shutdown();
+}
+
 /// 没有源码的记录类写出组件列表、不声明组件字段；接口和类里的静态常量带上 `ConstantValue`
 /// 的初值。反编译出的桩代码能被 javac 编译。
 #[test]
@@ -3439,6 +3519,11 @@ fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
         class_bytes("com/example/Tool$Part"),
     )
     .unwrap();
+    std::fs::write(
+        outside.path("com/example/Tool$1.class"),
+        class_bytes_with_static_method("com/example/Tool$1", "run", "()Lcom/example/Tool;"),
+    )
+    .unwrap();
     let mut client = Client::start_with_options(
         &project.root,
         json!({}),
@@ -3454,6 +3539,10 @@ fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
     let wrong_name = request(json!({ "archive": outside.url(""), "entry": "Copy.class" }));
     let nested =
         request(json!({ "archive": outside.url(""), "entry": "com/example/Tool$Part.class" }));
+    let nested_as_file = request(json!({ "archive": outside.url("com/example/Tool$Part.class") }));
+    let anonymous =
+        request(json!({ "archive": outside.url(""), "entry": "com/example/Tool$1.class" }));
+    let nested_by_name = request(json!({ "binaryName": "com.example.Tool$Part" }));
     let odd_name = request(json!({ "archive": outside.url("Odd.class") }));
     let escaping = request(json!({
         "archive": outside.url("com/example"),
@@ -3475,8 +3564,15 @@ fn class_file_off_the_class_path_opens_the_same_stub_as_a_library_class() {
     assert!(wrong_name.is_null(), "{wrong_name}");
     assert!(escaping.is_null(), "{escaping}");
     assert!(odd_name.is_null(), "{odd_name}");
-    // 嵌套类在外层类的文件里，只给嵌套类的文件时生成不了
-    assert!(nested.is_null(), "{nested}");
+    // 只读这一个文件：嵌套类单独成桩，旁边的外层类不读
+    let part = text_of(&nested);
+    assert!(part.contains("package com.example;"), "{part}");
+    assert!(part.contains("public class Tool$Part {"), "{part}");
+    assert_eq!(text_of(&nested_as_file), part);
+    // 匿名类没有名字，用 class 文件的名字
+    let anonymous = text_of(&anonymous);
+    assert!(anonymous.contains("public class Tool$1 {"), "{anonymous}");
+    assert!(nested_by_name.is_null(), "{nested_by_name}");
 }
 
 /// 带一个 `public static` 方法的最小 class 文件（`descriptor` 如 `"()I"`、`"()J"`）。

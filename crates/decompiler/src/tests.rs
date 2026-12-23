@@ -920,3 +920,20 @@ fn decompiles_module_info() {
         "{text}"
     );
 }
+
+/// 单独渲染的嵌套类按自己声明的名字引用自己和自己的成员类。
+#[test]
+fn nested_class_as_the_top_of_a_file_uses_its_declared_name() {
+    let env = MapEnv {
+        classes: ["p/Outer$Inner", "p/Outer$Inner$Deep", "q/Inner"]
+            .map(|name| (name.to_owned(), Vec::new()))
+            .into(),
+    };
+    let mut names = crate::NameTable::new("p");
+    names.set_top("p/Outer$Inner", "Inner");
+    assert_eq!(names.class_name("p/Outer$Inner", &env), "Inner");
+    assert_eq!(names.class_name("p/Outer$Inner$Deep", &env), "Deep");
+    // 别处的同名类写全名，不 import
+    assert_eq!(names.class_name("q/Inner", &env), "q.Inner");
+    assert_eq!(names.imports().count(), 0);
+}

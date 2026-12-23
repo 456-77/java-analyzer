@@ -355,7 +355,8 @@ pub fn decompile_class_with_lines(
     }
     let package = classfile::package_of(&d.class.name).to_owned();
     let mut names = NameTable::new(&package);
-    names.set_top(outermost(&d.class.name));
+    let top = outermost(&d.class.name);
+    names.set_top(top, classfile::simple_name(top));
     for ic in &d.class.inner_classes {
         if let Some(n) = &ic.inner_name {
             if ic.outer.is_some() {
