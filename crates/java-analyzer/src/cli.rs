@@ -331,7 +331,17 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
             }
         })
         .collect();
+    let loaded: Vec<PathBuf> = resources
+        .iter()
+        .map(|file| Path::new(file.dir.as_str()).join(file.name.as_str()))
+        .collect();
     change.resources = Some(Arc::new(resources));
+    change.lombok_configs = Some(Arc::new(
+        vfs::load_lombok_configs(&graph.all_source_roots(), &loaded)
+            .into_iter()
+            .map(Arc::from)
+            .collect(),
+    ));
     let mut file_ids = Vec::with_capacity(files.len());
     let mut file_kinds = Vec::with_capacity(files.len());
     // 编辑后延迟的抽样要原样写回文件，记下每个文件的名字和角色

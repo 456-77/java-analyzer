@@ -78,6 +78,8 @@ pub struct ProjectLoad {
     pub files: Vec<LoadedFile>,
     /// Spring 配置文件
     pub configs: Vec<LoadedFile>,
+    /// 见 [`vfs::load_lombok_configs`]
+    pub lombok_configs: Vec<String>,
 }
 
 /// 发到工作线程上的只读视图。
@@ -1582,11 +1584,15 @@ impl GlobalState {
                     &module_roots,
                     &project.graph.all_source_roots(),
                 ));
+                let loaded: Vec<PathBuf> = configs.iter().map(|file| file.path.clone()).collect();
+                let lombok_configs =
+                    vfs::load_lombok_configs(&project.graph.all_source_roots(), &loaded);
                 let _ = tx.send(Task::ProjectLoaded(Box::new(ProjectLoad {
                     project,
                     class_path,
                     files,
                     configs,
+                    lombok_configs,
                 })));
             });
         if let Err(err) = spawned {
@@ -1760,6 +1766,7 @@ impl GlobalState {
             class_path,
             files,
             configs,
+            lombok_configs,
         } = load;
         for message in &project.messages {
             self.show_message(lsp_types::MessageType::WARNING, message.clone());
@@ -1827,6 +1834,9 @@ impl GlobalState {
             class_paths: Some(self.class_path.clone()),
             // 模块编号可能变了：资源文件总是整体重建
             resources: Some(self.all_resources()),
+            lombok_configs: Some(Arc::new(
+                lombok_configs.into_iter().map(Arc::from).collect(),
+            )),
         };
         self.host.apply_change(change);
         self.end_progress(LOAD_TOKEN, None);
@@ -1996,6 +2006,7 @@ impl GlobalState {
                         opened,
                         kinds,
                         resources,
+                        lombok_configs: None,
                         project: Some(self.project.clone()),
                         class_paths: Some(self.class_path.clone()),
                     });

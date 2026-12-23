@@ -4,7 +4,12 @@
 //! Lombok、框架注解）要靠这一项来覆盖。工程能不能编译以它自己的构建为准，
 //! 所以要先用构建工具编译一遍（顺带把依赖下载到本地仓库），再运行这项检查。
 
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use base_db::SourceRootKind;
 use ide::{AnalysisHost, Change, DiagnosticsConfig, FileChange, FileId, FileKind, Severity};
@@ -77,28 +82,39 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
     }
     // 和 `java-analyzer analysis-stats` 一样读按目录生效的 `lombok.config`；编号接在 Java 文件后面
     let module_roots: Vec<_> = graph.modules.iter().map(|m| m.root.clone()).collect();
-    let resources = vfs::load_dir_configs(&module_roots, &graph.all_source_roots())
-        .into_iter()
-        .enumerate()
-        .map(|(idx, file)| base_db::ResourceFile {
-            file_id: FileId((files.len() + idx) as u32),
-            name: file
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into())
-                .unwrap_or_default(),
-            dir: base_db::file_dir(&file.path.to_string_lossy()),
-            module: graph
-                .modules
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| file.path.starts_with(&m.root))
-                .max_by_key(|(_, m)| m.root.components().count())
-                .map(|(i, _)| base_db::ModuleId(i as u32)),
-            text: Arc::from(file.text),
-        })
+    let resources: Vec<base_db::ResourceFile> =
+        vfs::load_dir_configs(&module_roots, &graph.all_source_roots())
+            .into_iter()
+            .enumerate()
+            .map(|(idx, file)| base_db::ResourceFile {
+                file_id: FileId((files.len() + idx) as u32),
+                name: file
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into())
+                    .unwrap_or_default(),
+                dir: base_db::file_dir(&file.path.to_string_lossy()),
+                module: graph
+                    .modules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| file.path.starts_with(&m.root))
+                    .max_by_key(|(_, m)| m.root.components().count())
+                    .map(|(i, _)| base_db::ModuleId(i as u32)),
+                text: Arc::from(file.text),
+            })
+            .collect();
+    let loaded: Vec<PathBuf> = resources
+        .iter()
+        .map(|file| Path::new(file.dir.as_str()).join(file.name.as_str()))
         .collect();
     change.resources = Some(Arc::new(resources));
+    change.lombok_configs = Some(Arc::new(
+        vfs::load_lombok_configs(&graph.all_source_roots(), &loaded)
+            .into_iter()
+            .map(Arc::from)
+            .collect(),
+    ));
     let mut host = AnalysisHost::new();
     host.apply_change(change);
     let analysis = host.analysis();
@@ -193,5 +209,45 @@ mod tests {
         let clean = super::run(&dir, 0, true).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(clean);
+    }
+
+    /// 源码根和模块根之间的 `lombok.config` 只让构造器变得不确定，不改变别的成员（setter 仍返回 void）。
+    #[test]
+    fn lombok_config_above_the_source_root() {
+        let dir = std::env::temp_dir().join(format!("ja-eval-lombok-above-{}", std::process::id()));
+        let run = |config: &str, body: &str| {
+            let _ = std::fs::remove_dir_all(&dir);
+            for (path, text) in [
+                ("src/main/lombok.config", config),
+                (
+                    "src/main/java/lombok/Data.java",
+                    "package lombok;\npublic @interface Data {}\n",
+                ),
+                (
+                    "src/main/java/demo/Model.java",
+                    "package demo;\n@lombok.Data\nclass Model { int x; }\n",
+                ),
+                (
+                    "src/main/java/demo/Use.java",
+                    &format!("package demo;\nclass Use {{ void f(Model m) {{ {body} }} }}\n"),
+                ),
+            ] {
+                let path = dir.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            super::run(&dir, 0, true).unwrap()
+        };
+        let (chain, make_final) = (
+            "lombok.accessors.chain = true\n",
+            "lombok.fieldDefaults.defaultFinal = true\n",
+        );
+        let results = [
+            run(chain, "m.setX(1).setX(2);"),
+            run(chain, "new Model(1);"),
+            run(make_final, "new Model(1);"),
+        ];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(results, [false, false, true]);
     }
 }

@@ -3,9 +3,9 @@
 use base_db::Db;
 use hir_def::{
     all_supers, class_data, class_header, class_source_file, direct_supers, lookup_class,
-    lower_type, member_type, package_exists, permitted_subclasses, resolve_qualified_class_from,
-    resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name,
-    PrimitiveType, TypeNs, TypeParamId,
+    lower_type, member_type, nested_class, package_exists, permitted_subclasses,
+    resolve_qualified_class_from, resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId,
+    Modifiers, Name, PrimitiveType, TypeNs, TypeParamId, Visibility,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -14,8 +14,8 @@ use syntax::{
 };
 
 use super::{
-    has_explicit_type_args, CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution,
-    ResultTy,
+    has_explicit_type_args, CallInfo, InferCtx, InferDiagnostic, InferDiagnosticKind, LocalKind,
+    Resolution, ResultTy,
 };
 use crate::{
     lower::{class_supertypes, method_sig, non_interface_components, this_ty, type_param_bounds},
@@ -1085,6 +1085,94 @@ fn binary_inner_instance_class(db: &dyn base_db::Db, class: ClassId) -> bool {
 }
 
 impl InferCtx<'_> {
+    /// 参数列表属于 `new X(..)`（没有类体和限定词），X 的构造器里 Lombok 生成的那些是确定的。
+    fn is_known_lombok_construction(&self, method: MethodId, args: &ast::ArgList) -> bool {
+        class_data(self.db, method.class)
+            .is_some_and(|class| class.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS))
+            && args
+                .syntax()
+                .parent()
+                .and_then(ast::NewExpr::cast)
+                .is_some_and(|new| {
+                    new.body().is_none()
+                        && new.qualifier().is_none()
+                        && self.names_class_for_certain(&new, method.class)
+                })
+    }
+
+    /// `new` 里写的类型名确实是 `class`。类型名的查找在几种情形下会选错同名的类：局部类、没有登记成类的
+    /// 匿名类的成员、继承来的包私有成员类型，以及名字没建模对的 Lombok 构建器。
+    fn names_class_for_certain(&self, new: &ast::NewExpr, class: ClassId) -> bool {
+        let db = self.db;
+        let Some(ast::Type::ClassType(ty)) = new.ty() else {
+            return false;
+        };
+        let segments = ty.segments();
+        let Some((name, rest)) = segments.split_first() else {
+            return false;
+        };
+        let is_named = |class, name: &str| class_header(db, class).is_some_and(|d| d.name == name);
+        // 第一段写的那个类
+        let mut target = class;
+        for segment in rest.iter().rev() {
+            if !is_named(target, segment) {
+                return false;
+            }
+            match self.outer_class(target) {
+                Some(outer) => target = outer,
+                // 前面的是包名
+                None => return true,
+            }
+        }
+        if !is_named(target, name) || self.frames.iter().any(|frame| frame.anonymous) {
+            return false;
+        }
+        if self.local_type_names.contains_key(name) {
+            return false;
+        }
+
+        let frames = self.frames.iter().rev().map(|frame| match &frame.this_ty {
+            Ty::Class(class, _) => Some(*class),
+            _ => None,
+        });
+        let outers = std::iter::successors(self.outer_class(self.class), |class| {
+            self.outer_class(*class)
+        });
+        for scope in frames.chain(outers.map(Some)) {
+            let Some(scope) = scope else {
+                return false;
+            };
+            if nested_class(db, scope, name) == Some(target) {
+                return true;
+            }
+            let has_builder = |class| {
+                class_header(db, class).is_some_and(|d| d.flags.contains(Modifiers::LOMBOK_BUILDER))
+            };
+            if !self.hierarchy_is_resolved(scope)
+                || has_builder(scope)
+                || all_supers(db, scope).iter().copied().any(has_builder)
+            {
+                return false;
+            }
+            if let Some(found) = member_type(db, scope, name) {
+                return found == target
+                    && class_header(db, found).is_some_and(|d| {
+                        matches!(
+                            d.flags.visibility(),
+                            Visibility::Public | Visibility::Protected
+                        )
+                    });
+            }
+        }
+        // 单个导入解析不了时，查找会退到同一个包里的类
+        let path = target.binary_name(db).replace(['/', '$'], ".");
+        self.file_scope
+            .imports()
+            .iter()
+            .filter(|i| !i.is_on_demand && i.segments.last() == Some(name))
+            .all(|i| i.segments.join(".") == path)
+    }
+
     /// 未限定的 `new Inner<>(..)`：从当前的 `this` 链上找继承到 `Inner` 的那一层类，
     /// 外层实参就是把它看成声明 `Inner` 的类得到的（`Sub extends Base<String>` 上是 `[String]`）。
     /// `Inner` 就在外层类自己里面时返回 `None`，保持原来的类型变量。
@@ -3820,14 +3908,19 @@ impl InferCtx<'_> {
         if let Some(name) = report_argument_mismatch {
             if let Some(call) = &resolved {
                 // Lombok 生成的方法（以及合成类里的方法）签名可能不完整：选中的是它们时不报，
-                // 除非是字段访问器并且参数个数怎么都对不上。
+                // 除非是字段访问器或者构造器确定的类的 `new`，并且参数个数怎么都对不上。
                 // 隐式的无参构造器也是 SYNTHETIC，但不算 Lombok 的。
                 let lombok_generated = method_flags(self, call.method)
                     .contains(Modifiers::SYNTHETIC)
                     && class_may_have_lombok_members(self.db, call.method.class);
-                let may_be_incomplete = lombok_generated
-                    && !(is_lombok_field_accessor(db, call.method)
-                        && arity_never_matches(db, &candidates, args.len()));
+                let never_matches = lombok_generated
+                    && !call.applicable
+                    && arity_never_matches(db, &candidates, args.len());
+                let accessor = never_matches && is_lombok_field_accessor(db, call.method);
+                let construction = never_matches
+                    && !accessor
+                    && self.is_known_lombok_construction(call.method, arg_list);
+                let may_be_incomplete = lombok_generated && !accessor && !construction;
                 if !call.applicable
                     && !may_be_incomplete
                     && !lambda_reported
@@ -3849,13 +3942,22 @@ impl InferCtx<'_> {
                             }
                         })
                         .collect();
-                    self.diagnostic(
-                        key.unwrap_or_else(|| arg_list.syntax().text_range()),
-                        InferDiagnosticKind::ArgumentMismatch {
-                            name,
-                            args: shown.join(", "),
-                        },
-                    );
+                    let range = key.unwrap_or_else(|| arg_list.syntax().text_range());
+                    let kind = InferDiagnosticKind::ArgumentMismatch {
+                        name,
+                        args: shown.join(", "),
+                    };
+                    if !construction {
+                        self.diagnostic(range, kind);
+                    } else if self
+                        .lombok_count_mismatches
+                        .iter()
+                        .all(|d| d.range != range)
+                    {
+                        // 实参会按目标类型重新推断
+                        self.lombok_count_mismatches
+                            .push(InferDiagnostic { range, kind });
+                    }
                 }
             }
         }

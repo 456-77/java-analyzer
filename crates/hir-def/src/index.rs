@@ -93,11 +93,24 @@ fn lombok_config_tracked(
     {
         chain.truncate(stop + 1);
     }
-    let mut config = crate::lombok::LombokConfig::default();
+    let mut config = crate::lombok::LombokConfig {
+        unknown_constructors: !lombok_configs_are_harmless(db, workspace(db)),
+        ..Default::default()
+    };
     for (_, text) in chain.iter().rev() {
         config.apply_file(text);
     }
     config
+}
+
+/// 找得到的 `lombok.config` 都不影响构造器。不按目录分：只用来决定报不报，保守一些就够了。
+#[salsa::tracked]
+fn lombok_configs_are_harmless(db: &dyn Db, ws: base_db::Workspace) -> bool {
+    lombok_config_files(db, ws)
+        .iter()
+        .map(|(_, text)| text)
+        .chain(ws.lombok_configs(db).iter())
+        .all(|text| crate::lombok_constructors::config_is_harmless(text))
 }
 
 /// 文件的签名级摘要。方法体内的编辑不会改变返回值，salsa 因此不会让下游失效。

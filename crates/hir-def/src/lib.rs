@@ -10,6 +10,7 @@ mod index;
 mod library_decls;
 mod library_source;
 mod lombok;
+mod lombok_constructors;
 mod lombok_expand;
 mod lower;
 mod modules;

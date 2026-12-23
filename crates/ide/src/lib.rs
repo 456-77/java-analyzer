@@ -212,6 +212,8 @@ pub struct Change {
     pub class_paths: Option<Arc<base_db::ClassPaths>>,
     /// 资源文件的全集（`None` 表示不变）
     pub resources: Option<Arc<Vec<base_db::ResourceFile>>>,
+    /// 见 [`base_db::Workspace`] 的同名输入（`None` 表示不变）
+    pub lombok_configs: Option<Arc<Vec<Arc<str>>>>,
     /// 刚在编辑器里打开的文件。文本没有变也按"接下来要在这里编辑"处理：大工程里导入时用的
     /// 中等耐久度现在就降为低（见 [`AnalysisHost::apply_change`]），降耐久度引起的那次重算
     /// 由打开之后的第一批请求承担，而不是用户的第一次按键。已经是低耐久度的文件不受影响。
@@ -225,6 +227,7 @@ impl Change {
             && self.project.is_none()
             && self.class_paths.is_none()
             && self.resources.is_none()
+            && self.lombok_configs.is_none()
             && self.opened.is_empty()
     }
 }
@@ -448,6 +451,13 @@ impl AnalysisHost {
                 ws.set_resources(&mut self.db)
                     .with_durability(salsa::Durability::MEDIUM)
                     .to(resources);
+            }
+        }
+        if let Some(configs) = change.lombok_configs {
+            if *ws.lombok_configs(&self.db) != configs {
+                ws.set_lombok_configs(&mut self.db)
+                    .with_durability(salsa::Durability::MEDIUM)
+                    .to(configs);
             }
         }
     }

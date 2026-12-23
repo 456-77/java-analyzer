@@ -473,6 +473,37 @@ fn lombok_config_applies_per_directory() {
     );
 }
 
+/// 工程外面的 `lombok.config` 只决定构造器是否确定，不改变生成的成员。
+#[test]
+fn outer_lombok_configs_only_affect_known_constructors() {
+    let mut fx = fixture("//- /a/A.java\npackage a; @lombok.Data class A { String name; }\n");
+    let a = source(&fx, "/a/A.java");
+    let class = |db: &RootDatabase| {
+        let mut class = (*hir::item_tree(db, a).classes[0]).clone();
+        let known = class
+            .flags
+            .contains(hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+        class
+            .flags
+            .remove(hir::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+        (class, known)
+    };
+    let (before, known) = class(&fx.db);
+    assert!(known);
+    for (text, expected) in [
+        ("lombok.accessors.fluent = true", true),
+        ("lombok.fieldDefaults.defaultFinal = true", false),
+        ("", true),
+    ] {
+        base_db::workspace(&fx.db)
+            .set_lombok_configs(&mut fx.db)
+            .to(Arc::new(vec![Arc::from(text)]));
+        let (after, known) = class(&fx.db);
+        assert_eq!(known, expected, "{text}");
+        assert_eq!(after, before, "{text}");
+    }
+}
+
 /// 同一个二进制名在两个文件里都有声明：符号索引按文件建立（不读全局的类索引），检索到的
 /// 类和成员仍然指向各自文件里的那一份。
 #[test]

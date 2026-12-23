@@ -14736,7 +14736,7 @@ public @interface Delegate {}
         );
         assert_eq!(
             diags,
-            ["setId", "getId", "withId"]
+            ["setId", "getId", "withId", "User"]
                 .map(|name| (DiagnosticCode::ArgumentMismatch, name.to_owned())),
             "{diags:?}"
         );
@@ -14818,6 +14818,258 @@ public @interface Data {}
             ],
             "{diags:?}"
         );
+    }
+
+    /// Lombok 生成的构造器：普通的 `new` 参数个数怎么都对不上才报，类型不对不报。
+    #[test]
+    fn lombok_constructor_with_wrong_argument_count() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+class Main {
+    void run(Outer outer) {
+        new Mutable();
+        new Mutable("a");
+        new Required("a", 1);
+        new Required("a");
+        new Required(1, "a");
+        new Everything();
+        new Everything("a");
+        new Everything("a", 1);
+        new Qualified("a", 1);
+        new Validated();
+        new Validated("a");
+        new Built("a", 1);
+        new Built("a");
+        // 只报普通的 new
+        new Mutable("a") {};
+        Factory.of();
+        outer.new Inner();
+    }
+    static class Child extends Required {
+        Child() { super("a"); }
+    }
+}
+//- /app/Mutable.java
+package app;
+import lombok.*;
+@Data class Mutable { private String a; private int b; }
+//- /app/Required.java
+package app;
+import lombok.*;
+@RequiredArgsConstructor class Required {
+    private final String a;
+    @NonNull private Integer b;
+    private int c;
+    private final int done = 1;
+}
+//- /app/Everything.java
+package app;
+import lombok.*;
+@NoArgsConstructor(force = true) @AllArgsConstructor(access = AccessLevel.PACKAGE) class Everything {
+    @Getter(AccessLevel.NONE) private String a;
+    private int b;
+}
+//- /app/Qualified.java
+package app;
+@lombok.Value class Qualified { String a; int b, c; }
+//- /app/Factory.java
+package app;
+import lombok.*;
+@Data(staticConstructor = "of") class Factory { private final String a; }
+//- /app/Built.java
+package app;
+import lombok.*;
+@Value @Builder(toBuilder = true, builderMethodName = "make", access = AccessLevel.PACKAGE) class Built {
+    String a;
+    int b;
+    int done = 1;
+}
+//- /app/Outer.java
+package app;
+import lombok.*;
+class Outer { @RequiredArgsConstructor class Inner { final String a; } }
+//- /app/Validated.java
+package app;
+import jakarta.validation.constraints.NotNull;
+import lombok.Data;
+@Data class Validated { @NotNull private String a; }
+"#,
+        );
+        let calls: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "Mutable",
+                "Required",
+                "Everything",
+                "Qualified",
+                "Validated",
+                "Built"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 有一处不认得就不报。
+    #[test]
+    fn lombok_constructor_count_is_silent_when_uncertain() {
+        for class in [
+            // 非空注解的清单随版本变化，名字也可能来自别处
+            r#"import lombok.*; @Data class A { @org.jetbrains.annotations.NotNull String s; }"#,
+            r#"import lombok.*; import jakarta.annotation.Nonnull; @Data class A { @Nonnull String s; }"#,
+            r#"import lombok.*; import jakarta.annotation.*; @Data class A { @Nonnull String s; }"#,
+            r#"import lombok.*; import static app.Tags.NonNull; @Data class A { @NonNull String s; }"#,
+            r#"import lombok.Data; import other.NonNull; @Data class A { @NonNull String s; }"#,
+            r#"import lombok.*; @Data class A { @NonNull String s; @interface NonNull {} }"#,
+            r#"import lombok.*; @Data class A { java.lang.@NonNull String s; }"#,
+            // 构建器
+            r#"import lombok.*; @Builder @RequiredArgsConstructor class A { @Builder.Default final String s = ""; }"#,
+            r#"import lombok.*; import lombok.experimental.*; @Data @SuperBuilder class A { String s; }"#,
+            r#"import lombok.*; @Data class A { String s; @Builder static A of(String s) { return null; } }"#,
+            r#"import lombok.*; @Data class A { String s; @Builder A(String s, int a) {} }"#,
+            r#"import lombok.*; import lombok.experimental.*; @Builder(builderClassName = "B", builderMethodName = "b") @SuperBuilder class A { String s; }"#,
+            r#"import lombok.*; @Builder(builderMethodName = "a" + "b") class A { String s; }"#,
+            r#"import lombok.*; @Builder(builderClassName = "*B") class A { String s; }"#,
+            // 合成时把 `$` 当作分隔符
+            r#"import lombok.*; @interface My$AllArgsConstructor {} @Data @My$AllArgsConstructor class A { String s; }"#,
+            r#"import lombok.*; @interface My$NonFinal {} @Value class A { @My$NonFinal String s = ""; }"#,
+            r#"import lombok.*; import other.X; @X.Builder @Data class A { String s; }"#,
+            // 别的影响字段或构造器的注解
+            r#"import lombok.*; import lombok.experimental.*; @FieldDefaults(makeFinal = true) @RequiredArgsConstructor class A { String s; }"#,
+            r#"import lombok.*; import lombok.experimental.*; @Value class A { @NonFinal String s = ""; }"#,
+            r#"import lombok.*; import lombok.experimental.*; @UtilityClass @AllArgsConstructor class A { String s; }"#,
+            r#"import lombok.*; import lombok.experimental.*; @Data class A { String s; @Tolerate A(int a) {} }"#,
+            r#"import lombok.*; @Data(staticConstructor = "of") @Value class A { String s; }"#,
+            // 别的库里同名的注解
+            r#"import lombok.*; import other.AllArgsConstructor; @Getter @AllArgsConstructor class A { String s; }"#,
+            r#"import lombok.Getter; @Getter @AllArgsConstructor class A { String s; }"#,
+            r#"import lombok.Data; import org.springframework.beans.factory.annotation.Value; @Data class A { @Value("x") String s; }"#,
+            // 正在输入的字段
+            "import lombok.*; @AllArgsConstructor class A { String s; String t; int }",
+            "import lombok.*; @AllArgsConstructor class A { String s; String t; int; }",
+            "import lombok.*; @AllArgsConstructor class A { String s; String t, ; }",
+            "import lombok.*; @Data class A { final String s; final String t; private final }",
+            // 参数不是直接写的简单值
+            r#"import lombok.*; import static lombok.AccessLevel.NONE; @AllArgsConstructor(access = NONE) class A { String s; }"#,
+            "import lombok.*; @AllArgsConstructor(access = AccessLevel.N\\u004fNE) class A { String s; }",
+            r#"import lombok.*; @AllArgsConstructor(staticName = "o" + "f") class A { String s; }"#,
+            // 标识符里可以忽略的字符，解析器不认识
+            "import lombok.*; @Data class A { @Non\\u200cNull String s; }",
+        ] {
+            let text = format!(
+                r#"
+//- /app/A.java
+package app; {class}
+//- /app/Main.java
+package app;
+class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
+"#
+            );
+            let mismatches = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                .count();
+            assert_eq!(mismatches, 0, "{class}");
+        }
+    }
+
+    /// 只多报这一条：外层泛型调用的推断不受影响。
+    #[test]
+    fn lombok_constructor_count_does_not_affect_inference() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+import java.util.*;
+import java.util.function.Function;
+class Main {
+    interface Batch<T, A, R> {}
+    interface SetOf<T> { <R, A> R apply(Batch<? super T, A, R> b); }
+    static <T, K> Batch<T, ?, Map<K, List<T>>> batch(Function<? super T, ? extends K> f, D d) { return null; }
+    Map<String, List<Integer>> run(SetOf<Integer> s) {
+        return s.apply(batch(Object::toString, new D()));
+    }
+}
+//- /app/D.java
+package app;
+@lombok.Value class D { int n; }
+"#,
+        );
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].0, DiagnosticCode::ArgumentMismatch);
+    }
+
+    /// 类型名可能指的是另一个同名的类时不报；确定是哪个类时照常报。
+    #[test]
+    fn lombok_constructor_count_needs_a_certain_class() {
+        for (main, expected) in [
+            ("class Main { Object o = new A(); }", 1),
+            ("class Main { Object o = new app.A(); }", 1),
+            ("import lib.Item; class Main { Object o = new Item(); }", 1),
+            ("class Main { Object o = new lib.Base.Shared(); }", 1),
+            ("class Main { @lombok.Value static class A { int n; } Object o = new A(); }", 1),
+            ("class Main extends lib.Base { Object o = new Shared(); }", 1),
+            ("class Main { void f() { class B {} new A(); new Object() { Object o = new A(); }; } }", 2),
+            // 局部类
+            ("class Main { void f() { class A {} new A(); } }", 0),
+            ("class Main extends Outer { void f() { class X {} new Object() { Object o = new X(); }; } }", 0),
+            ("class Main { void f() { class X {} class C extends Outer { Object o = new X(); } } }", 0),
+            // 没有登记成类的匿名类
+            ("class Main { Object o = new Box<>() { class A {} Object p = new A(); }; }", 0),
+            // 继承来的包私有成员类型，中间隔着别的包
+            ("class Main extends lib.Mid { Object o = new Item(); }", 0),
+            // 构建器的类名没建模
+            ("import lombok.*; @Builder(builderClassName = \"A\" + \"\") class Main { int n; static Object o = new A(); }", 0),
+            ("class Main extends Job { Object o = new IntBuilder(); }", 0),
+            // 解析不了的导入
+            ("import app.Job.A; class Main { Object o = new A(); }", 0),
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+{main}
+//- /app/A.java
+package app;
+@lombok.Value class A {{ int n; }}
+//- /app/IntBuilder.java
+package app;
+@lombok.Value class IntBuilder {{ int n; }}
+//- /app/Item.java
+package app;
+class Item {{}}
+//- /app/Box.java
+package app;
+class Box<T> {{}}
+//- /app/Job.java
+package app;
+class Job {{ @lombok.Builder static int make(int a) {{ return a; }} }}
+//- /app/Outer.java
+package app;
+class Outer {{ @lombok.Value static class X {{ int n; }} @lombok.Value static class Item {{ int n; }} }}
+//- /lib/Mid.java
+package lib;
+public class Mid extends app.Outer {{}}
+//- /lib/Base.java
+package lib;
+public class Base {{ @lombok.Value public static class Shared {{ int n; }} }}
+//- /lib/Item.java
+package lib;
+@lombok.Value public class Item {{ int n; }}
+"#
+            );
+            let mismatches = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                .count();
+            assert_eq!(mismatches, expected, "{main}");
+        }
     }
 
     /// `@ExtensionMethod` 给任意接收者类型加方法：带它的类（以及嵌套在里面的类）里不报找不到成员。

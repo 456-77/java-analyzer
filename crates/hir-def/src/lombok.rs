@@ -81,7 +81,7 @@ fn has_qualified(annotations: &[SmolStr], name: &str) -> bool {
 }
 
 /// 会解读参数的 Lombok 注解（简单名）。
-const WITH_OPTIONS: &[&str] = &[
+pub(crate) const WITH_OPTIONS: &[&str] = &[
     "Getter",
     "Setter",
     "With",
@@ -439,6 +439,8 @@ pub struct LombokConfig {
     pub log_field_name: Option<String>,
     /// `lombok.log.custom.declaration`（`@CustomLog` 的日志器）：`[日志器类型 ]工厂类型.方法(参数)`
     pub log_custom_declaration: Option<String>,
+    /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
+    pub unknown_constructors: bool,
 }
 
 impl LombokConfig {
@@ -507,7 +509,7 @@ impl LombokConfig {
 
 /// 把配置键转成小写再比较，和 Lombok 查键用的 `String.CASE_INSENSITIVE_ORDER` 一致：键都是 ASCII，
 /// 按 Java 的单字符大小写映射能等于 ASCII 字母的非 ASCII 字符只有这四个。
-fn config_key(key: &str) -> String {
+pub(crate) fn config_key(key: &str) -> String {
     key.trim()
         .chars()
         .map(|c| match c {

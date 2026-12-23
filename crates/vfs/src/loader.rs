@@ -338,6 +338,71 @@ pub fn load_dir_configs(module_roots: &[PathBuf], source_roots: &[PathBuf]) -> V
         .collect()
 }
 
+/// Lombok 编译 `source_roots` 里的文件时可能读到的所有 `lombok.config` 的文本。比 [`load_dir_configs`]
+/// 找得全：一直找到文件系统的根，也认符号链接；路径里有链接时，写出来的和实际的上级目录都算。
+/// 目录和文件都按规范路径只读一次。读不了的记成一行认不出来的内容。
+/// `loaded` 是已经作为资源文件读入的，不再读：它们改了会更新，这里的不会。
+pub fn load_lombok_configs(source_roots: &[PathBuf], loaded: &[PathBuf]) -> Vec<String> {
+    /// 登记 `dir` 和它的各级上级目录；登记过的目录，上级也都登记过。
+    fn add(dir: &Path, dirs: &mut HashSet<PathBuf>) {
+        for dir in dir.ancestors() {
+            if !dirs.insert(dir.to_owned()) {
+                break;
+            }
+        }
+    }
+    fn visit(
+        dir: &Path,
+        owned: &[PathBuf],
+        visited: &mut HashSet<PathBuf>,
+        dirs: &mut HashSet<PathBuf>,
+    ) {
+        let Ok(real) = std::fs::canonicalize(dir) else {
+            return;
+        };
+        add(&real, dirs);
+        if !visited.insert(real) {
+            return;
+        }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if entry.file_name().to_string_lossy().starts_with('.')
+                || !walk_into(&path, file_type, owned)
+            {
+                continue;
+            }
+            visit(&path, owned, visited, dirs);
+        }
+    }
+    let owned = canonical_roots(source_roots);
+    let (mut visited, mut dirs) = (HashSet::new(), HashSet::new());
+    for root in source_roots {
+        visit(root, &owned, &mut visited, &mut dirs);
+        for dir in root.ancestors() {
+            if let Ok(real) = std::fs::canonicalize(dir) {
+                add(&real, &mut dirs);
+            }
+        }
+    }
+    let mut paths: Vec<PathBuf> = dirs
+        .into_iter()
+        .map(|dir| dir.join("lombok.config"))
+        .filter(|path| path.is_file())
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+        .collect();
+    let loaded = canonical_roots(loaded);
+    paths.retain(|path| !loaded.contains(path));
+    paths.sort();
+    paths.dedup();
+    paths
+        .iter()
+        .map(|path| read_file_lossy(path).unwrap_or_else(|| "?".to_owned()))
+        .collect()
+}
+
 /// 目录下（递归，跳过隐藏目录）所有叫 `name` 的文件。跟 [`collect`] 一样跟随目录
 /// 符号链接，按规范路径避免环和重复；链接本身就是文件的（符号链接的 `lombok.config`）不跟。
 fn collect_named(
@@ -389,6 +454,54 @@ fn upward_paths(module_roots: &[PathBuf], name: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lombok_configs_are_found_where_lombok_looks() {
+        let dir = TempDir::new("lombok-configs");
+        let module = dir.0.join("repo/a/b/c/d/e/f/g/h/i");
+        let source = module.join("src/main/java");
+        std::fs::create_dir_all(source.join("p")).unwrap();
+        std::fs::create_dir_all(dir.0.join("repo/.git")).unwrap();
+        std::fs::write(dir.0.join("lombok.config"), "far").unwrap();
+        std::fs::write(module.join("src/main/lombok.config"), "between").unwrap();
+        let (modules, sources) = (std::slice::from_ref(&module), std::slice::from_ref(&source));
+        let load = |loaded: &[PathBuf]| -> Vec<String> {
+            load_lombok_configs(sources, loaded)
+                .into_iter()
+                .filter(|text| ["far", "between", "linked", "beside"].contains(&text.as_str()))
+                .collect()
+        };
+        assert_eq!(load(&[]), ["far", "between"]);
+        // 作为资源文件读入的不重复读：它改了以后这里的文本就过时了
+        std::fs::write(source.join("p/lombok.config"), "beside").unwrap();
+        let loaded: Vec<PathBuf> = load_dir_configs(modules, sources)
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert_eq!(load(&loaded), ["far", "between"]);
+        std::fs::remove_file(source.join("p/lombok.config")).unwrap();
+        // 作为资源文件读入的不变：它们会影响 getter 等成员
+        assert!(load_dir_configs(modules, sources)
+            .iter()
+            .all(|file| !file.path.starts_with(&dir.0)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            std::fs::write(dir.0.join("shared"), "linked").unwrap();
+            symlink(dir.0.join("shared"), source.join("p/lombok.config")).unwrap();
+            std::fs::create_dir_all(dir.0.join("other/q")).unwrap();
+            std::fs::write(dir.0.join("other/lombok.config"), "beside").unwrap();
+            symlink(dir.0.join("other/q"), source.join("q")).unwrap();
+            // 环
+            symlink(&module, source.join("loop")).unwrap();
+            // 指向同一棵树的不同层：每个文件只读一次
+            symlink(dir.0.join("other"), source.join("r")).unwrap();
+            symlink(dir.0.join("shared"), dir.0.join("other/q/lombok.config")).unwrap();
+            let mut found = load(&[]);
+            found.sort();
+            assert_eq!(found, ["beside", "between", "far", "linked"]);
+        }
+    }
 
     struct TempDir(PathBuf);
 

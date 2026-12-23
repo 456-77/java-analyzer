@@ -843,6 +843,8 @@ pub(crate) struct InferCtx<'a> {
     pub(crate) standalone_new: bool,
     /// 当前嵌套在几层"带 lambda 的实参按目标类型重新推断"里
     pub(crate) retarget_depth: u32,
+    /// Lombok 构造器的实参个数不对。单独放，体推断完才并进结果：推断的过程会看已有的诊断
+    pub(crate) lombok_count_mismatches: Vec<InferDiagnostic>,
     result: BodyInference,
 }
 
@@ -905,6 +907,7 @@ impl<'a> InferCtx<'a> {
             no_target_expr: None,
             standalone_new: false,
             retarget_depth: 0,
+            lombok_count_mismatches: Vec::new(),
             result: BodyInference::default(),
         }
     }
@@ -995,6 +998,9 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
+        self.result
+            .diagnostics
+            .append(&mut self.lombok_count_mismatches);
     }
 
     // ---- 作用域与局部变量 ----

@@ -7,7 +7,7 @@
 //!
 //! 目标类必须是工作区里的源码类。修改落在目标类所在的文件里，需要的 import 一并加上。
 
-use hir::{class_data, ClassId, ClassKind, Definition, InferDiagnosticKind, Ty};
+use hir::{class_data, ClassId, ClassKind, Definition, InferDiagnosticKind, Modifiers, Ty};
 use ide_db::imports::ImportAction;
 use ide_db::TextEdit;
 use syntax::{
@@ -357,6 +357,16 @@ pub(super) fn create_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     if data.kind != ClassKind::Class {
+        return;
+    }
+    // 写了构造器，Lombok 就不再生成 `@Data`、`@Builder` 等需要的那个
+    let chosen = result
+        .call_info(args.syntax().text_range())
+        .and_then(|call| call.chosen);
+    let generated = chosen
+        .and_then(|method| data.methods.get(method.idx as usize))
+        .is_some_and(|m| m.flags.contains(Modifiers::SYNTHETIC));
+    if generated && data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS) {
         return;
     }
     let Some((file, decl)) = target_decl(ctx, class) else {

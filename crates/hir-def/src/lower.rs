@@ -120,7 +120,7 @@ pub fn lower_file_with(
     };
 
     let mut module_imports = Vec::new();
-    let imports = cu
+    let imports: Vec<Import> = cu
         .imports()
         .filter_map(|import| {
             if import.is_module() {
@@ -144,6 +144,7 @@ pub fn lower_file_with(
 
     let mut ctx = Ctx {
         lombok_config: lombok,
+        imports: crate::lombok_constructors::Imports::new(&imports),
         package: package.clone(),
         classes: Vec::new(),
         decls: Vec::new(),
@@ -163,17 +164,30 @@ pub fn lower_file_with(
         }
     }
 
-    let classes = ctx.classes.into_iter().flatten().map(Arc::new).collect();
+    let Ctx {
+        classes,
+        decls,
+        local_classes,
+        ..
+    } = ctx;
+    let mut classes: Vec<ClassData> = classes.into_iter().flatten().collect();
+    let known = |class: &ClassData| class.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+    if classes.iter().any(known) && !crate::lombok_constructors::file_is_plain(cu) {
+        for class in &mut classes {
+            class.flags.remove(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+        }
+    }
+    let classes = classes.into_iter().map(Arc::new).collect();
     (
         ItemTree {
             package,
             imports,
             classes,
-            local_classes: ctx.local_classes,
+            local_classes,
             module_imports,
             module,
         },
-        SourceMap::new(ctx.decls),
+        SourceMap::new(decls),
     )
 }
 
@@ -186,6 +200,7 @@ struct Outer<'a> {
 
 struct Ctx<'c> {
     lombok_config: &'c crate::lombok::LombokConfig,
+    imports: crate::lombok_constructors::Imports<'c>,
     package: SmolStr,
     /// 先占位再回填，保证先序下标
     classes: Vec<Option<ClassData>>,
@@ -396,6 +411,15 @@ impl Ctx<'_> {
                 }
             }
         }
+        if kind == ClassKind::Class
+            && !self.lombok_config.unknown_constructors
+            && crate::lombok_constructors::is_known(decl, &self.imports)
+        {
+            data.flags.insert(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+        }
+        if crate::lombok_constructors::has_builder(decl.modifier_list()) {
+            data.flags.insert(Modifiers::LOMBOK_BUILDER);
+        }
         add_synthetic_members(&mut data, &record_components, &self_ty);
         self.classes[slot] = Some(data);
         Some(name)
@@ -435,6 +459,9 @@ impl Ctx<'_> {
                     if has_builder_after_type_params(&method) {
                         data.flags.insert(Modifiers::LOMBOK_MEMBER_GENERATES);
                     }
+                    if crate::lombok_constructors::has_builder(method.modifier_list()) {
+                        data.flags.insert(Modifiers::LOMBOK_BUILDER);
+                    }
                     let owner = Some(data.methods.len() as u32 - 1);
                     self.lower_local_types(method.syntax(), binary_name, owner);
                 }
@@ -447,6 +474,9 @@ impl Ctx<'_> {
                         ctor.modifier_list(),
                         ctor.param_list(),
                     ));
+                    if crate::lombok_constructors::has_builder(ctor.modifier_list()) {
+                        data.flags.insert(Modifiers::LOMBOK_BUILDER);
+                    }
                     let owner = Some(data.methods.len() as u32 - 1);
                     self.lower_local_types(ctor.syntax(), binary_name, owner);
                 }

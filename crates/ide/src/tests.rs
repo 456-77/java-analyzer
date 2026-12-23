@@ -2743,6 +2743,26 @@ fn assist_implement_methods_in_an_abstract_class_is_generate_not_a_fix() {
     );
 }
 
+/// Lombok 生成的构造器个数不对时不提供"创建构造器"：写了它，Lombok 就不生成原来的那个了。
+#[test]
+fn assist_create_constructor_is_not_offered_for_lombok_constructors() {
+    for (class, offered) in [
+        ("@lombok.Data class Task { final String name; }", false),
+        ("@lombok.Builder class Task { String name; }", false),
+        ("@lombok.Data class Task { Task(String name) {} }", true),
+        ("class Task { Task(String name) {} }", true),
+    ] {
+        let fx = fixture(&format!(
+            "{class}\nclass Use {{ Object o = new Ta$0sk(); }}\n"
+        ));
+        assert_eq!(
+            assist(&fx, "create_constructor").is_some(),
+            offered,
+            "{class}"
+        );
+    }
+}
+
 /// 生成的方法用到的类型在当前文件里还看不见：一起加上 import（#685）。
 #[test]
 fn assist_implement_methods_imports_the_types_it_uses() {
