@@ -55,6 +55,15 @@ fn is_diamond_anonymous(arg: &ast::Expr) -> bool {
     matches!(arg, ast::Expr::NewExpr(new) if new.body().is_some()) && is_diamond_new(arg)
 }
 
+/// `new Foo(...) { ... }`：方法引用的接收者按父类型推断，看不到类体里自己声明的成员。
+fn is_anonymous_new(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|e| is_anonymous_new(&e)),
+        ast::Expr::NewExpr(new) => new.body().is_some(),
+        _ => false,
+    }
+}
+
 /// 类字面量的类型里的类型变量（`T.class`、`T[].class`）：javac 报 cannot select from a
 /// type variable。数组一直往里看，别的类型实参位置不算（`List<T>.class` 是另一条规则）。
 fn class_literal_type_param(ty: &Ty) -> Option<hir_def::TypeParamId> {
@@ -7284,7 +7293,8 @@ impl InferCtx<'_> {
 
     /// 方法引用的接收者类型确定就是 javac 用的那个：写出来的类型、指向类的（限定）名字，
     /// 或者不带限定的 `this`。别的接收者表达式（局部变量、参数、字段、匿名类、条件表达式、
-    /// 模式变量、`super`）推断出的类型可能比真实的宽或者不对。
+    /// 模式变量、`super`）推断出的类型可能比真实的宽或者不对。找不到成员的检查另外接受
+    /// `type_is_certain` 的值接收者。
     fn method_ref_receiver_is_certain(
         &self,
         method_ref: &ast::MethodRef,
@@ -7895,7 +7905,11 @@ impl InferCtx<'_> {
             let range = name_ref.syntax().text_range();
             // 按函数类型换成的参数化接收者可能是 classpath 上另一份同名类，只在还是同一个类时报
             if matches!((&written, &receiver), (Ty::Class(a, _), Ty::Class(b, _)) if a == b)
-                && self.method_ref_receiver_is_certain(method_ref, &written, is_type)
+                && (self.method_ref_receiver_is_certain(method_ref, &written, is_type)
+                    || !is_type
+                        && method_ref
+                            .receiver_expr()
+                            .is_some_and(|e| self.type_is_certain(&e) && !is_anonymous_new(&e)))
                 && !self.in_local_class_with_this(&receiver)
                 && self.can_report_missing_member(&receiver)
                 && !self.result.diagnostics.iter().any(|d| d.range == range)

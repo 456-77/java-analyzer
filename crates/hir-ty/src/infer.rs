@@ -2648,6 +2648,8 @@ impl<'a> InferCtx<'a> {
                 if is_var {
                     ty = actual;
                     certain = self.has_target_free_type(&init);
+                } else {
+                    self.check_assignable(init.syntax().text_range(), &actual, &declared, &init);
                 }
             }
             let range = ty_node
