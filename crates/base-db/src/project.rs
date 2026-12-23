@@ -87,6 +87,8 @@ pub struct JdkInfo {
     pub home: PathBuf,
     /// 特性版本号（8、11、17、21 …）
     pub version: u32,
+    /// 完整版本号，和这个 JDK 的 `java.version` 一样（`1.8.0_392`、`17.0.9`、`25-ea`）
+    pub java_version: String,
     pub src_zip: Option<PathBuf>,
 }
 

@@ -123,10 +123,12 @@ regardless of its version.
 | Linux | `/usr/lib/jvm` |
 | User directories | SDKMAN (`~/.sdkman/candidates/java`), `~/.jdks`, Gradle toolchains (`~/.gradle/jdks`), mise and asdf |
 
-The version comes from the JDK's `release` file or, for JDK 6, the `rt.jar` manifest. A JDK
+The version comes from the JDK's `release` file or, for JDK 6 and the `jre` directory of JDK 8, the
+`rt.jar` manifest. A JDK
 older than a module's language level produces a warning in the server log and a `jdkWarning`
 in `java-analyzer/projectClasspath`. Maven profile activation via `<activation><jdk>` uses
-the initial JDK selected at import time, before the project language levels are known.
+the initial JDK selected at import time, before the project language levels are known. `<jdk>` is
+matched against the full `java.version` of that JDK, as Maven does.
 
 ### Language levels and preview features
 

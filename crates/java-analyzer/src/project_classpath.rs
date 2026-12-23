@@ -257,6 +257,7 @@ mod tests {
             jdk: Some(JdkInfo {
                 home: PathBuf::from("/opt/jdk"),
                 version: 21,
+                java_version: "21.0.2".to_owned(),
                 src_zip: None,
             }),
         };

@@ -1265,6 +1265,7 @@ fn class_paths_of_removed_platforms_are_released() {
     let jdk = |version: u32| base_db::JdkInfo {
         home: format!("/jdk-{version}").into(),
         version,
+        java_version: version.to_string(),
         src_zip: None,
     };
     let class_paths = |others: Vec<base_db::JdkInfo>| {

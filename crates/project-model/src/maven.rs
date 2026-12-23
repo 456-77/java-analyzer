@@ -11,6 +11,7 @@
 //! 版本区间的完整语义、`settings.xml` 自己定义的 profile、改变源码目录的插件。
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -799,8 +800,9 @@ fn may_be_same_dependency(other: &ManagedKey, key: &ManagedKey) -> bool {
 }
 
 thread_local! {
-    /// 导入时用的 JDK 的特性版本号：`<activation><jdk>` 按它判断（Maven 按运行它的 JDK 判断）
-    static ACTIVATION_JDK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// 导入时用的 JDK 的 `java.version`：`<activation><jdk>` 按它判断（Maven 按运行它的 JDK 判断）
+    static ACTIVATION_JDK: std::cell::RefCell<Option<JavaVersion>> =
+        const { std::cell::RefCell::new(None) };
     /// `.mvn/maven.config` 里 `-D` 定义的用户属性（见 [`maven_config_properties`]），
     /// 读某个工程的 POM 之前用 [`set_user_properties`] 设好
     static USER_PROPERTIES: std::cell::RefCell<FxHashMap<String, String>> =
@@ -979,10 +981,13 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
     let mut any = false;
     if let Some(jdk) = text(activation, "jdk") {
         any = true;
-        let Some(version) = ACTIVATION_JDK.with(|v| v.get()) else {
-            return false;
-        };
-        if !jdk_matches(jdk.trim(), version) {
+        let matches = ACTIVATION_JDK.with(|version| {
+            let version = version.borrow();
+            version
+                .as_ref()
+                .is_some_and(|version| jdk_matches(jdk.trim(), version))
+        });
+        if !matches {
             return false;
         }
     }
@@ -1048,11 +1053,102 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
     any
 }
 
-/// `<jdk>` 的写法：前缀（`17`、`1.8`）、`!` 取反，或者区间（`[17,)`、`(,11]`、`[1.8,11)`）。
-/// 只按特性版本号比较。
-fn jdk_matches(spec: &str, version: u32) -> bool {
+/// 一个 JDK 的 `java.version`，区间要比较的数字先拆好。
+struct JavaVersion {
+    text: String,
+    numbers: Vec<Option<i32>>,
+}
+
+impl JavaVersion {
+    fn new(text: &str) -> Self {
+        let digits = text.replace(|c: char| !matches!(c, '0'..='9' | '.' | '_' | '-'), "");
+        JavaVersion {
+            text: text.to_owned(),
+            numbers: version_numbers(&digits, &['.', '_', '-']).collect(),
+        }
+    }
+}
+
+/// 版本的前三段数字，读不出来的是 `None`。和 Java 的 `split` 一样不留末尾的空段，缺的段算 0。
+fn version_numbers<'a>(
+    text: &'a str,
+    separators: &'a [char],
+) -> impl Iterator<Item = Option<i32>> + 'a {
+    let text = text.trim_end_matches(separators);
+    text.split(separators)
+        .filter(|_| !text.is_empty())
+        .map(|part| part.parse().ok())
+        .chain(std::iter::repeat(Some(0)))
+        .take(3)
+}
+
+/// `<jdk>` 是否满足，规则和 Maven 的 `JdkVersionProfileActivator` 一样：
+/// `!` 开头时版本不能以后面的字开头，`[`、`(` 开头时是区间，其余是前缀（`1` 也匹配 `17`）。
+/// 区间只有前两段算数（`(,1.8],[11,)` 就是 `(,1.8]`），比较三段数字（`17.0.12` 不在 `(,17]` 里），
+/// 数字读不出来时不满足（`[17]` 去掉左括号后是 `17]`）。
+fn jdk_matches(spec: &str, version: &JavaVersion) -> bool {
+    // 这里不展开属性，也不认其他文字的数字，这两种只按特性版本号比较
+    if spec.contains("${") || !spec.is_ascii() {
+        return parse_feature_version(&version.text)
+            .is_some_and(|version| jdk_feature_matches(spec, version));
+    }
+    if let Some(prefix) = spec.strip_prefix('!') {
+        return !version.text.starts_with(prefix);
+    }
+    if !spec.starts_with(['[', '(']) {
+        return version.text.starts_with(spec);
+    }
+    // 每段的值，和它是不是闭区间的一端
+    let mut bounds = spec.trim_end_matches(',').split(',').filter_map(|token| {
+        let bracket = token
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '[' | '('))
+            .or_else(|| token.chars().last().filter(|c| matches!(c, ']' | ')')));
+        match bracket {
+            Some(c) => {
+                let space = |c| c <= ' ';
+                let value = token.trim_matches(c);
+                let value = if value.contains(c) {
+                    Cow::from(value.replace(c, "").trim_matches(space).to_owned())
+                } else {
+                    Cow::from(value.trim_matches(space))
+                };
+                Some((value, matches!(c, '[' | ']')))
+            }
+            None => token.is_empty().then(|| (Cow::from(""), false)),
+        }
+    });
+    let compare = |bound: &str| -> Option<Ordering> {
+        for (version, bound) in version.numbers.iter().zip(version_numbers(bound, &['.'])) {
+            let order = (*version)?.cmp(&bound?);
+            if order.is_ne() {
+                return Some(order);
+            }
+        }
+        Some(Ordering::Equal)
+    };
+    let above_lower = match bounds.next() {
+        Some((lower, closed)) if !lower.is_empty() => match compare(&lower) {
+            Some(Ordering::Equal) => return closed,
+            order => order == Some(Ordering::Greater),
+        },
+        _ => true,
+    };
+    above_lower
+        && match bounds.next() {
+            Some((upper, closed)) if !upper.is_empty() => match compare(&upper) {
+                Some(Ordering::Equal) => closed,
+                order => order == Some(Ordering::Less),
+            },
+            _ => true,
+        }
+}
+
+/// 只按特性版本号比较的 `<jdk>`：读不出数字的界限当作没有限制。
+fn jdk_feature_matches(spec: &str, version: u32) -> bool {
     if let Some(rest) = spec.strip_prefix('!') {
-        return !jdk_matches(rest, version);
+        return !jdk_feature_matches(rest, version);
     }
     if spec.starts_with('[') || spec.starts_with('(') {
         let mut ranges = Vec::new();
@@ -2844,18 +2940,18 @@ fn sorted_missing(missing: &FxHashSet<MissingArtifact>) -> Vec<MissingArtifact> 
 ///
 /// 本地仓库里构件齐全时不运行 Maven。`use_cli` 为真时，本地仓库缺的构件交给 `mvn` 下载后重新解析；
 /// 还缺的话再在整个 reactor 上运行一次 `mvn` 解析依赖。
-/// `jdk_version` 是导入时用的 JDK 的特性版本号，按 `<activation><jdk>` 激活 profile 时用。
-pub fn import(root_pom: &Path, use_cli: bool, jdk_version: Option<u32>) -> Option<MavenImport> {
+/// `jdk_version` 是导入时用的 JDK 的 `java.version`，按 `<activation><jdk>` 激活 profile 时用。
+pub fn import(root_pom: &Path, use_cli: bool, jdk_version: Option<&str>) -> Option<MavenImport> {
     import_with(root_pom, use_cli, jdk_version, &resolved_setup())
 }
 
 fn import_with(
     root_pom: &Path,
     use_cli: bool,
-    jdk_version: Option<u32>,
+    jdk_version: Option<&str>,
     setup: &ResolvedSetup,
 ) -> Option<MavenImport> {
-    ACTIVATION_JDK.with(|v| v.set(jdk_version));
+    ACTIVATION_JDK.with(|v| *v.borrow_mut() = jdk_version.map(JavaVersion::new));
     let (profiles, skipped) = set_user_properties(root_pom, &setup.profiles);
     if let Some(reason) = skipped {
         tracing::info!(
@@ -3485,18 +3581,47 @@ mod tests {
         dir
     }
 
+    /// 期望值取自 Maven 3.9.16 的 `help:active-profiles -Djava.version=…`，最后三行除外：它们只按特性版本号比较。
     #[test]
     fn jdk_activation_specs() {
-        assert!(jdk_matches("[25,)", 25));
-        assert!(!jdk_matches("[25,)", 21));
-        assert!(jdk_matches("1.8", 8));
-        assert!(jdk_matches("!1.8", 17));
-        assert!(jdk_matches("(,1.8],[11,)", 8));
-        assert!(jdk_matches("(,1.8],[11,)", 21));
-        assert!(!jdk_matches("(,1.8],[11,)", 9));
-        assert!(jdk_matches("[11,17)", 11));
-        assert!(!jdk_matches("[11,17)", 17));
-        assert!(jdk_matches("[17]", 17));
+        let versions = ["1.8.0_514", "11", "17.0.12", "25-ea"].map(JavaVersion::new);
+        for (spec, expected) in [
+            // 前缀
+            ("1.8", [true, false, false, false]),
+            ("8", [false; 4]),
+            ("1", [true, true, true, false]),
+            ("17.0", [false, false, true, false]),
+            ("!1.8", [false, true, true, true]),
+            ("![11,)", [true; 4]),
+            // 区间，按三段数字比较
+            ("[11,)", [false, true, true, true]),
+            ("(11,)", [false, false, true, true]),
+            ("[1.8,11)", [true, false, false, false]),
+            ("(,17]", [true, true, false, false]),
+            ("(,17.0.12]", [true, true, true, false]),
+            ("[8,17)", [false, true, false, false]),
+            // 没写完的区间
+            ("[11", [false, true, true, true]),
+            ("[11,", [false, true, true, true]),
+            ("[11,17", [false, true, true, true]),
+            ("(,11", [true; 4]),
+            ("[ ,17]", [true, true, false, false]),
+            ("[11, ]", [false, true, true, true]),
+            // 只有前两段算数
+            ("(,1.8],[11,)", [true, false, false, false]),
+            ("[8,9),[17,18)", [false; 4]),
+            // 读不出数字
+            ("[17]", [false; 4]),
+            ("[11.0.x", [false, false, true, true]),
+            ("[.,25)", [true, true, true, false]),
+            // 有属性或非 ASCII 字符时只按特性版本号比较
+            ("[${low},18)", [true, true, true, false]),
+            ("[\u{661}\u{667},18)", [true, true, true, false]),
+            ("(11\u{a0},)", [false, false, true, true]),
+        ] {
+            let actual = [0, 1, 2, 3].map(|idx| jdk_matches(spec, &versions[idx]));
+            assert_eq!(actual, expected, "{spec}");
+        }
     }
 
     #[test]
@@ -3529,7 +3654,7 @@ mod tests {
                 .map(|(_, v)| v.clone())
         };
 
-        ACTIVATION_JDK.with(|v| v.set(Some(25)));
+        ACTIVATION_JDK.with(|v| *v.borrow_mut() = Some(JavaVersion::new("25.0.1")));
         write_pom(
             profile(
                 "default",
@@ -3569,7 +3694,7 @@ mod tests {
             "file",
         ));
         assert_eq!(value().as_deref(), Some("file"));
-        ACTIVATION_JDK.with(|v| v.set(None));
+        ACTIVATION_JDK.with(|v| *v.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

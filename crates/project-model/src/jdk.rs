@@ -11,21 +11,37 @@ use std::{
 use base_db::JdkInfo;
 use classfile::{ClassContainer, CtSymContainer, JImageContainer, JarContainer};
 
-/// JDK 的特性版本号：读 `$JDK/release` 里的 `JAVA_VERSION="21.0.2"`；JDK 6 还没有这个文件，
-/// 改读 `rt.jar` 清单里的 `Specification-Version: 1.6`。
-fn read_version(home: &Path) -> Option<u32> {
-    let Ok(text) = std::fs::read_to_string(home.join("release")) else {
-        return rt_jar_version(home);
-    };
-    let line = text.lines().find(|l| l.starts_with("JAVA_VERSION="))?;
-    let value = line
-        .trim_start_matches("JAVA_VERSION=")
-        .trim()
-        .trim_matches('"');
-    parse_feature_version(value)
+/// JDK 的完整版本号，也就是它的 `java.version`：读 `$JDK/release`；JDK 6 和 JDK 8 的 `jre` 目录里
+/// 没有这个文件，改读 `rt.jar` 的清单。
+fn read_version(home: &Path) -> Option<String> {
+    match std::fs::read_to_string(home.join("release")) {
+        Ok(text) => release_version(&text),
+        Err(_) => rt_jar_version(home),
+    }
 }
 
-fn rt_jar_version(home: &Path) -> Option<u32> {
+/// `JAVA_VERSION="21.0.2"`。抢先体验版的 `JAVA_VERSION` 可能没有 `-ea`，从
+/// `JAVA_RUNTIME_VERSION="28-ea+29-2360"` 里取。
+fn release_version(release: &str) -> Option<String> {
+    let value = |key: &str| {
+        let value = release
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))?;
+        Some(value.trim().trim_matches('"'))
+    };
+    let version = value("JAVA_VERSION")?;
+    let early_access = value("JAVA_RUNTIME_VERSION")
+        .and_then(|runtime| runtime.split_once('+'))
+        .map(|(runtime, _)| runtime)
+        .filter(|runtime| {
+            runtime
+                .strip_prefix(version)
+                .is_some_and(|rest| rest.starts_with('-'))
+        });
+    Some(early_access.unwrap_or(version).to_owned())
+}
+
+fn rt_jar_version(home: &Path) -> Option<String> {
     let rt = [home.join("jre/lib/rt.jar"), home.join("lib/rt.jar")]
         .into_iter()
         .find(|p| p.is_file())?;
@@ -36,14 +52,20 @@ fn rt_jar_version(home: &Path) -> Option<u32> {
         .ok()?
         .read_to_string(&mut manifest)
         .ok()?;
-    manifest_spec_version(&manifest)
+    manifest_version(&manifest)
 }
 
-fn manifest_spec_version(manifest: &str) -> Option<u32> {
-    let value = manifest
-        .lines()
-        .find_map(|l| l.strip_prefix("Specification-Version:"))?;
-    parse_feature_version(value.trim())
+/// `Implementation-Version: 1.8.0_514`；不是接着 `Specification-Version: 1.8` 写的就用后者。
+fn manifest_version(manifest: &str) -> Option<String> {
+    let value = |key: &str| {
+        let value = manifest
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?;
+        Some(value.trim())
+    };
+    let version = value("Specification-Version")?;
+    let full = value("Implementation-Version").filter(|full| full.starts_with(version));
+    Some(full.unwrap_or(version).to_owned())
 }
 
 /// `1.8.0_392` → 8，`17.0.9` → 17，`21` → 21。
@@ -66,13 +88,15 @@ fn inspect(home: &Path) -> Option<JdkInfo> {
     if !has_runtime {
         return None;
     }
-    let version = read_version(home)?;
+    let java_version = read_version(home)?;
+    let version = parse_feature_version(&java_version)?;
     let src_zip = [home.join("lib/src.zip"), home.join("src.zip")]
         .into_iter()
         .find(|p| p.is_file());
     Some(JdkInfo {
         home: home.to_path_buf(),
         version,
+        java_version,
         src_zip,
     })
 }
@@ -374,8 +398,27 @@ mod tests {
     fn version_from_rt_jar_manifest() {
         let manifest = "Manifest-Version: 1.0\r\nImplementation-Version: 1.6.0-119\r\n\
                         Specification-Version: 1.6\r\n\r\nName: javax/swing/JList.class\r\n";
-        assert_eq!(manifest_spec_version(manifest), Some(6));
-        assert_eq!(manifest_spec_version("Manifest-Version: 1.0\n"), None);
+        assert_eq!(manifest_version(manifest).as_deref(), Some("1.6.0-119"));
+        assert_eq!(manifest_version("Manifest-Version: 1.0\n"), None);
+        let manifest = "Implementation-Version: 1.8.0_514\nSpecification-Version: 1.8\n";
+        assert_eq!(manifest_version(manifest).as_deref(), Some("1.8.0_514"));
+    }
+
+    #[test]
+    fn reads_java_version_from_release() {
+        for (release, expected) in [
+            ("JAVA_VERSION=\"1.8.0_514\"\n", "1.8.0_514"),
+            (
+                "JAVA_RUNTIME_VERSION=\"21.0.12.1+1-LTS\"\nJAVA_VERSION=\"21.0.12.1\"\n",
+                "21.0.12.1",
+            ),
+            (
+                "JAVA_RUNTIME_VERSION=\"28-ea+29-2360\"\nJAVA_VERSION=\"28\"\n",
+                "28-ea",
+            ),
+        ] {
+            assert_eq!(release_version(release).as_deref(), Some(expected));
+        }
     }
 
     /// 假的 JDK 目录：`release` 文件加一个空的 `lib/modules`（JDK 8 的写法放 `jre/lib/rt.jar`）。

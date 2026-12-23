@@ -588,7 +588,11 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
             manual_graph(root, &config, &mut messages),
         )
     } else if pom.is_file() {
-        match maven::import(&pom, options.maven_use_cli, jdk.as_ref().map(|j| j.version)) {
+        match maven::import(
+            &pom,
+            options.maven_use_cli,
+            jdk.as_ref().map(|j| j.java_version.as_str()),
+        ) {
             Some(import) => {
                 messages.extend(import.messages);
                 for module in &import.modules {
@@ -1356,6 +1360,7 @@ mod tests {
             jdk: Some(JdkInfo {
                 home: PathBuf::from(format!("/nonexistent/jdk-{version}")),
                 version,
+                java_version: version.to_string(),
                 src_zip: None,
             }),
             requested_jdk: Some(release),
