@@ -1111,7 +1111,8 @@ fn waited_for_wrapper_lock(stderr: &str) -> bool {
 const EXPORT_ARGS: &[&str] = &[
     // 导出任务在执行时读工程模型，和配置缓存不兼容；旧版本 Gradle 不认识的系统属性会被忽略
     "-Dorg.gradle.configuration-cache=false",
-    "-Dorg.gradle.unsafe.configuration-cache=false",
+    // Gradle 6.5 的这个属性只认 off/on/warn，传 false 会直接失败；以后的版本把 off 当 false
+    "-Dorg.gradle.unsafe.configuration-cache=off",
     "-q",
     "--console=plain",
     ":javaAnalyzerModels",
