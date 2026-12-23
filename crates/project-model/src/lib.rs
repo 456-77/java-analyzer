@@ -962,7 +962,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject {
 }
 
 fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
-    let module_offset = into.modules.len() as u32;
+    let module_offset = into.modules.len();
     // 另一张图里的库编号 → 合并后的编号
     let library_map: Vec<LibraryId> = other
         .libraries
@@ -981,29 +981,35 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
             }
         })
         .collect();
-    for mut module in other.modules {
-        // 嵌套的工作区根（一个根在另一个根里面）会把同一个模块导入两次
-        if into
-            .modules
-            .iter()
-            .any(|existing| existing.root == module.root)
-        {
-            continue;
-        }
+    // 另一张图里的模块编号 → 合并后的编号。嵌套的工作区根（一个根在另一个根里面）会把同一个模块
+    // 导入两次，只留先导入的
+    let module_map: Vec<base_db::ModuleId> = other
+        .modules
+        .into_iter()
+        .map(|module| {
+            let idx = into
+                .modules
+                .iter()
+                .position(|existing| existing.root == module.root)
+                .unwrap_or_else(|| {
+                    into.modules.push(module);
+                    into.modules.len() - 1
+                });
+            base_db::ModuleId(idx as u32)
+        })
+        .collect();
+    for module in &mut into.modules[module_offset..] {
         for dependency in &mut module.dependencies {
             dependency.target = match dependency.target {
-                DependencyTarget::Module(id) => {
-                    DependencyTarget::Module(base_db::ModuleId(id.0 + module_offset))
-                }
+                DependencyTarget::Module(id) => DependencyTarget::Module(module_map[id.0 as usize]),
                 DependencyTarget::ModuleTests(id) => {
-                    DependencyTarget::ModuleTests(base_db::ModuleId(id.0 + module_offset))
+                    DependencyTarget::ModuleTests(module_map[id.0 as usize])
                 }
                 DependencyTarget::Library(id) => {
                     DependencyTarget::Library(library_map[id.0 as usize])
                 }
             };
         }
-        into.modules.push(module);
     }
     if into.jdk.is_none() {
         into.jdk = other.jdk;
@@ -1297,6 +1303,33 @@ mod tests {
         assert_eq!(
             first.modules[2].dependencies[1].target,
             DependencyTarget::Library(LibraryId(1))
+        );
+
+        // 嵌套的根又导入了一次 /b/core：依赖它的模块指向已有的那份，后面的模块编号跟着少一位
+        let nested = ProjectGraph {
+            modules: vec![
+                module("/b/core", Vec::new()),
+                module(
+                    "/b/web",
+                    vec![
+                        dep(DependencyTarget::Module(base_db::ModuleId(0))),
+                        dep(DependencyTarget::ModuleTests(base_db::ModuleId(2))),
+                    ],
+                ),
+                module("/b/util", Vec::new()),
+            ],
+            libraries: Vec::new(),
+            jdk: None,
+        };
+        merge_graph(&mut first, nested);
+
+        assert_eq!(first.modules.len(), 5);
+        assert_eq!(
+            first.modules[3].dependencies,
+            [
+                dep(DependencyTarget::Module(base_db::ModuleId(1))),
+                dep(DependencyTarget::ModuleTests(base_db::ModuleId(4))),
+            ]
         );
     }
 
