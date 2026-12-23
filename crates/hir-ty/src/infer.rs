@@ -748,6 +748,7 @@ pub(crate) fn infer_tracked(
     };
     let mut cx = InferCtx::new(db, &source, body);
     cx.infer_body(body, &node);
+    cx.drop_enum_label_diagnostics(&node);
     Arc::new(cx.result)
 }
 
@@ -2786,6 +2787,39 @@ impl<'a> InferCtx<'a> {
         if constant_switch {
             self.check_assignable(expr.syntax().text_range(), &actual, scrutinee, expr);
         }
+    }
+
+    /// 选择器的类型推不出来时，`case` 里的简单名可能是那个枚举的常量，找不到、有歧义也不报。
+    /// lambda 会推断两遍，第二遍可能才知道选择器的类型，所以等整个体推断完再看。
+    fn drop_enum_label_diagnostics(&mut self, node: &SyntaxNode) {
+        let mut diagnostics = std::mem::take(&mut self.result.diagnostics);
+        diagnostics.retain(|diagnostic| {
+            !matches!(
+                diagnostic.kind,
+                InferDiagnosticKind::UnresolvedName { .. }
+                    | InferDiagnosticKind::AmbiguousField { .. }
+                    | InferDiagnosticKind::AmbiguousImport { .. }
+            ) || !self.may_be_enum_label(node, diagnostic.range)
+        });
+        self.result.diagnostics = diagnostics;
+    }
+
+    fn may_be_enum_label(&self, node: &SyntaxNode, name: TextRange) -> bool {
+        let selector = node
+            .covering_element(name)
+            .ancestors()
+            .find(|n| n.kind() == SyntaxKind::NAME_EXPR)
+            .and_then(|n| n.parent())
+            .filter(|n| n.kind() == SyntaxKind::SWITCH_LABEL)
+            .and_then(|label| {
+                label
+                    .ancestors()
+                    .find(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
+            })
+            .and_then(|block| block.parent()?.children().find_map(ast::Expr::cast));
+        selector
+            .and_then(|e| self.result.type_of(e.syntax().text_range()))
+            .is_some_and(Ty::is_unknown)
     }
 
     /// 给模式里的绑定变量定型。`matched` 是被匹配值的类型。

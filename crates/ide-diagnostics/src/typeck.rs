@@ -2433,14 +2433,15 @@ fn duplicate_case_labels(
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
     {
-        let mut seen: Vec<Key> = Vec::new();
+        let mut seen: Vec<(Key, Option<String>)> = Vec::new();
+        let selector_unknown = selector_type_unknown(result, &block);
         for label in block
             .children()
             .filter_map(ast::SwitchCase::cast)
             .filter_map(|c| c.label())
         {
             if label.is_default() {
-                if seen.contains(&Key::Default) {
+                if seen.iter().any(|(key, _)| *key == Key::Default) {
                     out.push(error(
                         label.syntax().text_range(),
                         DiagnosticCode::DuplicateCaseLabel,
@@ -2448,11 +2449,14 @@ fn duplicate_case_labels(
                             .to_owned(),
                     ));
                 }
-                seen.push(Key::Default);
+                seen.push((Key::Default, None));
                 continue;
             }
             for expr in label.exprs() {
                 let mut keys = Vec::new();
+                // 选择器的类型不知道时，两个不同的简单名可能是两个枚举常量
+                let name = (selector_unknown && matches!(expr, ast::Expr::NameExpr(_)))
+                    .then(|| expr.syntax().text().to_string());
                 match hir::expr_constant(db, result, expr.syntax()) {
                     Some(value) => keys.push(Key::Constant(value)),
                     None => {
@@ -2468,7 +2472,10 @@ fn duplicate_case_labels(
                 if keys.is_empty() {
                     continue;
                 }
-                if keys.iter().any(|key| seen.contains(key)) {
+                let duplicate = seen.iter().any(|(key, other)| {
+                    keys.contains(key) && (name.is_none() || other.is_none() || name == *other)
+                });
+                if duplicate {
                     let text = expr.syntax().text().to_string();
                     out.push(error(
                         expr.syntax().text_range(),
@@ -2476,7 +2483,7 @@ fn duplicate_case_labels(
                         base_db::tr!("重复的 case 标签 `{text}`", "Duplicate case label `{text}`"),
                     ));
                 } else {
-                    seen.extend(keys);
+                    seen.extend(keys.into_iter().map(|key| (key, name.clone())));
                 }
             }
         }
@@ -2549,6 +2556,7 @@ fn constant_case_labels(
         if selector_is_untrusted(db, &selector, selector_ty, &block) {
             continue;
         }
+        let selector_unknown = selector_ty.is_some_and(Ty::is_unknown);
         for label in block
             .children()
             .filter_map(ast::SwitchCase::cast)
@@ -2556,6 +2564,9 @@ fn constant_case_labels(
             .filter(|label| !label.is_default())
         {
             for expr in label.exprs() {
+                if selector_unknown && matches!(expr, ast::Expr::NameExpr(_)) {
+                    continue;
+                }
                 if certainly_not_constant(db, result, node, &expr) {
                     out.push(error(
                         expr.syntax().text_range(),
@@ -2601,6 +2612,15 @@ fn constant_case_labels(
             }
         }
     }
+}
+
+/// 选择器的类型推不出来：`case` 里的简单名可能是那个枚举的常量，和作用域里同名的变量、常量无关。
+fn selector_type_unknown(result: &InferenceResult, block: &SyntaxNode) -> bool {
+    block
+        .parent()
+        .and_then(|switch| switch.children().find_map(ast::Expr::cast))
+        .and_then(|selector| result.type_of(selector.syntax().text_range()))
+        .is_some_and(Ty::is_unknown)
 }
 
 /// switch 选择器的类型是否不可信，见调用处。只看确定会误导的两种形状。
