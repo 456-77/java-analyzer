@@ -8,8 +8,8 @@
 use base_db::{Db, SourceFile};
 use hir::{
     class_header, field_data, field_ty, is_assignable, lombok_onx_element, lookup_class,
-    method_sig, resolve_type_path, ClassId, ClassKind, Definition, MethodData, MethodId, Modifiers,
-    PrimitiveType, Semantics, Ty, TypeNs, Wildcard,
+    method_sig, resolve_type_path, ClassId, ClassKind, Definition, InferDiagnosticKind, MethodData,
+    MethodId, Modifiers, PrimitiveType, Resolution, Semantics, Ty, TypeNs, Wildcard,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -17,7 +17,10 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use crate::{hierarchy_is_resolved, Diagnostic, DiagnosticCode, Severity};
+use crate::{
+    hierarchy_is_resolved, known_type_names, type_names_checkable, unresolved_field,
+    unresolved_name, Diagnostic, DiagnosticCode, Severity,
+};
 
 pub(crate) fn annotation_use_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
     let text = file.text(db);
@@ -282,7 +285,24 @@ fn check_value(
         ));
         return;
     }
+    let actual = value_ty(ctx, value);
     if let AnnotationValue::Expr(expr) = value {
+        // 有类型的单个名字已经解析成了字段；数值运算要两边都有类型。强制转换不看操作数。
+        // 每次查名字都要扫一遍类的字段，能不查就不查
+        let resolved = match (expr, &actual) {
+            (ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_), Some(_)) => true,
+            (ast::Expr::BinaryExpr(_), Some(ty)) => {
+                numeric_promote(ty).is_some()
+                    && !expr
+                        .syntax()
+                        .descendants()
+                        .any(|n| n.kind() == SyntaxKind::CAST_EXPR)
+            }
+            _ => false,
+        };
+        if !resolved {
+            out.extend(unresolved_names(ctx, expr));
+        }
         if non_constant_field(ctx, expr).is_some() {
             out.push(invalid(
                 expr.syntax().text_range(),
@@ -295,7 +315,7 @@ fn check_value(
             return;
         }
     }
-    let Some(actual) = value_ty(ctx, value) else {
+    let Some(actual) = actual else {
         return;
     };
     // 常量收窄要检查值的范围：`byte x() default 128` 放不下（#622）。
@@ -427,6 +447,184 @@ fn mismatch_message(db: &dyn Db, actual: &Ty, expected: &Ty) -> String {
             expected.display(db)
         )
     }
+}
+
+/// 注解元素值里找不到的名字，规则和方法体里的一样。拿不准的不报：有 import 解析不了、
+/// 名字可能是局部变量或匿名类的成员、可能是没有读到的类（Kotlin 源码、还没生成的代码）、
+/// 可能是 `@FieldNameConstants` 按 `lombok.config` 改了名的常量。
+/// `package-info.java` 和 `module-info.java` 里没有所在的类，也不报。
+fn unresolved_names(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Vec<Diagnostic> {
+    let (db, file) = (ctx.db, ctx.file);
+    let node = expr.syntax();
+    // 注解和它所属的类型成员之间隔着语句或表达式（方法体、初始化式里的 lambda、`switch`……）时，
+    // 名字可能是那里的局部变量；枚举常量的类体是匿名类。
+    // 注解元素的 `default` 值由方法的推断检查
+    let Some(annotation) = node
+        .ancestors()
+        .filter(|n| ast::Annotation::can_cast(n.kind()))
+        .last()
+    else {
+        return Vec::new();
+    };
+    if matches!(expr, ast::Expr::Literal(_))
+        || annotation.ancestors().any(|n| {
+            (ast::Stmt::can_cast(n.kind()) && !ast::TypeDecl::can_cast(n.kind()))
+                || ast::Expr::can_cast(n.kind())
+                || (n.kind() == SyntaxKind::CLASS_BODY
+                    && n.parent()
+                        .is_some_and(|parent| parent.kind() == SyntaxKind::ENUM_CONSTANT))
+        })
+    {
+        return Vec::new();
+    }
+    let may_be_type = |name: &ast::NameRef| {
+        name.syntax()
+            .parent()
+            .and_then(|expr| expr.parent())
+            .is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    SyntaxKind::FIELD_ACCESS | SyntaxKind::CLASS_LITERAL
+                )
+            })
+    };
+    let unknown = |name: &ast::NameRef| ctx.sema.classify_name_ref(file, name).is_none();
+    let names: Vec<ast::NameRef> = node
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+        .filter(unknown)
+        .collect();
+    if names.is_empty() || !type_names_checkable(db, file) {
+        return Vec::new();
+    }
+    let imports = &hir::item_tree(db, file).imports;
+    // 静态导入的类有没读到的父类型时，名字可能是从那里继承来的
+    let static_imports_resolved = imports
+        .iter()
+        .filter(|import| import.is_static && import.is_on_demand)
+        .all(|import| {
+            hir::resolve_qualified_class_visible(db, file, &import.segments).is_some_and(|class| {
+                hierarchy_is_resolved(db, class) && !has_field_name_constants(db, class)
+            })
+        });
+    let Some(class) = node
+        .ancestors()
+        .find_map(ast::TypeDecl::cast)
+        .and_then(|decl| ctx.sema.class_of_decl(file, &decl))
+    else {
+        return Vec::new();
+    };
+    if has_field_name_constants(db, class) {
+        return Vec::new();
+    }
+    let inferred = hir::infer_annotation_value(db, file, class, expr);
+    // 推断按类体里的表达式找名字，会选中类头看不见的字段、别的初始化块里的局部类，也看不到方法
+    // 自己的类型参数：接收者的每一段都要和按注解所在位置解析的一致，才确定是这个类
+    let on_known_class = |name: &ast::NameRef| {
+        let Some(receiver) = name
+            .syntax()
+            .parent()
+            .filter(|parent| parent.kind() == SyntaxKind::FIELD_ACCESS)
+            .and_then(|access| access.first_child())
+        else {
+            return false;
+        };
+        let path: Vec<ast::NameRef> = receiver
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .collect();
+        let Some(first) = path.first() else {
+            return false;
+        };
+        let import_failed = imports.iter().any(|import| {
+            !import.is_on_demand
+                && import
+                    .segments
+                    .last()
+                    .is_some_and(|last| *last == *first.text())
+                && hir::resolve_qualified_class_visible(db, file, &import.segments).is_none()
+        });
+        // 所在的类有没读到的父类型时，简单名可能是从那里继承来的成员类
+        let may_be_inherited =
+            matches!(
+                ctx.sema.classify_name_ref(file, first),
+                Some(Definition::Class(_))
+            ) && !std::iter::successors(Some(class), |class| hir::outer_class(db, *class))
+                .all(|class| hierarchy_is_resolved(db, class));
+        !import_failed
+            && !may_be_inherited
+            && !name
+                .syntax()
+                .ancestors()
+                .any(|n| n.kind() == SyntaxKind::CLASS_LITERAL)
+            && path.iter().all(|name| {
+                match (
+                    ctx.sema.classify_name_ref(file, name),
+                    inferred.resolution(name.syntax().text_range()),
+                ) {
+                    (Some(Definition::Class(class)), Some(Resolution::Class(inferred))) => {
+                        class == *inferred && hir::local_class_owner(db, class).is_none()
+                    }
+                    (Some(Definition::Package(_)), Some(Resolution::Package(_))) => true,
+                    _ => false,
+                }
+            })
+    };
+    inferred
+        .diagnostics()
+        .iter()
+        .filter_map(|diag| {
+            let name_ref = names
+                .iter()
+                .find(|name| name.syntax().text_range() == diag.range)?;
+            let (message, code) = match &diag.kind {
+                InferDiagnosticKind::UnresolvedName { name } => {
+                    // import 带进来的名字解析不了时，import 那里已经报过
+                    if !static_imports_resolved
+                        || name_ref.text() != name.as_str()
+                        || may_be_type(name_ref)
+                        || known_type_names(db, file).contains(name.as_str())
+                    {
+                        return None;
+                    }
+                    unresolved_name(name)
+                }
+                InferDiagnosticKind::UnresolvedField { name, receiver }
+                    if on_known_class(name_ref) =>
+                {
+                    unresolved_field(name, receiver)
+                }
+                _ => return None,
+            };
+            Some(Diagnostic {
+                range: diag.range,
+                message,
+                severity: Severity::Error,
+                code,
+                unused: false,
+            })
+        })
+        .collect()
+}
+
+/// 类、它的父类型或外层类上有没有 `@FieldNameConstants`：生成的类和常量可能改了名。
+fn has_field_name_constants(db: &dyn Db, class: ClassId) -> bool {
+    let annotated = |class: ClassId| {
+        class_header(db, class).is_some_and(|data| {
+            data.annotations.iter().any(|annotation| {
+                let path = annotation.split('(').next().unwrap_or(annotation);
+                path.rsplit(['@', '.', '/', '$']).next() == Some("FieldNameConstants")
+            })
+        })
+    };
+    let outers =
+        |class: ClassId| std::iter::successors(Some(class), |class| hir::outer_class(db, *class));
+    outers(class).any(|class| {
+        annotated(class)
+            || hir::all_supers(db, class)
+                .iter()
+                .any(|sup| outers(*sup).any(annotated))
+    })
 }
 
 /// 注解元素值引用的字段必须是常量变量（JLS 9.7.1）。class 文件里的字段只有带

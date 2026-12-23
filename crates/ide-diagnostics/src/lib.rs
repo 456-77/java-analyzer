@@ -628,6 +628,23 @@ fn in_incomplete_statement(root: &SyntaxNode, errors: &[TextSize], range: TextRa
         .any(|&offset| start <= offset && offset <= end)
 }
 
+fn unresolved_name(name: &str) -> (String, DiagnosticCode) {
+    (
+        base_db::tr!("无法解析符号 `{name}`", "Cannot resolve symbol `{name}`"),
+        DiagnosticCode::UnresolvedName,
+    )
+}
+
+fn unresolved_field(name: &str, receiver: &str) -> (String, DiagnosticCode) {
+    (
+        base_db::tr!(
+            "类型 `{receiver}` 上没有字段 `{name}`",
+            "No field `{name}` on type `{receiver}`"
+        ),
+        DiagnosticCode::UnresolvedField,
+    )
+}
+
 /// 推断时发现的错误。写了一半的语句里的错误由调用方去掉（要看整个文件的语法错误）。
 fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
@@ -635,17 +652,10 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let result = body.result(view);
         for diag in result.diagnostics() {
             let (message, code) = match &diag.kind {
-                InferDiagnosticKind::UnresolvedName { name } => (
-                    base_db::tr!("无法解析符号 `{name}`", "Cannot resolve symbol `{name}`"),
-                    DiagnosticCode::UnresolvedName,
-                ),
-                InferDiagnosticKind::UnresolvedField { name, receiver } => (
-                    base_db::tr!(
-                        "类型 `{receiver}` 上没有字段 `{name}`",
-                        "No field `{name}` on type `{receiver}`"
-                    ),
-                    DiagnosticCode::UnresolvedField,
-                ),
+                InferDiagnosticKind::UnresolvedName { name } => unresolved_name(name),
+                InferDiagnosticKind::UnresolvedField { name, receiver } => {
+                    unresolved_field(name, receiver)
+                }
                 InferDiagnosticKind::UnresolvedMethod { name, receiver } => (
                     match receiver {
                         Some(receiver) => base_db::tr!(

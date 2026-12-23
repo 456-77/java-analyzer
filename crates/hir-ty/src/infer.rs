@@ -751,6 +751,30 @@ pub(crate) fn infer_tracked(
     Arc::new(cx.result)
 }
 
+/// 注解元素值 `value` 的推断。注解不在任何体里：按 `class` 里的一个表达式推断。
+pub fn infer_annotation_value(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    value: &ast::Expr,
+) -> InferenceResult {
+    let node = value.syntax();
+    let offset = node.text_range().start();
+    let source = BodySource {
+        file,
+        green: node.green().into_owned(),
+        body: (node.kind(), node.text_range() - offset),
+        decls: Vec::new(),
+    };
+    let Some(value) = ast::Expr::cast(source.root()) else {
+        return InferenceResult::default();
+    };
+    // 没有对应的体：推断只用到它所在的类
+    let mut cx = InferCtx::new(db, &source, BodyId::Initializer { class, idx: 0 });
+    cx.infer_expr(&value, None);
+    InferenceResult::new(Arc::new(cx.result), offset)
+}
+
 /// 一层"当前类"。最外层是体所属的具名类，匿名类 / 局部类的类体各压一层。
 struct Frame {
     /// 有 `ClassId` 的类（具名类、局部类、登记过的匿名类）是它自己的类型；
