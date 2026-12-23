@@ -166,6 +166,19 @@ impl Inference {
         self.conflicting.push(param);
     }
 
+    /// An argument first typed `old` was inferred again as `new`: update the lower bound it gave
+    /// `param`. Only one entry changes, since another argument can have the same type.
+    pub fn replace_argument_bound(&mut self, param: TypeParamId, old: &Ty, new: &Ty) {
+        for bounds in [&mut self.lower_bounds, &mut self.argument_bounds] {
+            if let Some((_, bound)) = bounds
+                .iter_mut()
+                .find(|(p, bound)| *p == param && bound == old)
+            {
+                *bound = new.clone();
+            }
+        }
+    }
+
     /// 让形参类型 `formal` 去匹配实参类型 `actual`，记录由此得到的类型参数绑定。
     pub fn unify(&mut self, db: &dyn Db, platform: hir_def::Platform, formal: &Ty, actual: &Ty) {
         if matches!(actual, Ty::Unknown | Ty::Null) {

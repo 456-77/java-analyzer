@@ -4767,7 +4767,7 @@ impl InferCtx<'_> {
                 continue;
             }
             self.record_arg_ty(arg, refined.clone());
-            arg_tys[idx] = Some(refined.clone());
+            let first = arg_tys[idx].replace(refined.clone());
             // 只更新这个实参对应的形参本身：`Map.of(1, new Box<>(2))` 的目标里 K、V 都是
             // Object 时，不能把 K 也改成菱形构造的类型。
             let Ty::TypeParam(param) = call.formal_param_ty(idx) else {
@@ -4775,6 +4775,12 @@ impl InferCtx<'_> {
             };
             if target.get(param) != Some(&formal) {
                 continue;
+            }
+            // The bound from the first pass (`Box<Integer>`) no longer holds: checked against the
+            // target it would reject `List<Box<Number>> a = List.of(new Box<>(1), new Box<>(2))`.
+            if let Some(first) = first {
+                call.inference
+                    .replace_argument_bound(param, &first, &refined);
             }
             call.inference.bindings.set(param, refined);
             call.inference.conflicting.retain(|p| *p != param);
