@@ -2586,6 +2586,34 @@ fn assist_generate_constructor_and_accessors() {
     assert!(!text.contains("setX"), "final 字段没有 setter: {text}");
 }
 
+/// JavaBeans 命名：第二位已是大写的名字（`pCustomerIdList`）不做首字母大写，
+/// 生成的访问器是 `getpCustomerIdList` / `setpCustomerIdList`（IntelliJ 同此惯例）。
+#[test]
+fn assist_generate_accessors_keep_uppercase_second_char() {
+    let fx = fixture(
+        "class TestClass {\n    private java.util.List<Long> pCustomerIdList;\n    $0\n}\n",
+    );
+    let text = assist(&fx, "generate_getters_setters").unwrap();
+    assert!(
+        text.contains("    public java.util.List<Long> getpCustomerIdList() {\n        return pCustomerIdList;\n    }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("public void setpCustomerIdList(java.util.List<Long> pCustomerIdList) {"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("PCustomerIdList"),
+        "第二位大写的名字不做首字母大写: {text}"
+    );
+
+    // 两位都是小写、以及全大写缩写：照旧大写首字母
+    let fx = fixture("class C {\n    private int count;\n    private String url;\n    $0\n}\n");
+    let text = assist(&fx, "generate_getters_setters").unwrap();
+    assert!(text.contains("public int getCount() {"), "{text}");
+    assert!(text.contains("public void setUrl(String url) {"), "{text}");
+}
+
 #[test]
 fn assist_generate_constructor_calls_super_constructor() {
     // 父类没有无参构造器、只有一个可用的：形参加在前面、调用 `super(...)`
