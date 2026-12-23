@@ -2605,11 +2605,14 @@ fn assist_generate_accessors_keep_uppercase_second_char() {
         "第二位大写的名字不做首字母大写: {text}"
     );
 
-    // 两位都是小写、以及全大写缩写：照旧大写首字母
-    let fx = fixture("class C {\n    private int count;\n    private String url;\n    $0\n}\n");
+    // 第二个字符不是大写字母（小写、数字、下划线）：照旧大写首字母
+    let fx = fixture(
+        "class C {\n    private int count;\n    private int x1;\n    private String a_b;\n    $0\n}\n",
+    );
     let text = assist(&fx, "generate_getters_setters").unwrap();
-    assert!(text.contains("public int getCount() {"), "{text}");
-    assert!(text.contains("public void setUrl(String url) {"), "{text}");
+    for method in ["getCount()", "setCount(int count)", "getX1()", "getA_b()"] {
+        assert!(text.contains(method), "{method}: {text}");
+    }
 }
 
 #[test]

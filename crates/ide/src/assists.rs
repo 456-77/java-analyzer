@@ -227,20 +227,13 @@ fn capitalize(name: &str) -> String {
     }
 }
 
-/// 访问器名字里的属性名（JavaBeans `Introspector.decapitalize` 的逆操作）：只把
-/// 「小写首字母 + 大写第二字母」的名字原样保留，其余首字母大写。
+/// 访问器名字里的属性名（JavaBeans `Introspector.decapitalize` 的逆操作）：第二个字符是大写的名字
+/// 原样保留（`pId` → `getpId`），`decapitalize` 才能还原；其余首字母大写（`x1` → `getX1`）。
 fn bean_property(name: &str) -> String {
-    let mut chars = name.chars();
-    let (first, second) = (chars.next(), chars.next());
-    if let (Some(f), Some(s)) = (first, second) {
-        if f.is_lowercase() && !s.is_lowercase() {
-            return name.to_owned();
-        }
-    }
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(f) => f.to_uppercase().chain(chars).collect(),
-        None => String::new(),
+    if name.chars().nth(1).is_some_and(char::is_uppercase) {
+        name.to_owned()
+    } else {
+        capitalize(name)
     }
 }
 
@@ -626,9 +619,6 @@ fn generate_accessors(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut getters: Vec<Vec<String>> = Vec::new();
     let mut setters: Vec<Vec<String>> = Vec::new();
     for field in fields_of(&decl).into_iter().filter(|f| !f.is_static) {
-        // JavaBeans: 只把首字母从小写变大写；第二位已是大写（或非字母）的名字保持原样，
-        // `pCustomerIdList` 生成 `getpCustomerIdList()` 而不是无法与 `getPCustomerIdList()`
-        // 配对的 `getPCustomerIdList()`（IntelliJ 同此惯例）。
         let property = bean_property(&field.name);
         let getter = if field.ty == "boolean" {
             format!("is{property}")

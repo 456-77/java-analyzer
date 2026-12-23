@@ -11,7 +11,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use super::{capitalize, Assist, AssistCtx, AssistKind};
+use super::{bean_property, Assist, AssistCtx, AssistKind};
 use crate::{FileId, SourceChange};
 
 fn simple_receiver(expr: &ast::Expr) -> bool {
@@ -179,7 +179,7 @@ pub(super) fn encapsulate_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         "[]".repeat(declarator.extra_dims())
     );
     let field_name = name.text().to_string();
-    let property = capitalize(&field_name);
+    let property = bean_property(&field_name);
     let getter = if ty_text == "boolean" {
         format!("is{property}")
     } else {
