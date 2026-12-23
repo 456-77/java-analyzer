@@ -146,11 +146,13 @@ impl ProjectGraph {
         })
     }
 
-    /// 工程里用到的最高语言级别，用作全局默认。
-    pub fn max_language_level(&self) -> Option<u32> {
+    /// `modules` 选中的模块里用到的最高语言级别，用作不属于任何模块的文件的默认。
+    pub fn max_language_level(&self, modules: impl Fn(ModuleId) -> bool) -> Option<u32> {
         self.modules
             .iter()
-            .flat_map(|m| [m.language_level, m.test_language_level])
+            .enumerate()
+            .filter(|(idx, _)| modules(ModuleId(*idx as u32)))
+            .flat_map(|(_, m)| [m.language_level, m.test_language_level])
             .flatten()
             .max()
     }

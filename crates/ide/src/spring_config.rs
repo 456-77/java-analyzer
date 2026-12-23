@@ -135,7 +135,7 @@ fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfi
             .or_default()
             .push(site);
     }
-    let set = MetadataSet::load(db);
+    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource));
     // 和配置键的引用一样：Java 文件所在的模块能看到这个配置文件才算（测试模块也看得到主源码的配置）
     let mut sees_resource: HashMap<Option<ModuleId>, bool> = HashMap::new();
     let mut keys = Vec::with_capacity(properties.len());
@@ -181,7 +181,7 @@ fn java_file_associations(db: &dyn Db, file: SourceFile) -> SpringConfigAssociat
         base_db::file_entry(db, file_id).map(|entry| entry.kind),
         Some(FileKind::Workspace { .. })
     );
-    let set = MetadataSet::load(db);
+    let set = MetadataSet::load(db, hir::Platform::of_file(db, file));
     let mut uses = Vec::new();
     for site in file_property_uses(db, file).iter() {
         let (metadata, declarations) = resolve(db, &set, &site.key);

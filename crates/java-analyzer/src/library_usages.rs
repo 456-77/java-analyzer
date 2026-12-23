@@ -95,15 +95,32 @@ pub fn plan(snap: &Snapshot, params: &FindUsagesParams) -> anyhow::Result<Option
         })
         .collect();
     // 一个源文件对应一个最外层类：内部类命中时载入的是外层类的文件
-    let mut hits: BTreeMap<String, (String, u32)> = BTreeMap::new();
+    let mut by_platform: BTreeMap<(bool, u32), BTreeMap<String, (String, u32)>> = BTreeMap::new();
+    let own = snap.analysis.platform_index(position.file_id)?;
     for (outermost, name, container) in found {
-        hits.entry(outermost).or_insert((name, container));
+        let platform = class_paths.locate(container).map_or(0, |(p, _)| p);
+        // 光标所在的平台先挑：几个平台共用的 jar 只搜一次，在这个平台上搜
+        by_platform
+            .entry((platform != own, platform))
+            .or_default()
+            .entry(outermost)
+            .or_insert((name, container));
     }
+    let max_classes = MAX_CLASSES * by_platform.len().max(1);
+    let mut seen = FxHashSet::default();
+    let hits: Vec<(String, u32)> = by_platform
+        .into_values()
+        .flatten()
+        .filter(|(outermost, (_, container))| {
+            seen.insert((class_paths.library_of(*container), outermost.clone()))
+        })
+        .map(|(_, hit)| hit)
+        .collect();
 
-    let complete = hits.len() <= MAX_CLASSES;
+    let complete = hits.len() <= max_classes;
     let decompile = snap.config.user.decompiler.unwrap_or(true);
     // 数据库的快照不能跨线程共享：每个线程分一份自己的
-    let todo: Vec<(String, u32)> = hits.into_values().take(MAX_CLASSES).collect();
+    let todo: Vec<(String, u32)> = hits.into_iter().take(max_classes).collect();
     let threads = rayon::current_num_threads().max(1);
     let chunk_len = todo.len().div_ceil(threads).max(1);
     let chunks: Vec<(Vec<(String, u32)>, ide::Analysis)> = todo

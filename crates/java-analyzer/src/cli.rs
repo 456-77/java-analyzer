@@ -247,12 +247,29 @@ fn analysis_stats_impl(roots: &[PathBuf]) -> anyhow::Result<()> {
             start.elapsed(),
         )
     );
+    // 用其他 JDK 的模块
+    for (idx, jdk) in project.platforms.jdks.iter().enumerate() {
+        let modules: Vec<&str> = project
+            .graph
+            .modules
+            .iter()
+            .zip(&project.platforms.module_platforms)
+            .filter(|(_, platform)| **platform == idx as u32 + 1)
+            .map(|(module, _)| module.name.as_str())
+            .collect();
+        println!(
+            "  JDK: {} ({}): {}",
+            jdk.version,
+            jdk.home.display(),
+            modules.join(", ")
+        );
+    }
     for message in &project.messages {
         println!("  {}{message}", base_db::trs!("注意: ", "Note: "));
     }
 
     let start = Instant::now();
-    let class_path = project_model::build_class_paths(&project.graph);
+    let class_path = project_model::build_class_paths(&project.graph, &project.platforms);
     println!(
         "{}",
         base_db::tr!(

@@ -79,7 +79,7 @@ pub(crate) fn complete(
     let Some(cursor) = spring::config_cursor(&resource.name, &resource.text, offset) else {
         return CompletionList::default();
     };
-    let set = MetadataSet::load(db);
+    let set = MetadataSet::load(db, platform);
     let yaml = !resource.name.ends_with(".properties");
     match cursor {
         ConfigCursor::Key {

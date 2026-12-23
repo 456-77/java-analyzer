@@ -103,7 +103,8 @@ pub(crate) fn module_info_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
             );
         }
     }
-    let index = hir::source_class_index(db);
+    let platform = hir::Platform::of_file(db, file);
+    let index = hir::source_class_index(db, platform);
     let mut exported: FxHashSet<String> = FxHashSet::default();
     for exports in body.exports() {
         let Some(name) = exports.name() else {
@@ -111,7 +112,7 @@ pub(crate) fn module_info_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
         };
         let text = name.text();
         let package = name.segments().join("/");
-        if !hir::package_classes(db, hir::Platform::of_file(db, file), &package)
+        if !hir::package_classes(db, platform, &package)
             .iter()
             .any(|class| index.get(&format!("{package}/{class}")).is_some())
         {

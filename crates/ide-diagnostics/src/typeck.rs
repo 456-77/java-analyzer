@@ -4695,7 +4695,11 @@ fn type_args_conflict(
         // 多版本 jar 时，permits 解析到的那一份未必是 javac 用的那一份
         if seen.len() > 32
             || class.is_copy()
-            || hir::has_copies(db, &class.binary_name(db))
+            || hir::has_copies(
+                db,
+                hir::Platform::of_class(db, class),
+                &class.binary_name(db),
+            )
             || hir::has_versioned_copy(db, class)
         {
             return false;

@@ -490,7 +490,7 @@ pub(super) fn import_static_member(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let file_tree = hir::item_tree(ctx.db, ctx.file);
     let package = file_tree.package.as_str();
     let mut owners: Vec<((bool, bool), String, String)> = Vec::new();
-    for class in static_member_owners(db, &name) {
+    for class in static_member_owners(db, hir::Platform::of_file(db, ctx.file), &name) {
         // 只提供这个文件看得到的那一份类
         let Some(class) = hir::lookup_class_from(db, Some(ctx.file), &class.binary_name(db))
             .filter(|&class| hir::is_preferred_from(db, ctx.file, class))

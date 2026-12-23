@@ -50,7 +50,7 @@ pub(crate) fn duplicate_class_diagnostics(
     // 本文件所在的编译上下文；拿不到（散落文件之外的角色异常）时只查同一个编译单元里的重复
     let own =
         base_db::file_entry(db, file.file_id(db)).and_then(|entry| compile_context(entry.kind));
-    let index = hir::source_class_index(db);
+    let index = hir::source_class_index(db, hir::Platform::of_file(db, file));
     let mut seen: FxHashSet<String> = FxHashSet::default();
 
     for decl in cu.type_decls() {

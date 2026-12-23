@@ -40,7 +40,9 @@ pub(crate) fn primitive_patterns_enabled(db: &dyn Db, file: SourceFile) -> bool 
 fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
     let ws = workspace(db);
     let project = ws.project(db);
-    let jdk = project.jdk.as_ref().map(|jdk| jdk.version);
+    let class_paths = ws.class_paths(db);
+    let platform = hir::Platform::of_file(db, file).index();
+    let jdk = class_paths.jdk(project, platform).map(|jdk| jdk.version);
     match ws.files(db).get(file.file_id(db))?.kind {
         FileKind::Workspace {
             module: Some(module),
@@ -59,7 +61,9 @@ fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
             })
         }
         FileKind::Workspace { module: None, .. } => Some(Level {
-            level: project.max_language_level().or(jdk)?,
+            level: project
+                .max_language_level(|module| class_paths.plan().module_platform(module) == platform)
+                .or(jdk)?,
             preview: false,
             jdk,
             module: None,

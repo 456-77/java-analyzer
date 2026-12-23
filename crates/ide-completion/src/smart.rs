@@ -690,12 +690,12 @@ pub(crate) fn annotation_value_extras(acc: &mut Completions, ctx: &CompletionCon
         .into_iter()
         .filter(|name| Completions::matches(ctx, name))
         .map(|name| {
-            let key = if package.is_empty() {
+            let name = if package.is_empty() {
                 name.to_string()
             } else {
                 format!("{package}/{name}")
             };
-            (SmolStr::new(key), -1)
+            (ClassId::primary(db, ctx.platform, &name).key(db), -1)
         });
     let listed = acc.items.iter().filter_map(|item| match &item.resolve {
         Some(CompletionResolve::Class { binary_name }) => Some((binary_name.clone(), 0)),

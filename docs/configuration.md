@@ -106,7 +106,8 @@ regardless of its version.
 1. Determine the requested JDK version from Maven's `maven-toolchains-plugin`
    `<toolchains><jdk><version>` (the lower bound of a range such as `[1.8,9)`), if set.
    Otherwise use the highest language level among all modules, including test sources.
-   A workspace shares one JDK.
+   The modules of a workspace folder share one JDK; for several folders see
+   [Multi-root workspaces](#multi-root-workspaces).
 2. The default JDK is a valid `JAVA_HOME`, or the JDK of the first `java` on `PATH` when
    there is no valid `JAVA_HOME`. Use it immediately if it has the exact requested
    version. Otherwise look at the default JDK, the JDK on `PATH`, and the locations below
@@ -197,9 +198,21 @@ Generated source directories under `target/generated-sources/` and
 
 ## Multi-root workspaces
 
-Each workspace folder is imported independently, then the module graphs are merged and
-shared jars indexed once. The first folder with an explicit JDK in `java-analyzer.toml`
-takes precedence, followed by `jdkHome` and then automatic selection across all modules.
+Each workspace folder is imported independently, then the module graphs are merged. The same
+applies to several independent projects found in one folder. The first folder with an explicit
+JDK in `java-analyzer.toml` takes precedence, followed by `jdkHome`; either is used for all
+folders.
+
+Without an explicit JDK, each folder uses the JDK it would get when opened alone (see
+[JDK selection](#jdk-selection)), so a Java 8 project next to a Java 21 project gets Java 8
+diagnostics, completion and navigation. Folders that belong together share one JDK, the one
+for the highest version any of them requests: a module of one depends on a module of the other
+(including links by coordinates, below), or both import the same module or source directory.
+
+Find Usages, Go to Implementation and the type hierarchy of a JDK or library class cover all
+folders, whichever JDK they use. Each additional JDK costs the memory and indexing time of its
+classes. The language server's `projectClasspath` result and debugging use the JDK selected for
+the highest version in the whole workspace.
 
 A dependency on a module in another workspace folder points to that module's sources.
 The dependency can be unpublished or unresolved in the local repository, and the target

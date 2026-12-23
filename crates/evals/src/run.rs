@@ -126,7 +126,7 @@ impl Env {
             libraries: Vec::new(),
             jdk: Some(jdk),
         };
-        let class_path = project_model::build_class_paths(&graph);
+        let class_path = project_model::build_class_paths(&graph, &Default::default());
         Ok(Env {
             graph: Arc::new(graph),
             class_path: Arc::new(class_path),
@@ -328,7 +328,10 @@ impl Env {
         let class_path = if graph.libraries.is_empty() {
             self.class_path.clone()
         } else {
-            Arc::new(project_model::build_class_paths(&graph))
+            Arc::new(project_model::build_class_paths(
+                &graph,
+                &Default::default(),
+            ))
         };
 
         let project = Arc::new(graph);
@@ -466,7 +469,7 @@ fn describe_target(scenario: &Scenario, target: &NavigationTarget) -> String {
                 target.name
             )
         }
-        NavFile::LibraryModule { module } => format!("module {module}"),
+        NavFile::LibraryModule { module, .. } => format!("module {module}"),
         NavFile::Library { class, member, .. } => match member {
             Some(member) => format!("lib {}#{}", class.replace(['/', '$'], "."), member.name),
             None => format!("lib {}", class.replace(['/', '$'], ".")),
@@ -728,7 +731,7 @@ impl Checker<'_> {
                     }
                     Target::Module(name) => {
                         let hit = found.iter().any(|t| {
-                            matches!(&t.file, NavFile::LibraryModule { module } if module == name)
+                            matches!(&t.file, NavFile::LibraryModule { module, .. } if module == name)
                         });
                         if !hit {
                             return Err(format!("没有跳到库里的模块 {name}，实际: {actual:?}"));

@@ -2737,7 +2737,7 @@ fn type_to_new_file_edit(
                 class != at.class && class_data(db, class).is_some_and(|data| data.is_source)
             })
     };
-    let file_exists = hir::source_class_index(db)
+    let file_exists = hir::source_class_index(db, platform)
         .iter_all()
         .any(|(_, file, _)| file.name(db).as_str() == name && file.dir(db) == at.file.dir(db));
     if source_class_exists(&simple) || source_class_exists(name) || file_exists {

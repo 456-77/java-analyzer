@@ -159,11 +159,7 @@ fn plain_paragraph(markdown: &str) -> bool {
         && !markdown.lines().any(block_start)
 }
 
-pub(crate) fn hover_for_definition(
-    db: &dyn Db,
-    platform: hir::Platform,
-    def: &Definition,
-) -> HoverResult {
+pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult {
     let container = match def {
         Definition::Class(class) => {
             let name = class.binary_name(db);
@@ -182,7 +178,7 @@ pub(crate) fn hover_for_definition(
         }),
         _ => None,
     };
-    let mut signature = definition_signature(db, platform, def);
+    let mut signature = definition_signature(db, crate::platform_of(db, def), def);
     // 常量变量带上值：`static final int MAX = 100`
     let constant = match def {
         Definition::Field(field) => hir::field_constant(db, *field),
@@ -387,7 +383,9 @@ fn location_line(db: &dyn Db, file: base_db::SourceFile, def: &Definition) -> Op
                 ws.files(db).get(file.file_id(db)).map(|entry| entry.kind),
                 Some(base_db::FileKind::Library { container: None })
             );
-            if unknown_jar && ws.class_paths(db).is_shadowed_any(&class.binary_name(db)) {
+            let platform = hir::Platform::of_class(db, class).index();
+            let class_path = ws.class_paths(db).view(platform);
+            if unknown_jar && class_path.is_shadowed(&class.binary_name(db)) {
                 return None;
             }
             container
@@ -395,10 +393,10 @@ fn location_line(db: &dyn Db, file: base_db::SourceFile, def: &Definition) -> Op
     };
     let jar = ws.class_paths(db).container_path_at(container)?;
     // JDK 自己的 jar 也可能被列成依赖，路径里可能带 `..`（手动配置的相对 classpath）
-    if project
-        .jdk
-        .as_ref()
-        .is_some_and(|jdk| lexically_normal(jar).starts_with(lexically_normal(&jdk.home)))
+    if ws
+        .class_paths(db)
+        .jdks(project)
+        .any(|jdk| lexically_normal(jar).starts_with(lexically_normal(&jdk.home)))
     {
         return None;
     }
@@ -453,7 +451,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
         return Some(found);
     }
     if let Some((range, def)) = definition_at(db, file, position.offset) {
-        let mut info = hover_for_definition(db, crate::platform_at(db, position.file_id), &def);
+        let mut info = hover_for_definition(db, &def);
         // 调用处：签名换成代入了接收者和推断出的类型实参之后的样子，声明的签名放在下面
         if let Definition::Method(method) = def {
             if let Some(instantiated) = instantiated_signature(db, file, position.offset, method)

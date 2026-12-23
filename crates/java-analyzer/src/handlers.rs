@@ -52,7 +52,9 @@ fn snippet_text(text: &str, indent: &str) -> String {
     out
 }
 
-fn key_from_data(data: Option<&serde_json::Value>) -> anyhow::Result<ide::DefKey> {
+fn key_from_data(
+    data: Option<&serde_json::Value>,
+) -> anyhow::Result<(ide::DefKey, Option<ide::FileId>)> {
     data.and_then(proto::def_key_from_json)
         .context(base_db::trs!(
             "条目缺少有效的 data 字段",
@@ -116,7 +118,10 @@ pub fn completion(
                     tags: item
                         .deprecated
                         .then(|| vec![lsp::CompletionItemTag::DEPRECATED]),
-                    data: item.resolve.as_ref().map(proto::def_key_to_json),
+                    data: item
+                        .resolve
+                        .as_ref()
+                        .map(|key| proto::def_key_to_json(key, Some(position.file_id))),
                     ..Default::default()
                 }
             })
@@ -131,10 +136,10 @@ pub fn completion_resolve(
     snap: Snapshot,
     mut item: lsp::CompletionItem,
 ) -> anyhow::Result<lsp::CompletionItem> {
-    let Some(key) = item.data.as_ref().and_then(proto::def_key_from_json) else {
+    let Some((key, from)) = item.data.as_ref().and_then(proto::def_key_from_json) else {
         return Ok(item);
     };
-    if let Some(info) = snap.analysis.resolve_completion(&key)? {
+    if let Some(info) = snap.analysis.resolve_completion(&key, from)? {
         if !info.signature.is_empty() {
             item.detail = Some(info.signature.clone());
         }
@@ -815,7 +820,9 @@ pub fn call_hierarchy_prepare(
     };
     let items = proto::nav_locations(&snap, &navs, LIBRARY_BUDGET)?
         .into_iter()
-        .map(|(idx, location)| proto::call_hierarchy_item(&navs[idx], location))
+        .map(|(idx, location)| {
+            proto::call_hierarchy_item(&navs[idx], location, Some(position.file_id))
+        })
         .collect();
     Ok(Some(items))
 }
@@ -824,8 +831,8 @@ pub fn incoming_calls(
     snap: Snapshot,
     params: lsp::CallHierarchyIncomingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp::CallHierarchyIncomingCall>>> {
-    let key = key_from_data(params.item.data.as_ref())?;
-    let calls = snap.analysis.incoming_calls(&key)?;
+    let (key, from) = key_from_data(params.item.data.as_ref())?;
+    let calls = snap.analysis.incoming_calls(&key, from)?;
     let mut res = Vec::with_capacity(calls.len());
     for call in calls {
         // 调用点位于调用者的文件里
@@ -837,7 +844,7 @@ pub fn incoming_calls(
             continue;
         };
         res.push(lsp::CallHierarchyIncomingCall {
-            from: proto::call_hierarchy_item(&call.target, location),
+            from: proto::call_hierarchy_item(&call.target, location, from),
             from_ranges: call.ranges.iter().map(|range| doc.range(*range)).collect(),
         });
     }
@@ -848,14 +855,14 @@ pub fn outgoing_calls(
     snap: Snapshot,
     params: lsp::CallHierarchyOutgoingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp::CallHierarchyOutgoingCall>>> {
-    let key = key_from_data(params.item.data.as_ref())?;
+    let (key, from) = key_from_data(params.item.data.as_ref())?;
     // 调用点位于被查询方法自己的文件里。依赖库里的方法（物化出来的源码或桩代码不在 VFS 里）
     // 没有方法体可分析，没有向外的调用
     let Ok(file_id) = snap.file_id(&params.item.uri) else {
         return Ok(Some(Vec::new()));
     };
     let doc = snap.doc(file_id)?;
-    let calls = snap.analysis.outgoing_calls(&key)?;
+    let calls = snap.analysis.outgoing_calls(&key, from)?;
     let mut res = Vec::with_capacity(calls.len());
     let mut budget = LIBRARY_BUDGET;
     for call in calls {
@@ -869,7 +876,7 @@ pub fn outgoing_calls(
             continue;
         };
         res.push(lsp::CallHierarchyOutgoingCall {
-            to: proto::call_hierarchy_item(&call.target, location),
+            to: proto::call_hierarchy_item(&call.target, location, from),
             from_ranges: call.ranges.iter().map(|range| doc.range(*range)).collect(),
         });
     }
@@ -883,10 +890,11 @@ pub fn outgoing_calls(
 fn type_items(
     snap: &Snapshot,
     navs: Vec<NavigationTarget>,
+    from: Option<ide::FileId>,
 ) -> anyhow::Result<Vec<lsp::TypeHierarchyItem>> {
     Ok(proto::nav_locations(snap, &navs, LIBRARY_BUDGET)?
         .into_iter()
-        .map(|(idx, location)| proto::type_hierarchy_item(&navs[idx], location))
+        .map(|(idx, location)| proto::type_hierarchy_item(&navs[idx], location, from))
         .collect())
 }
 
@@ -898,25 +906,25 @@ pub fn type_hierarchy_prepare(
     let Some(navs) = snap.analysis.prepare_type_hierarchy(position)? else {
         return Ok(None);
     };
-    Ok(Some(type_items(&snap, navs)?))
+    Ok(Some(type_items(&snap, navs, Some(position.file_id))?))
 }
 
 pub fn supertypes(
     snap: Snapshot,
     params: lsp::TypeHierarchySupertypesParams,
 ) -> anyhow::Result<Option<Vec<lsp::TypeHierarchyItem>>> {
-    let key = key_from_data(params.item.data.as_ref())?;
-    let navs = snap.analysis.supertypes(&key)?;
-    Ok(Some(type_items(&snap, navs)?))
+    let (key, from) = key_from_data(params.item.data.as_ref())?;
+    let navs = snap.analysis.supertypes(&key, from)?;
+    Ok(Some(type_items(&snap, navs, from)?))
 }
 
 pub fn subtypes(
     snap: Snapshot,
     params: lsp::TypeHierarchySubtypesParams,
 ) -> anyhow::Result<Option<Vec<lsp::TypeHierarchyItem>>> {
-    let key = key_from_data(params.item.data.as_ref())?;
-    let navs = snap.analysis.subtypes(&key)?;
-    Ok(Some(type_items(&snap, navs)?))
+    let (key, from) = key_from_data(params.item.data.as_ref())?;
+    let navs = snap.analysis.subtypes(&key, from)?;
+    Ok(Some(type_items(&snap, navs, from)?))
 }
 
 // ---------------------------------------------------------------------------

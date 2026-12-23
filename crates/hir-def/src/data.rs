@@ -1,7 +1,9 @@
 //! 统一的签名模型：源码和 class 文件都降为这里的结构，上层不关心符号的来源。
 
-use base_db::Db;
+use base_db::{workspace, Db};
 use smol_str::SmolStr;
+
+use crate::Platform;
 
 pub type Name = SmolStr;
 
@@ -13,6 +15,9 @@ pub type Name = SmolStr;
 /// 同一个二进制名可能有多份声明（多个模块、源码和 jar、多个 jar 里各有一份）。
 /// 按"源码（文件号顺序）→ 类路径（容器顺序）"排在第一位的那份是**主副本**，它的 id 就是二进制名本身；
 /// 其余的副本各有一个带来源的 id（见 [`CopyOrigin`]），最高位置 1 以便快速区分。
+///
+/// 工作区里有几个平台（JDK）时，每个平台按上面的规则各排各的：平台 0 的 id 和只有一个平台时一样，
+/// 别的平台的 id 后面多一个平台的标记（见 [`base_db::ClassPaths::tag`]）。
 /// 从某个文件出发按名字解析时选哪一份由 `visibility::lookup_class_from` 决定。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ClassId(u32);
@@ -27,23 +32,73 @@ pub enum CopyOrigin {
 }
 
 /// 驻留键里二进制名和来源之间的分隔符：二进制名里不会出现。
-const COPY_SEPARATOR: char = '\0';
+pub(crate) const COPY_SEPARATOR: char = '\0';
+
+/// 来源后面、平台的标记之前的分隔符（只在平台 0 以外的 id 里有）。
+const PLATFORM_SEPARATOR: char = '@';
 
 impl ClassId {
     const COPY_BIT: u32 = 1 << 31;
+    /// 键里带平台的标记
+    const PLATFORM_BIT: u32 = 1 << 30;
+    const FLAGS: u32 = Self::COPY_BIT | Self::PLATFORM_BIT;
 
-    /// 由二进制名构造主副本的 id。注意：这并不检查类是否存在，存在性用 `lookup_class`。
-    pub fn from_binary_name(db: &dyn Db, binary_name: &str) -> ClassId {
-        ClassId(db.interner().intern(binary_name))
+    /// 二进制名 `binary_name` 在平台 `platform` 上的主副本的 id。注意：这并不检查类是否存在，
+    /// 存在性用 `lookup_class`。
+    pub fn primary(db: &dyn Db, platform: Platform, binary_name: &str) -> ClassId {
+        match Self::tag(db, platform) {
+            None => ClassId(db.interner().intern(binary_name)),
+            Some(tag) => {
+                let key = format!("{binary_name}{COPY_SEPARATOR}{PLATFORM_SEPARATOR}{tag}");
+                ClassId(db.interner().intern(&key) | Self::PLATFORM_BIT)
+            }
+        }
     }
 
-    /// 非主副本的 id。
-    pub(crate) fn copy(db: &dyn Db, binary_name: &str, origin: CopyOrigin) -> ClassId {
-        let key = match origin {
+    /// 平台 0 的不用问类路径：名字解析的热路径上，每多一条依赖，每次编辑后都要多核对一次。
+    fn tag(db: &dyn Db, platform: Platform) -> Option<&str> {
+        match platform.index() {
+            0 => None,
+            index => workspace(db).class_paths(db).tag(index),
+        }
+    }
+
+    /// 平台 `platform` 上非主副本的 id。
+    pub(crate) fn copy(
+        db: &dyn Db,
+        platform: Platform,
+        binary_name: &str,
+        origin: CopyOrigin,
+    ) -> ClassId {
+        let mut key = match origin {
             CopyOrigin::Source(file) => format!("{binary_name}{COPY_SEPARATOR}s{file}"),
-            CopyOrigin::Container(idx) => format!("{binary_name}{COPY_SEPARATOR}c{idx}"),
+            CopyOrigin::Container(idx) => {
+                // 键里是平台内的下标：别的平台加库不会让它指到另一个容器
+                let class_paths = workspace(db).class_paths(db);
+                let local = class_paths.locate(idx).map_or(idx, |(_, local)| local);
+                format!("{binary_name}{COPY_SEPARATOR}c{local}")
+            }
         };
-        ClassId(db.interner().intern(&key) | Self::COPY_BIT)
+        let mut flags = Self::COPY_BIT;
+        if let Some(tag) = Self::tag(db, platform) {
+            key.push(PLATFORM_SEPARATOR);
+            key.push_str(tag);
+            flags |= Self::PLATFORM_BIT;
+        }
+        ClassId(db.interner().intern(&key) | flags)
+    }
+
+    /// 类所在的平台；它的 JDK 已经没有哪个根在用时为 `None`。
+    pub(crate) fn platform(self, db: &dyn Db) -> Option<Platform> {
+        if self.0 & Self::PLATFORM_BIT == 0 {
+            return Some(Platform::of_workspace(db));
+        }
+        let key = self.raw_key(db);
+        let (_, tag) = key.rsplit_once(PLATFORM_SEPARATOR)?;
+        workspace(db)
+            .class_paths(db)
+            .platform_of_tag(tag)
+            .map(Platform::from_index)
     }
 
     /// 是不是非主副本（同名的类有多份声明，这是不排在第一位的某一份）。
@@ -56,38 +111,36 @@ impl ClassId {
         if !self.is_copy() {
             return None;
         }
-        let key = db.interner().lookup(self.0 & !Self::COPY_BIT);
+        let key = self.raw_key(db);
         let (_, origin) = key.split_once(COPY_SEPARATOR)?;
+        let origin = match origin.split_once(PLATFORM_SEPARATOR) {
+            Some((origin, _)) => origin,
+            None => origin,
+        };
         let (kind, num) = origin.split_at(1);
         let num: u32 = num.parse().ok()?;
         match kind {
             "s" => Some(CopyOrigin::Source(num)),
-            "c" => Some(CopyOrigin::Container(num)),
+            "c" => {
+                let platform = self.platform(db)?;
+                Some(CopyOrigin::Container(
+                    workspace(db).class_paths(db).global(platform.index(), num),
+                ))
+            }
             _ => None,
         }
     }
 
-    /// 能还原成这个 id 的字符串（主副本就是二进制名），用于在协议数据里引用一个类。
-    /// 用 [`ClassId::from_key`] 还原。
-    pub fn key(self, db: &dyn Db) -> SmolStr {
-        db.interner().lookup(self.0 & !Self::COPY_BIT)
-    }
-
-    /// [`ClassId::key`] 的逆操作。不检查类是否存在。
-    pub fn from_key(db: &dyn Db, key: &str) -> ClassId {
-        let id = db.interner().intern(key);
-        if key.contains(COPY_SEPARATOR) {
-            ClassId(id | Self::COPY_BIT)
-        } else {
-            ClassId(id)
-        }
+    /// 驻留的字符串。
+    pub(crate) fn raw_key(self, db: &dyn Db) -> SmolStr {
+        db.interner().lookup(self.0 & !Self::FLAGS)
     }
 
     pub fn binary_name(self, db: &dyn Db) -> SmolStr {
-        if !self.is_copy() {
+        if self.0 & Self::FLAGS == 0 {
             return db.interner().lookup(self.0);
         }
-        let key = db.interner().lookup(self.0 & !Self::COPY_BIT);
+        let key = self.raw_key(db);
         match key.split_once(COPY_SEPARATOR) {
             Some((name, _)) => SmolStr::new(name),
             None => key,

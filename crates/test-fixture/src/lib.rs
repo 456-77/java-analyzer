@@ -192,7 +192,7 @@ mod tests {
     fn language_level_applies_to_fixture_files() {
         let fx = fixture_with_level("class Main {}", 6);
         let project = workspace(&fx.db).project(&fx.db);
-        assert_eq!(project.max_language_level(), Some(6));
+        assert_eq!(project.max_language_level(|_| true), Some(6));
     }
 
     #[test]

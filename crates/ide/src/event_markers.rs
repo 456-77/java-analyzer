@@ -851,8 +851,8 @@ fn listener_annotation_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
 #[salsa::tracked]
 fn application_listener_files(db: &dyn Db) -> Arc<FxHashSet<FileId>> {
     Arc::new(
-        class_copies(db, APPLICATION_LISTENER)
-            .into_iter()
+        hir::Platform::all(db)
+            .flat_map(|platform| class_copies(db, platform, APPLICATION_LISTENER))
             .flat_map(|(class, _)| source_subclasses(db, class))
             .filter_map(|class| Some(class_source_file(db, class)?.file_id(db)))
             .collect(),

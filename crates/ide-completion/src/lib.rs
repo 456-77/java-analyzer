@@ -461,21 +461,22 @@ fn type_position_usage(ctx: &CompletionContext<'_>) -> rustc_hash::FxHashMap<Str
 }
 
 /// 把延迟解析数据还原成定义（用于取文档和完整签名）。
+/// `from` 见 [`hir::class_by_key`]。
 pub fn resolve_definition(
     db: &dyn Db,
-    platform: hir::Platform,
+    from: hir::Platform,
     resolve: &CompletionResolve,
 ) -> Option<Definition> {
     match resolve {
-        CompletionResolve::Class { binary_name } => {
-            hir::class_by_key(db, platform, binary_name).map(Definition::Class)
-        }
+        CompletionResolve::Class { binary_name } => hir::class_by_key(db, from, binary_name)
+            .or_else(|| hir::jdk_class_by_key(db, from, binary_name))
+            .map(Definition::Class),
         CompletionResolve::Method { class, idx } => {
-            let class = hir::class_by_key(db, platform, class)?;
+            let class = hir::class_by_key(db, from, class)?;
             Some(Definition::Method(MethodId { class, idx: *idx }))
         }
         CompletionResolve::Field { class, idx } => {
-            let class = hir::class_by_key(db, platform, class)?;
+            let class = hir::class_by_key(db, from, class)?;
             Some(Definition::Field(FieldId { class, idx: *idx }))
         }
         CompletionResolve::ConfigKey { .. } => None,

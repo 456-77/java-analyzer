@@ -39,7 +39,7 @@ pub(crate) fn complete(db: &dyn Db, file: SourceFile, offset: TextSize) -> Optio
     }
     items.sort_by(|a, b| a.label.cmp(&b.label));
     // 配置元数据里已知、配置文件里还没写的键（有默认值或由框架提供），排在写过的键后面
-    let set = spring_metadata::MetadataSet::load(db);
+    let set = spring_metadata::MetadataSet::load(db, hir::Platform::of_file(db, file));
     let written: rustc_hash::FxHashSet<String> =
         items.iter().map(|i| spring::canonical(&i.label)).collect();
     let mut known = Vec::new();

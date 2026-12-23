@@ -137,13 +137,26 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
             }
         }
     }
-    let mut all_containers = BitSet::with_len(container_count);
-    for idx in 0..container_count {
-        all_containers.insert(idx);
-    }
+    // 每个平台自己的全部容器，和其中谁都能看到的
+    let platforms: Vec<(BitSet, BitSet)> = (0..class_path.platform_count() as u32)
+        .map(|platform| {
+            let mut all = BitSet::with_len(container_count);
+            let mut everyones = BitSet::with_len(container_count);
+            let count = class_path.view(platform).container_count() as u32;
+            for idx in (0..count).map(|local| class_path.global(platform, local) as usize) {
+                all.insert(idx);
+                if shared.contains(idx) {
+                    everyones.insert(idx);
+                }
+            }
+            (all, everyones)
+        })
+        .collect();
 
     let mut index = VisibilityIndex::default();
     for (idx, module) in project.modules.iter().enumerate() {
+        let platform = class_path.plan().module_platform(ModuleId(idx as u32));
+        let (all_containers, shared) = &platforms[platform as usize];
         let sight = |test: bool| {
             let mut sight = Sight {
                 all: false,
@@ -178,6 +191,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                             .and_then(|jar| jar_containers.get(jar.as_path()))
                             .into_iter()
                             .flatten()
+                            .filter(|container| all_containers.contains(**container))
                         {
                             sight.containers.insert(container);
                             sight.container_ranks.entry(container as u32).or_insert(pos);
@@ -187,7 +201,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
             }
             sight.all = sight.main.is_superset(&all_main)
                 && sight.tests.is_superset(&all_tests)
-                && sight.containers.is_superset(&all_containers);
+                && sight.containers.is_superset(all_containers);
             sight
         };
         index.modules.push([sight(false), sight(true)]);
@@ -274,21 +288,22 @@ pub fn lookup_class_from(
     binary_name: &str,
 ) -> Option<ClassId> {
     // 这里在名字解析的热路径上：索引只取一次，副本的判断和 `has_copies` 相同
-    let index = source_class_index(db);
+    let class_paths = workspace(db).class_paths(db);
     let platform = match from {
-        Some(file) => Platform::of_file(db, file),
+        Some(file) => Platform::of_file_in(db, class_paths.platform_count() as u32, file),
         None => Platform::of_workspace(db),
     };
-    let class_path = workspace(db).class_paths(db).view(platform.index());
+    let index = source_class_index(db, platform);
+    let class_path = class_paths.view(platform.index());
     let source = index.get_with_kind(binary_name);
     let in_class_path = class_path.contains(binary_name);
     if source.is_none() && !in_class_path {
         // 只出现在打开的库源码文件里的类不受限制
-        return crate::library_decls::library_source_index(db)
+        return crate::library_decls::library_source_index(db, platform)
             .get(binary_name)
-            .map(|_| ClassId::from_binary_name(db, binary_name));
+            .map(|_| ClassId::primary(db, platform, binary_name));
     }
-    let primary = ClassId::from_binary_name(db, binary_name);
+    let primary = ClassId::primary(db, platform, binary_name);
     let Some(from) = from else {
         return Some(primary);
     };
@@ -307,7 +322,7 @@ pub fn lookup_class_from(
                 .and_then(|c| {
                     class_in_origin(db, binary_name, ClassOrigin::Binary { container: c })
                 })
-                .or_else(|| crate::binary_class(db, Platform::of_file(db, from), binary_name)),
+                .or_else(|| crate::binary_class(db, platform, binary_name)),
             _ => None,
         };
         return Some(declared.or_else(library).unwrap_or(primary));
@@ -333,8 +348,8 @@ pub fn lookup_class_from(
         .declarations(binary_name)
         .map(|(file, idx)| ClassOrigin::Source { file, idx })
         .chain(
-            class_path
-                .containers_of(binary_name)
+            class_paths
+                .containers_of(platform.index(), binary_name)
                 .map(|container| ClassOrigin::Binary { container }),
         );
     let (_, best) = origins
@@ -404,7 +419,7 @@ impl Sight {
 /// 正好是被挑中的那一份。补全、导入建议用它避免同一个名字出现多次。
 pub fn is_preferred_from(db: &dyn Db, from: SourceFile, class: ClassId) -> bool {
     let name = class.binary_name(db);
-    if !class.is_copy() && !has_copies(db, &name) {
+    if !class.is_copy() && !has_copies(db, Platform::of_class(db, class), &name) {
         return is_visible_from(db, Some(from), class);
     }
     lookup_class_from(db, Some(from), &name) == Some(class)

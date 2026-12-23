@@ -78,7 +78,7 @@ pub fn config_file_diagnostics(db: &dyn Db, resource: &base_db::ResourceFile) ->
     if !spring::is_config_name(&resource.name) {
         return out;
     }
-    let set = MetadataSet::load(db);
+    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource));
     if set.is_empty() {
         return out;
     }

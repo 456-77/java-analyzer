@@ -396,10 +396,14 @@ pub fn simplify_type(ty: &str) -> String {
     out.replace(",  ", ", ")
 }
 
-/// 依赖 jar 里的元数据。只随类路径变化。
+/// 平台 `platform` 的依赖 jar 里的元数据。只随类路径变化。
 #[salsa::tracked]
-pub fn library_metadata(db: &dyn Db) -> Arc<ConfigMetadata> {
-    let class_path = workspace(db).class_paths(db);
+pub fn library_metadata(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    platform: hir::Platform,
+) -> Arc<ConfigMetadata> {
+    let class_path = ws.class_paths(db).view(platform.index());
     let mut out = ConfigMetadata::default();
     let mut hints = Vec::new();
     for (_, bytes) in class_path.read_resources_many(&[
@@ -414,11 +418,15 @@ pub fn library_metadata(db: &dyn Db) -> Arc<ConfigMetadata> {
 
 /// 工作区里的元数据文件（作为资源文件传入）。生成的文件排在手写的前面。
 #[salsa::tracked]
-pub fn resource_metadata(db: &dyn Db) -> Arc<ConfigMetadata> {
-    let resources = workspace(db).resources(db);
+pub fn resource_metadata(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    platform: hir::Platform,
+) -> Arc<ConfigMetadata> {
+    let resources = ws.resources(db);
     let mut files: Vec<_> = resources
         .iter()
-        .filter(|r| is_metadata_name(&r.name))
+        .filter(|r| is_metadata_name(&r.name) && hir::Platform::of_resource(db, r) == platform)
         .collect();
     files.sort_by_key(|r| (r.name != METADATA_FILE, r.file_id));
     let mut out = ConfigMetadata::default();
@@ -489,9 +497,16 @@ fn decl_node(db: &dyn Db, file: base_db::SourceFile, decl: Option<u32>) -> Optio
 
 /// 工作区里 `@ConfigurationProperties` 绑定的键。
 #[salsa::tracked]
-pub fn source_metadata(db: &dyn Db) -> Arc<ConfigMetadata> {
+pub fn source_metadata(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    platform: hir::Platform,
+) -> Arc<ConfigMetadata> {
     let mut out = ConfigMetadata::default();
-    for (_, file) in workspace(db).files(db).workspace_files() {
+    for (_, file) in ws.files(db).workspace_files() {
+        if hir::Platform::of_file(db, file) != platform {
+            continue;
+        }
         let tree = hir::item_tree(db, file);
         for class in &tree.classes {
             let id = hir::class_in_file(db, file, &class.binary_name);
@@ -727,19 +742,20 @@ pub enum KeyMatch<'a> {
     },
 }
 
-/// 全部来源合在一起：源码 > 工作区的元数据文件 > 依赖 jar。
+/// 一个平台的全部来源合在一起：源码 > 工作区的元数据文件 > 依赖 jar。
 #[derive(Debug, Clone)]
 pub struct MetadataSet {
     layers: [Arc<ConfigMetadata>; 3],
 }
 
 impl MetadataSet {
-    pub fn load(db: &dyn Db) -> MetadataSet {
+    pub fn load(db: &dyn Db, platform: hir::Platform) -> MetadataSet {
+        let ws = workspace(db);
         MetadataSet {
             layers: [
-                source_metadata(db),
-                resource_metadata(db),
-                library_metadata(db),
+                source_metadata(db, ws, platform),
+                resource_metadata(db, ws, platform),
+                library_metadata(db, ws, platform),
             ],
         }
     }

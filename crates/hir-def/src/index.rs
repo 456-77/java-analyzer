@@ -1,11 +1,15 @@
 //! 全局类索引：二进制名 → 类的来源与签名；包 → 内容。
 //!
-//! 索引把"工作区源码 + 全部依赖 + JDK"放在一个命名空间里。同一个二进制名可能有多份声明
+//! 索引把"工作区源码 + 全部依赖 + JDK"放在一个命名空间里（有几个平台时每个平台一个，见 `platform`）。同一个二进制名可能有多份声明
 //! （多个模块、源码和 jar、多个 jar），每一份是一个独立的 `ClassId`：按源码 > 依赖 > JDK 的顺序
 //! 排第一的是主副本，`lookup_class` 这类不看上下文的查找返回它；其余副本带着来源（见 `CopyOrigin`）。
 //! 某个文件能看到哪些类、同名时挑哪一份（按模块依赖隔离）由 `visibility` 在解析名字时决定。
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,7 +17,7 @@ use smol_str::SmolStr;
 
 use crate::{
     binary::lower_class_file,
-    data::{ClassData, ClassId, CopyOrigin, DeclIdx, ItemTree, Name},
+    data::{ClassData, ClassId, CopyOrigin, DeclIdx, ItemTree, Name, COPY_SEPARATOR},
     library_decls::{
         library_only_class, library_source_index, merge_library_source, open_library_source,
     },
@@ -353,19 +357,24 @@ pub(crate) fn workspace_class_names(db: &dyn Db) -> Vec<Arc<ClassNamesChunk>> {
         .collect()
 }
 
-pub fn source_class_index(db: &dyn Db) -> Arc<SourceClassIndex> {
-    source_class_index_tracked(db, workspace(db))
+/// 平台 `platform` 的工作区源码里的类。
+pub fn source_class_index(db: &dyn Db, platform: Platform) -> Arc<SourceClassIndex> {
+    source_class_index_tracked(db, workspace(db))[platform.index() as usize].clone()
 }
 
-#[salsa::tracked]
-fn source_class_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<SourceClassIndex> {
-    let mut index = SourceClassIndex::default();
+/// 每个平台的 [`source_class_index`]。名字解析的热路径上每次都要问它：键里不带平台，
+/// 省掉驻留（见 [`lombok_config_files`] 上面的说明）。
+#[salsa::tracked(returns(ref))]
+fn source_class_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Vec<Arc<SourceClassIndex>> {
+    let mut indexes: Vec<SourceClassIndex> = Vec::new();
+    indexes.resize_with(Platform::all(db).len(), Default::default);
     let chunks = workspace_class_names(db);
     let files = chunks.iter().flat_map(|chunk| chunk.files.iter());
     for (file, kind, names) in files {
         let (file, kind) = (*file, *kind);
+        let index = &mut indexes[Platform::of_kind(db, file, kind).index() as usize];
         index.register_package(&names.package);
-        register_backed_packages(&mut index, db, file, kind, &names.package);
+        register_backed_packages(index, db, file, kind, &names.package);
         for (idx, (binary_name, name, top_level)) in names.classes.iter().enumerate() {
             if index.classes.contains_key(binary_name) {
                 index
@@ -387,14 +396,16 @@ fn source_class_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<Sourc
             }
         }
     }
-    for names in index.package_classes.values_mut() {
-        names.sort_unstable();
+    for index in &mut indexes {
+        for names in index.package_classes.values_mut() {
+            names.sort_unstable();
+        }
+        for names in index.backed_subpackages.values_mut() {
+            names.sort_unstable();
+            names.dedup();
+        }
     }
-    for names in index.backed_subpackages.values_mut() {
-        names.sort_unstable();
-        names.dedup();
-    }
-    Arc::new(index)
+    indexes.into_iter().map(Arc::new).collect()
 }
 
 /// 登记文件真正支持的包：源码根下的相对目录就是包；目录无法核对时（散落文件、
@@ -429,55 +440,64 @@ fn register_backed_packages(
     }
 }
 
-/// 按二进制名查找类的主副本；不存在返回 `None`。
+/// 按二进制名查找类在平台 `platform` 上的主副本；不存在返回 `None`。
 ///
 /// 这是不看上下文的全局查找（源码优先，然后按类路径顺序），适合 JDK 里的知名类。
 /// 从某个文件出发解析名字时用 [`crate::lookup_class_from`]，它会选这个文件看得到的那一份。
-/// 读 `platform` 的类路径；现在只有一个平台。
 pub fn lookup_class(db: &dyn Db, platform: Platform, binary_name: &str) -> Option<ClassId> {
-    if source_class_index(db).classes.contains_key(binary_name)
+    if source_class_index(db, platform)
+        .classes
+        .contains_key(binary_name)
         || workspace(db)
             .class_paths(db)
             .view(platform.index())
             .contains(binary_name)
-        || library_source_index(db).get(binary_name).is_some()
+        || library_source_index(db, platform)
+            .get(binary_name)
+            .is_some()
     {
-        Some(ClassId::from_binary_name(db, binary_name))
+        Some(ClassId::primary(db, platform, binary_name))
     } else {
         None
     }
 }
 
-/// 这个二进制名是否有多份声明（多个源码文件、源码和类路径、多个类路径容器）。
-pub fn has_copies(db: &dyn Db, binary_name: &str) -> bool {
-    let index = source_class_index(db);
-    let class_paths = workspace(db).class_paths(db);
+/// 这个二进制名在平台 `platform` 上是否有多份声明（多个源码文件、源码和类路径、多个类路径容器）。
+pub fn has_copies(db: &dyn Db, platform: Platform, binary_name: &str) -> bool {
+    let index = source_class_index(db, platform);
+    let class_path = workspace(db).class_paths(db).view(platform.index());
     if index.classes.contains_key(binary_name) {
-        index.is_shadowed(binary_name) || class_paths.contains_any(binary_name)
+        index.is_shadowed(binary_name) || class_path.contains(binary_name)
     } else {
-        class_paths.is_shadowed_any(binary_name)
+        class_path.is_shadowed(binary_name)
     }
 }
 
-/// 一个二进制名的所有副本 `(id, 来源)`，按全局顺序：源码（文件号顺序）在前，类路径（容器顺序）在后。
-/// 第一个是主副本。
-pub fn class_copies(db: &dyn Db, binary_name: &str) -> Vec<(ClassId, ClassOrigin)> {
-    let index = source_class_index(db);
+/// 一个二进制名在平台 `platform` 上的所有副本 `(id, 来源)`：源码（文件号顺序）在前，类路径
+/// （容器顺序）在后。第一个是主副本。
+pub fn class_copies(
+    db: &dyn Db,
+    platform: Platform,
+    binary_name: &str,
+) -> Vec<(ClassId, ClassOrigin)> {
+    let index = source_class_index(db, platform);
     let class_paths = workspace(db).class_paths(db);
     let mut res = Vec::new();
     for (file, idx) in index.declarations(binary_name) {
         let id = if res.is_empty() {
-            ClassId::from_binary_name(db, binary_name)
+            ClassId::primary(db, platform, binary_name)
         } else {
-            ClassId::copy(db, binary_name, CopyOrigin::Source(file.file_id(db).0))
+            let origin = CopyOrigin::Source(file.file_id(db).0);
+            ClassId::copy(db, platform, binary_name, origin)
         };
         res.push((id, ClassOrigin::Source { file, idx }));
     }
-    for container in class_paths.containers_of_all(binary_name) {
+    for container in class_paths.containers_of(platform.index(), binary_name) {
         let id = if res.is_empty() {
-            ClassId::from_binary_name(db, binary_name)
+            ClassId::primary(db, platform, binary_name)
         } else {
-            ClassId::copy(db, binary_name, CopyOrigin::Container(container))
+            let origin = CopyOrigin::Container(container);
+            ClassId::copy(db, platform, binary_name, origin)
         };
         res.push((id, ClassOrigin::Binary { container }));
     }
@@ -486,29 +506,39 @@ pub fn class_copies(db: &dyn Db, binary_name: &str) -> Vec<(ClassId, ClassOrigin
 
 /// 某个来源里的这个二进制名的 id（主副本或带来源的副本）。这个来源里没有它时返回 `None`。
 pub fn class_in_origin(db: &dyn Db, binary_name: &str, origin: ClassOrigin) -> Option<ClassId> {
-    let index = source_class_index(db);
     match origin {
         ClassOrigin::Source { file, .. } => {
+            let platform = Platform::of_file(db, file);
+            let index = source_class_index(db, platform);
             let (primary, _) = index.get(binary_name)?;
             if primary == file {
-                return Some(ClassId::from_binary_name(db, binary_name));
+                return Some(ClassId::primary(db, platform, binary_name));
             }
             index
                 .shadowed
                 .get(binary_name)?
                 .iter()
                 .any(|(f, _)| *f == file)
-                .then(|| ClassId::copy(db, binary_name, CopyOrigin::Source(file.file_id(db).0)))
+                .then(|| {
+                    let origin = CopyOrigin::Source(file.file_id(db).0);
+                    ClassId::copy(db, platform, binary_name, origin)
+                })
         }
         ClassOrigin::Binary { container } => {
             let class_paths = workspace(db).class_paths(db);
-            let mut containers = class_paths.containers_of_all(binary_name);
+            let (platform, _) = class_paths.locate(container)?;
+            let mut containers = class_paths.containers_of(platform, binary_name);
             let first = containers.next()?;
-            if first == container && !index.classes.contains_key(binary_name) {
-                return Some(ClassId::from_binary_name(db, binary_name));
+            let platform = Platform::from_index(platform);
+            if first == container
+                && !source_class_index(db, platform)
+                    .classes
+                    .contains_key(binary_name)
+            {
+                return Some(ClassId::primary(db, platform, binary_name));
             }
             (first == container || containers.any(|c| c == container))
-                .then(|| ClassId::copy(db, binary_name, CopyOrigin::Container(container)))
+                .then(|| ClassId::copy(db, platform, binary_name, CopyOrigin::Container(container)))
         }
     }
 }
@@ -516,14 +546,15 @@ pub fn class_in_origin(db: &dyn Db, binary_name: &str, origin: ClassOrigin) -> O
 /// 源码文件 `file` 里声明的类 `binary_name` 的 id。
 /// 文件不在工作区类索引里（打开的库源码文件）时是类路径上的那一份（没有时是主副本）。
 pub fn class_in_file(db: &dyn Db, file: SourceFile, binary_name: &str) -> ClassId {
+    let platform = Platform::of_file(db, file);
+    let primary = || ClassId::primary(db, platform, binary_name);
     if let Some(FileKind::Library { container }) = crate::visibility::file_kind_of(db, file) {
         return container
             .and_then(|c| class_in_origin(db, binary_name, ClassOrigin::Binary { container: c }))
-            .or_else(|| binary_class(db, Platform::of_file(db, file), binary_name))
-            .unwrap_or_else(|| ClassId::from_binary_name(db, binary_name));
+            .or_else(|| binary_class(db, platform, binary_name))
+            .unwrap_or_else(primary);
     }
-    let index = source_class_index(db);
-    let primary = || ClassId::from_binary_name(db, binary_name);
+    let index = source_class_index(db, platform);
     match index.get(binary_name) {
         Some((first, _)) if first != file => {
             let declared = index
@@ -531,15 +562,15 @@ pub fn class_in_file(db: &dyn Db, file: SourceFile, binary_name: &str) -> ClassI
                 .then(|| class_in_origin(db, binary_name, ClassOrigin::Source { file, idx: 0 }))
                 .flatten();
             declared
-                .or_else(|| binary_class(db, Platform::of_file(db, file), binary_name))
+                .or_else(|| binary_class(db, platform, binary_name))
                 .unwrap_or_else(primary)
         }
         _ => primary(),
     }
 }
 
-/// 类路径上（按容器顺序第一个）的这个类：库里的类的签名桩、打开的库源码文件对应的是这一份，
-/// 即使工作区源码里也有同名的类。读 `platform` 的类路径；现在只有一个平台。
+/// 平台 `platform` 的类路径上（按容器顺序第一个）的这个类：库里的类的签名桩、打开的库源码文件
+/// 对应的是这一份，即使工作区源码里也有同名的类。
 pub fn binary_class(db: &dyn Db, platform: Platform, binary_name: &str) -> Option<ClassId> {
     let container = workspace(db)
         .class_paths(db)
@@ -579,29 +610,104 @@ pub fn outermost_class(db: &dyn Db, class: ClassId) -> ClassId {
     let name = class.binary_name(db);
     match name.split_once('$') {
         // 外层类没有同名副本时，主副本的外层类也是主副本：不必查索引（访问性检查的热路径上）
-        Some((outer, _)) if !class.is_copy() && !has_copies(db, outer) => {
-            ClassId::from_binary_name(db, outer)
+        Some((outer, _))
+            if !class.is_copy() && !has_copies(db, Platform::of_class(db, class), outer) =>
+        {
+            ClassId::primary(db, Platform::of_class(db, class), outer)
         }
         Some((outer, _)) => sibling_class(db, class, outer).unwrap_or(class),
         None => class,
     }
 }
 
-/// 按 [`ClassId::key`] 找回类；类已经不存在时返回 `None`。
-pub fn class_by_key(db: &dyn Db, platform: Platform, key: &str) -> Option<ClassId> {
-    let id = ClassId::from_key(db, key);
-    if id.is_copy() {
-        class_origin(db, id).map(|_| id)
-    } else {
-        lookup_class(db, platform, key)
+impl ClassId {
+    /// 协议数据里引用一个类的字符串，用 [`class_by_key`] 还原。只有一个平台时主副本就是二进制名。
+    ///
+    /// 有几个平台时写明声明的来源：客户端还原它之前工作区可能变了，同一个名字在别的根里
+    /// 可以是另一个类。源码是文件号，库是 jar 的路径，JDK 的类是 JDK 的标记。
+    pub fn key(self, db: &dyn Db) -> SmolStr {
+        if Platform::all(db).len() == 1 {
+            return self.raw_key(db);
+        }
+        let name = self.binary_name(db);
+        let class_paths = workspace(db).class_paths(db);
+        let origin = match class_origin(db, self) {
+            Some(ClassOrigin::Source { file, .. }) => format!("s{}", file.file_id(db).0),
+            Some(ClassOrigin::Binary { container }) if class_paths.is_jdk_container(container) => {
+                let platform = Platform::of_class(db, self).index();
+                format!("@{}", class_paths.tag(platform).unwrap_or_default())
+            }
+            Some(ClassOrigin::Binary { container }) => {
+                format!("j{:016x}", container_hash(class_paths, container))
+            }
+            None => return name,
+        };
+        SmolStr::new(format!("{name}{COPY_SEPARATOR}{origin}"))
     }
 }
 
+fn container_hash(class_paths: &base_db::ClassPaths, container: u32) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    class_paths.container_path_at(container).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 按 [`ClassId::key`] 找回类；声明已经不存在时返回 `None`，不会换成别处的同名类。
+/// `from` 是拿到键的那个文件现在的平台：键是只有一个平台时发出的，就在这里找。
+pub fn class_by_key(db: &dyn Db, from: Platform, key: &str) -> Option<ClassId> {
+    let Some((name, origin)) = key.split_once(COPY_SEPARATOR) else {
+        return lookup_class(db, from, key);
+    };
+    let class_paths = workspace(db).class_paths(db);
+    let kind = origin.chars().next()?;
+    let value = &origin[kind.len_utf8()..];
+    let container = match kind {
+        's' => {
+            let file = base_db::source_file(db, base_db::FileId(value.parse().ok()?))?;
+            let class = class_in_file(db, file, name);
+            return (class_decl_file(db, class) == Some(file)).then_some(class);
+        }
+        'c' => {
+            let local = value.parse().ok()?;
+            let mut containers = class_paths.containers_of(from.index(), name);
+            containers.find(|c| class_paths.locate(*c) == Some((from.index(), local)))?
+        }
+        'j' => {
+            let hash = u64::from_str_radix(value, 16).ok()?;
+            let others = Platform::all(db).filter(|platform| *platform != from);
+            std::iter::once(from)
+                .chain(others)
+                .flat_map(|platform| class_paths.containers_of(platform.index(), name))
+                .find(|container| container_hash(class_paths, *container) == hash)?
+        }
+        '@' => jdk_container(db, class_paths.platform_of_tag(value)?, name)?,
+        _ => return None,
+    };
+    class_in_origin(db, name, ClassOrigin::Binary { container })
+}
+
+/// 键 `key` 指的 JDK 类在平台 `from` 上的那一份。那个根换了 JDK 之后，类还是同一个类，
+/// 只是成员的下标不能再用。
+pub fn jdk_class_by_key(db: &dyn Db, from: Platform, key: &str) -> Option<ClassId> {
+    let (name, _) = key
+        .split_once(COPY_SEPARATOR)
+        .filter(|(_, origin)| origin.starts_with('@'))?;
+    let container = jdk_container(db, from.index(), name)?;
+    class_in_origin(db, name, ClassOrigin::Binary { container })
+}
+
+fn jdk_container(db: &dyn Db, platform: u32, binary_name: &str) -> Option<u32> {
+    let class_paths = workspace(db).class_paths(db);
+    let mut containers = class_paths.containers_of(platform, binary_name);
+    containers.find(|container| class_paths.is_jdk_container(*container))
+}
+
 pub fn class_origin(db: &dyn Db, id: ClassId) -> Option<ClassOrigin> {
-    if let Some(origin) = id.copy_origin(db) {
+    let platform = id.platform(db)?;
+    if id.is_copy() {
         let name = id.binary_name(db);
-        return match origin {
-            CopyOrigin::Source(file_id) => source_class_index(db)
+        return match id.copy_origin(db)? {
+            CopyOrigin::Source(file_id) => source_class_index(db, platform)
                 .shadowed
                 .get(&name)?
                 .iter()
@@ -609,18 +715,18 @@ pub fn class_origin(db: &dyn Db, id: ClassId) -> Option<ClassOrigin> {
                 .map(|&(file, idx)| ClassOrigin::Source { file, idx }),
             CopyOrigin::Container(container) => workspace(db)
                 .class_paths(db)
-                .containers_of_all(&name)
+                .containers_of(platform.index(), &name)
                 .any(|c| c == container)
                 .then_some(ClassOrigin::Binary { container }),
         };
     }
     let name = id.binary_name(db);
-    if let Some((file, idx)) = source_class_index(db).get(&name) {
+    if let Some((file, idx)) = source_class_index(db, platform).get(&name) {
         return Some(ClassOrigin::Source { file, idx });
     }
     if let Some(container) = workspace(db)
         .class_paths(db)
-        .containers_of_all(&name)
+        .containers_of(platform.index(), &name)
         .next()
     {
         return Some(ClassOrigin::Binary { container });
@@ -717,7 +823,7 @@ fn class_data_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Opti
 }
 
 pub fn package_exists(db: &dyn Db, platform: Platform, package: &str) -> bool {
-    source_class_index(db).packages.contains(package)
+    source_class_index(db, platform).packages.contains(package)
         || workspace(db)
             .class_paths(db)
             .view(platform.index())
@@ -726,7 +832,7 @@ pub fn package_exists(db: &dyn Db, platform: Platform, package: &str) -> bool {
 
 /// 包下的顶层类简单名（源码与二进制合并、去重、排序）。
 pub fn package_classes(db: &dyn Db, platform: Platform, package: &str) -> Vec<Name> {
-    let index = source_class_index(db);
+    let index = source_class_index(db, platform);
     let mut res: Vec<Name> = index
         .package_classes
         .get(package)
@@ -749,7 +855,7 @@ pub fn package_classes(db: &dyn Db, platform: Platform, package: &str) -> Vec<Na
 ///
 /// 源码部分只用目录（或与目录一致的声明）支持的包：一个放错文件的包声明不能造出补全里的包。
 pub fn subpackages(db: &dyn Db, platform: Platform, package: &str) -> Vec<Name> {
-    let index = source_class_index(db);
+    let index = source_class_index(db, platform);
     let mut res: Vec<Name> = index
         .backed_subpackages
         .get(package)
@@ -887,7 +993,8 @@ fn collect_all_supers(db: &dyn Db, id: ClassId) -> Vec<ClassId> {
     res
 }
 
-/// 工作区源码类的"直接子类型"表：父类型 → 直接继承它的源码类。编辑方法体不会让它重算。
+/// 工作区源码类的"直接子类型"表：父类型 → 直接继承它的源码类（和它在同一个平台上）。
+/// 编辑方法体不会让它重算。
 pub fn source_direct_subtypes(db: &dyn Db) -> Arc<FxHashMap<ClassId, Vec<ClassId>>> {
     source_direct_subtypes_tracked(db, workspace(db))
 }
@@ -898,16 +1005,18 @@ fn source_direct_subtypes_tracked(
     _ws: base_db::Workspace,
 ) -> Arc<FxHashMap<ClassId, Vec<ClassId>>> {
     let mut map: FxHashMap<ClassId, Vec<ClassId>> = FxHashMap::default();
-    let index = source_class_index(db);
-    let mut names: Vec<&SmolStr> = index.iter().map(|(name, _, _)| name).collect();
-    names.sort();
-    let decls = names
-        .into_iter()
-        .flat_map(|name| index.declarations(name).map(move |(file, _)| (name, file)));
-    for (binary, file) in decls {
-        let class = class_in_file(db, file, binary);
-        for sup in direct_supers(db, class).iter() {
-            map.entry(*sup).or_default().push(class);
+    for platform in Platform::all(db) {
+        let index = source_class_index(db, platform);
+        let mut names: Vec<&SmolStr> = index.iter().map(|(name, _, _)| name).collect();
+        names.sort();
+        let decls = names
+            .into_iter()
+            .flat_map(|name| index.declarations(name).map(move |(file, _)| (name, file)));
+        for (binary, file) in decls {
+            let class = class_in_file(db, file, binary);
+            for sup in direct_supers(db, class).iter() {
+                map.entry(*sup).or_default().push(class);
+            }
         }
     }
     Arc::new(map)

@@ -31,17 +31,21 @@ struct DirOrigin {
     /// 源码包（sources jar、JDK 的 `src.zip`）；桩代码目录在源码包下载好、桩被换成源码后才有
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sources: Option<PathBuf>,
+    /// 几个根用不同的 JDK 而共用 `binary` 时，每个 JDK 各有一个目录：这个目录是哪个 JDK 的
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jdk: Option<PathBuf>,
     /// 写下记录时 `binary` 的指纹（见 [`fingerprint`]）：jar 在原路径被换掉后对不上
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binary_fingerprint: Option<String>,
 }
 
 impl DirOrigin {
-    fn new(binary: Option<&Path>, sources: Option<PathBuf>) -> DirOrigin {
+    fn new(binary: &Path, jdk: Option<&Path>, sources: Option<PathBuf>) -> DirOrigin {
         DirOrigin {
-            binary: binary.map(Path::to_path_buf),
+            binary: Some(binary.to_path_buf()),
             sources,
-            binary_fingerprint: binary.map(fingerprint),
+            jdk: jdk.map(Path::to_path_buf),
+            binary_fingerprint: Some(fingerprint(binary)),
         }
     }
 }
@@ -62,7 +66,8 @@ pub struct SourceOrigin {
 #[derive(PartialEq, Eq, Hash)]
 struct MaterializeKey {
     outermost: String,
-    container: Option<PathBuf>,
+    container: PathBuf,
+    jdk: Option<PathBuf>,
     decompile: bool,
 }
 
@@ -81,9 +86,9 @@ pub struct LibraryFiles {
     materialized: Mutex<FxHashMap<MaterializeKey, Option<PathBuf>>>,
     /// (归档, 条目) → module-info 物化路径；工程重新导入 / 挂源码时才由 `clear` 失效。
     module_info_paths: Mutex<FxHashMap<ModuleInfoKey, Option<PathBuf>>>,
-    /// 物化后的源文件路径 → 来源容器路径（jar），供 `file_kind` 在打开文件时关联回容器。
+    /// 物化后的源文件路径 → 来源容器路径（jar，和 [`DirOrigin::jdk`]），供 `file_kind` 在打开文件时关联回容器。
     /// 磁盘文件对应的来源 jar 不会因工程重新导入而改变，因此 `clear` 不清空它。
-    path_containers: Mutex<FxHashMap<PathBuf, PathBuf>>,
+    path_containers: Mutex<FxHashMap<PathBuf, (PathBuf, Option<PathBuf>)>>,
     /// 等着下载源码包的 jar，以及请求过的全部 jar（每个 jar 只请求一次）
     wanted_sources: Mutex<(Vec<PathBuf>, rustc_hash::FxHashSet<PathBuf>)>,
 }
@@ -95,8 +100,17 @@ fn fingerprint(path: &Path) -> String {
     fingerprint_salted(path, "")
 }
 
+/// 源码包 `sources` 解压到的目录。
+fn source_fingerprint(sources: &Path, jdk: Option<&Path>) -> String {
+    fingerprint_salted(sources, &jdk_salt(jdk))
+}
+
+fn jdk_salt(jdk: Option<&Path>) -> String {
+    jdk.map_or_else(String::new, |jdk| format!("-{}", jdk.display()))
+}
+
 /// 桩代码的目录：除了容器本身，还取决于生成器的版本和是否反编译方法体。
-fn stub_fingerprint(container: &Path, decompile: bool) -> String {
+fn stub_fingerprint(container: &Path, jdk: Option<&Path>, decompile: bool) -> String {
     let mode = if decompile {
         "decompiled"
     } else {
@@ -104,7 +118,11 @@ fn stub_fingerprint(container: &Path, decompile: bool) -> String {
     };
     fingerprint_salted(
         container,
-        &format!("{}-{STUB_FORMAT}-{mode}", env!("CARGO_PKG_VERSION")),
+        &format!(
+            "{}-{STUB_FORMAT}-{mode}{}",
+            env!("CARGO_PKG_VERSION"),
+            jdk_salt(jdk)
+        ),
     )
 }
 
@@ -177,13 +195,10 @@ impl LibraryFiles {
         let Some(info) = analysis.library_class_info(binary_name, container)? else {
             return Ok(());
         };
-        let Some(jar) = info
-            .container
-            .filter(|c| info.sources.is_none() && c.is_file())
-        else {
-            return Ok(());
-        };
-        self.want(jar);
+        let container = info.container;
+        if container.sources.is_none() && container.path.is_file() {
+            self.want(container.path);
+        }
         Ok(())
     }
 
@@ -209,22 +224,26 @@ impl LibraryFiles {
     }
 
     /// 源码包下载好之后，把这个 jar 已经生成的桩文件就地换成真正的源码
-    /// （编辑器里开着的桩文件会随之刷新）。返回改写了的文件。
-    pub fn replace_stubs(&self, jar: &Path, sources: &Path) -> Vec<PathBuf> {
+    /// （编辑器里开着的桩文件会随之刷新）。`jdks` 是工作区用到的 JDK。返回改写了的文件。
+    pub fn replace_stubs<'a>(
+        &self,
+        jar: &Path,
+        sources: &Path,
+        jdks: impl Iterator<Item = &'a Path>,
+    ) -> Vec<PathBuf> {
         let mut replaced = Vec::new();
-        // 两种桩（反编译的、只有签名的）都可能被打开过
-        for decompile in [true, false] {
-            let dir = self
-                .cache_dir
-                .join("stubs")
-                .join(stub_fingerprint(jar, decompile));
-            let before = replaced.len();
-            replace_stubs_in(&dir, sources, &mut replaced);
-            if replaced.len() > before {
-                write_origin(
-                    &dir,
-                    &DirOrigin::new(Some(jar), Some(sources.to_path_buf())),
-                );
+        for jdk in std::iter::once(None).chain(jdks.map(Some)) {
+            // 两种桩（反编译的、只有签名的）都可能被打开过
+            for decompile in [true, false] {
+                let dir = self
+                    .cache_dir
+                    .join("stubs")
+                    .join(stub_fingerprint(jar, jdk, decompile));
+                let before = replaced.len();
+                replace_stubs_in(&dir, sources, &mut replaced);
+                if replaced.len() > before {
+                    write_origin(&dir, &DirOrigin::new(jar, jdk, Some(sources.to_path_buf())));
+                }
             }
         }
         replaced
@@ -235,8 +254,8 @@ impl LibraryFiles {
         path.starts_with(&self.cache_dir)
     }
 
-    /// 物化后的库源码文件对应的来源容器路径（jar）。
-    pub fn container_of(&self, path: &Path) -> Option<PathBuf> {
+    /// 物化后的库源码文件对应的来源容器路径（jar），以及 [`ide::LibraryContainer::jdk`]。
+    pub fn container_of(&self, path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
         self.path_containers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -259,7 +278,7 @@ impl LibraryFiles {
         Some((self.cache_dir.join(&kind).join(hash.as_ref()), kind, entry))
     }
 
-    /// `.origin.json` 记下的类所在的 jar，以及文件对应的类（例如 `api/Same`）。
+    /// `.origin.json` 记下的类所在的 jar（和它的 [`ide::LibraryContainer::jdk`]），以及文件对应的类（例如 `api/Same`）。
     /// 只读这个文件、不打开源码包，打开每个库文件时都可以调用。`sources_of` 给出工程现在给 jar 配的源码包。
     ///
     /// 只有目录正好是现在物化这个 jar 的类会用的那个、而且是为 jar 的当前版本写的，才返回记录：
@@ -268,23 +287,25 @@ impl LibraryFiles {
         &self,
         path: &Path,
         sources_of: impl FnOnce(&Path) -> Option<PathBuf>,
-    ) -> Option<(PathBuf, String)> {
+    ) -> Option<((PathBuf, Option<PathBuf>), String)> {
         let (dir, kind, entry) = self.cache_entry(path)?;
         let origin = read_origin(&dir)?;
-        let jar = origin.binary?;
+        let (jar, jdk) = (origin.binary?, origin.jdk);
         let hash = dir.file_name()?;
         let current = if kind == "stubs" {
             [true, false]
                 .into_iter()
-                .any(|decompile| hash == stub_fingerprint(&jar, decompile).as_str())
+                .any(|decompile| hash == stub_fingerprint(&jar, jdk.as_deref(), decompile).as_str())
         } else {
             origin.binary_fingerprint.as_deref() == Some(fingerprint(&jar).as_str())
-                && sources_of(&jar).is_some_and(|sources| hash == fingerprint(&sources).as_str())
+                && sources_of(&jar).is_some_and(|sources| {
+                    hash == source_fingerprint(&sources, jdk.as_deref()).as_str()
+                })
         };
         if !current {
             return None;
         }
-        Some((jar, entry.strip_suffix(".java")?.to_owned()))
+        Some(((jar, jdk), entry.strip_suffix(".java")?.to_owned()))
     }
 
     /// 物化出来的文件来自哪个归档的哪个条目；不是物化出来的文件、或者查不到来源时为 `None`。
@@ -293,7 +314,7 @@ impl LibraryFiles {
         let origin = read_origin(&dir).or_else(|| {
             // 这个版本之前生成、还没重新物化过的目录：只知道本次运行里记下的 jar
             Some(DirOrigin {
-                binary: Some(self.container_of(path)?),
+                binary: Some(self.container_of(path)?.0),
                 ..DirOrigin::default()
             })
         })?;
@@ -333,17 +354,22 @@ impl LibraryFiles {
         &self,
         analysis: &Analysis,
         module: &str,
+        container: u32,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let Some((container, sources)) = analysis.library_module(module)? else {
+        let Some(info) = analysis.library_container(container)? else {
             return Ok(None);
         };
-        let Some(sources) = sources else {
-            if container.is_file() {
-                self.want(container);
+        let Some(sources) = info.sources else {
+            if info.path.is_file() {
+                self.want(info.path);
             }
             return Ok(None);
         };
-        let dir = self.cache_dir.join("src").join(fingerprint(&sources));
+        let jdk = info.jdk.as_deref();
+        let dir = self
+            .cache_dir
+            .join("src")
+            .join(source_fingerprint(&sources, jdk));
         // JDK 的 `src.zip` 按模块分目录，库的 sources jar 放在根上
         for entry in [
             format!("{module}/module-info.java"),
@@ -358,12 +384,12 @@ impl LibraryFiles {
             }
             write_origin(
                 &dir,
-                &DirOrigin::new(Some(&container), Some(sources.clone())),
+                &DirOrigin::new(&info.path, jdk, Some(sources.clone())),
             );
             self.path_containers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(target.clone(), container);
+                .insert(target.clone(), (info.path, info.jdk));
             return Ok(Some(target));
         }
         Ok(None)
@@ -382,9 +408,11 @@ impl LibraryFiles {
         };
         let key = MaterializeKey {
             outermost: info.outermost.clone(),
-            container: info.container.clone(),
+            container: info.container.path.clone(),
+            jdk: info.container.jdk.clone(),
             decompile,
         };
+        let (jar, jdk) = (&info.container.path, info.container.jdk.as_deref());
         if let Some(cached) = self
             .materialized
             .lock()
@@ -403,8 +431,11 @@ impl LibraryFiles {
         };
         let mut result = None;
 
-        if let Some(sources) = &info.sources {
-            let dir = self.cache_dir.join("src").join(fingerprint(sources));
+        if let Some(sources) = &info.container.sources {
+            let dir = self
+                .cache_dir
+                .join("src")
+                .join(source_fingerprint(sources, jdk));
             let target = join_entry(dir.clone());
             if target.is_file() {
                 result = Some(target);
@@ -414,18 +445,14 @@ impl LibraryFiles {
                 }
             }
             if result.is_some() {
-                write_origin(
-                    &dir,
-                    &DirOrigin::new(info.container.as_deref(), Some(sources.clone())),
-                );
+                write_origin(&dir, &DirOrigin::new(jar, jdk, Some(sources.clone())));
             }
         }
         if result.is_none() {
-            let jar = info.container.as_deref().unwrap_or(Path::new("unknown"));
             let dir = self
                 .cache_dir
                 .join("stubs")
-                .join(stub_fingerprint(jar, decompile));
+                .join(stub_fingerprint(jar, jdk, decompile));
             let target = join_entry(dir.clone());
             if target.is_file() {
                 result = Some(target);
@@ -434,21 +461,18 @@ impl LibraryFiles {
                     result = Some(target);
                 }
             }
-            if result.is_some() && info.container.is_some() {
+            if result.is_some() {
                 // 桩被换成源码之后目录里记着源码包，不要覆盖掉
                 let origin = read_origin(&dir).unwrap_or_default();
-                write_origin(
-                    &dir,
-                    &DirOrigin::new(info.container.as_deref(), origin.sources),
-                );
+                write_origin(&dir, &DirOrigin::new(jar, jdk, origin.sources));
             }
         }
 
-        if let (Some(path), Some(jar)) = (&result, &info.container) {
+        if let Some(path) = &result {
             self.path_containers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(path.clone(), jar.clone());
+                .insert(path.clone(), (jar.clone(), info.container.jdk.clone()));
         }
         self.materialized
             .lock()
@@ -471,7 +495,7 @@ impl LibraryFiles {
         bytes.hash(&mut hasher);
         let mut target = self.cache_dir.join("stubs").join(format!(
             "{}{:016x}",
-            stub_fingerprint(file, decompile),
+            stub_fingerprint(file, None, decompile),
             hasher.finish()
         ));
         for part in format!("{binary_name}.java").split('/') {
@@ -565,12 +589,12 @@ impl LibraryFiles {
             {
                 write_origin(
                     &dir,
-                    &DirOrigin::new(Some(archive), Some(sources.to_path_buf())),
+                    &DirOrigin::new(archive, None, Some(sources.to_path_buf())),
                 );
                 self.path_containers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(target.clone(), archive.to_path_buf());
+                    .insert(target.clone(), (archive.to_path_buf(), None));
                 return Ok(Some(target));
             }
         }
@@ -602,7 +626,7 @@ impl LibraryFiles {
         let dir = self
             .cache_dir
             .join("stubs")
-            .join(stub_fingerprint(archive, decompile));
+            .join(stub_fingerprint(archive, None, decompile));
         let mut target = dir.clone();
         for part in java_entry.split('/') {
             target.push(part);
@@ -616,12 +640,12 @@ impl LibraryFiles {
             .and_then(|origin| origin.sources)
             .is_none()
         {
-            write_origin(&dir, &DirOrigin::new(Some(archive), None));
+            write_origin(&dir, &DirOrigin::new(archive, None, None));
         }
         self.path_containers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(target.clone(), archive.to_path_buf());
+            .insert(target.clone(), (archive.to_path_buf(), None));
         Ok(Some(target))
     }
 }
@@ -765,8 +789,15 @@ mod tests {
     #[test]
     fn stub_directory_depends_on_generator_version() {
         let jar = Path::new("/nonexistent/lib.jar");
-        assert_ne!(fingerprint(jar), stub_fingerprint(jar, true));
-        assert_eq!(stub_fingerprint(jar, true), stub_fingerprint(jar, true));
-        assert_ne!(stub_fingerprint(jar, true), stub_fingerprint(jar, false));
+        let stub = |decompile| stub_fingerprint(jar, None, decompile);
+        assert_ne!(fingerprint(jar), stub(true));
+        assert_eq!(stub(true), stub(true));
+        assert_ne!(stub(true), stub(false));
+        // 只有共用的 jar 在别的 JDK 上才换目录
+        assert_eq!(fingerprint(jar), source_fingerprint(jar, None));
+        assert_ne!(
+            source_fingerprint(jar, None),
+            source_fingerprint(jar, Some(Path::new("/jdk-17")))
+        );
     }
 }

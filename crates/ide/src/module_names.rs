@@ -51,7 +51,8 @@ pub(crate) fn goto_definition(
     offset: TextSize,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let (range, name) = module_name_at(db, file, offset)?;
-    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
+    let platform = hir::Platform::of_file(db, file);
+    let graph = hir::module_graph(db, platform);
     let target = graph.get(&name).and_then(|module| {
         let (file, full_range, focus_range) = match module.source {
             Some(source) => {
@@ -61,10 +62,13 @@ pub(crate) fn goto_definition(
             }
             None => {
                 let empty = TextRange::empty(TextSize::from(0));
-                let module = NavFile::LibraryModule {
+                let target = NavFile::LibraryModule {
                     module: name.clone(),
+                    container: base_db::workspace(db)
+                        .class_paths(db)
+                        .container_index_on(platform.index(), module.container.as_deref()?)?,
                 };
-                (module, empty, empty)
+                (target, empty, empty)
             }
         };
         Some(NavigationTarget {

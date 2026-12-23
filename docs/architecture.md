@@ -60,6 +60,14 @@ file uses its module and dependency order, and nested types follow the selected 
 References, implementations, type hierarchies and workspace symbols distinguish the
 copies. Type compatibility uses the binary name.
 
+Workspace folders that use different JDKs (see
+[Multi-root workspaces](configuration.md#multi-root-workspaces)) are analyzed on separate
+platforms. A platform is a JDK, the modules that use it and the libraries of those modules, with
+its own class path (`base_db::ClassPaths`) and class and symbol indexes; a `ClassId` belongs to one
+platform. Analysis of a file only sees its own platform. A search starting from a JDK or library
+symbol maps it to the same class or member on every other platform and searches each platform's
+files for its own copy. With a single JDK there is one platform.
+
 `hir-def/src/lombok.rs` and the related expansion code add synthesized members according
 to Lombok annotations and configuration. Examples include accessors, constructors,
 builders and logger fields. Navigation to a synthesized member uses the source field or

@@ -10,15 +10,17 @@ mod sources;
 mod xml;
 
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use base_db::{
-    Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ProjectGraph, Scope,
-    SourceRoot, SourceRootKind,
+    ClassPaths, Dependency, DependencyTarget, JdkInfo, LibraryData, LibraryId, ModuleData,
+    PlatformPlan, ProjectGraph, Scope, SourceRoot, SourceRootKind,
 };
 use classfile::{ClassContainer, ClassPath, DirContainer, JarContainer};
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
 pub use crate::{
@@ -135,6 +137,8 @@ pub struct LoadedProject {
     coordinates: Vec<(base_db::ModuleId, String, String)>,
     /// 没有显式配置 JDK 时工程要求的 JDK 版本（见 [`requested_jdk_version`]）；显式配置了时为 `None`
     requested_jdk: Option<u32>,
+    /// 各组工作区根用的 JDK（见 [`assign_platforms`]）
+    pub platforms: PlatformPlan,
 }
 
 /// 没有显式配置 JDK 时按什么版本挑：Maven toolchain 写了版本就用它，否则取各模块语言级别
@@ -152,11 +156,15 @@ fn requested_jdk_version(graph: &ProjectGraph, toolchain: Option<u32>) -> Option
 }
 
 /// JDK 版本低于某个模块的语言级别时记一条警告：这样的模块编译不了，运行时也加载不了它的类。
-fn warn_if_jdk_too_old(graph: &ProjectGraph) {
-    let Some(jdk) = &graph.jdk else {
-        return;
-    };
-    for module in &graph.modules {
+fn warn_if_jdk_too_old(graph: &ProjectGraph, plan: &PlatformPlan) {
+    for (idx, module) in graph.modules.iter().enumerate() {
+        let jdk = match plan.module_platform(base_db::ModuleId(idx as u32)) {
+            0 => graph.jdk.as_ref(),
+            platform => plan.jdks.get(platform as usize - 1),
+        };
+        let Some(jdk) = jdk else {
+            continue;
+        };
         let level = module.language_level.max(module.test_language_level);
         if let Some(level) = level.filter(|level| *level > jdk.version) {
             tracing::warn!(
@@ -660,6 +668,7 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
         unresolved,
         coordinates,
         requested_jdk,
+        platforms: PlatformPlan::default(),
     }
 }
 
@@ -775,6 +784,7 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
     // 兄弟模块也补成根：
     // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
     // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
+    let opened = expanded.len();
     if expanded.len() == 1 {
         for sibling in maven::sibling_reactor_roots(&expanded[0]) {
             if !expanded.contains(&sibling) {
@@ -790,12 +800,13 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             .find_map(|root| configured_maven_setup(root))
             .unwrap_or_default(),
     );
-    let mut merged = load_and_merge(roots, options);
+    let (mut merged, imports) = load_and_merge(roots, options);
     if roots.len() > 1 {
         let configured_jdk = roots.iter().find_map(|root| {
             let mut ignored = Vec::new();
             read_manual_config(root, &mut ignored).jdk.map(|j| j.home)
         });
+        let configured = configured_jdk.is_some();
         if let Some(jdk) = configured_jdk.and_then(|home| discover_jdk(Some(&home))) {
             merged.graph.jdk = Some(jdk);
         } else if let Some(wanted) = merged.requested_jdk {
@@ -829,9 +840,214 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             .collect();
         coordinates.extend(merged.coordinates.iter().cloned());
         link_modules_by_coordinates(&mut merged.graph, &coordinates, &merged.unresolved);
+        // 补进来的兄弟模块是打开的那个工程的一部分，不分组
+        if !configured && opened > 1 {
+            merged.platforms = assign_platforms(&merged.graph, &imports);
+        }
     }
-    warn_if_jdk_too_old(&merged.graph);
+    warn_if_jdk_too_old(&merged.graph, &merged.platforms);
     merged
+}
+
+/// 一个工作区根单独导入的结果里分组要用的部分，合并之前记下来：合并会丢掉重复的模块和库。
+struct RootImport {
+    /// 单独打开这个根时用的 JDK，和它要求的版本
+    jdk: Option<JdkInfo>,
+    requested_jdk: Option<u32>,
+    /// 单独打开时的 `ProjectGraph::api_release`；没有模块时为 `None`
+    api_release: Option<Option<u32>>,
+    /// 合并后的模块编号
+    modules: Range<usize>,
+    /// 各模块的根目录和源码根
+    dirs: Vec<PathBuf>,
+    /// 模块的坐标；导入器没有报告坐标的模块只有目录，坐标在它的 pom 里
+    coordinates: Vec<(String, String)>,
+    pom_modules: Vec<PathBuf>,
+    /// 解析不到的依赖的坐标
+    unresolved: Vec<(String, String)>,
+    /// 依赖库的 jar 和坐标（手动配置的只有 jar）
+    libraries: Vec<(PathBuf, Option<(String, String)>)>,
+}
+
+impl RootImport {
+    fn new(project: &LoadedProject) -> RootImport {
+        let graph = &project.graph;
+        RootImport {
+            jdk: graph.jdk.clone(),
+            requested_jdk: project.requested_jdk,
+            api_release: graph.modules.first().map(|_| graph.api_release()),
+            modules: 0..graph.modules.len(),
+            dirs: graph
+                .modules
+                .iter()
+                .flat_map(|m| {
+                    std::iter::once(&m.root).chain(m.source_roots.iter().map(|root| &root.path))
+                })
+                .cloned()
+                .collect(),
+            coordinates: project
+                .coordinates
+                .iter()
+                .map(|(_, group, artifact)| (group.clone(), artifact.clone()))
+                .collect(),
+            pom_modules: graph
+                .modules
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    !project
+                        .coordinates
+                        .iter()
+                        .any(|(id, _, _)| id.0 as usize == *i)
+                })
+                .map(|(_, module)| module.root.clone())
+                .collect(),
+            unresolved: project
+                .unresolved
+                .iter()
+                .map(|dep| (dep.group.clone(), dep.artifact.clone()))
+                .collect(),
+            libraries: graph
+                .libraries
+                .iter()
+                .map(|lib| {
+                    let mut parts = lib.name.split(':').map(str::to_owned);
+                    (lib.jar.clone(), parts.next().zip(parts.next()))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 没有显式配置 JDK 的多根工作区：互不相关的根各用各的 JDK。
+///
+/// 一个根依赖另一个根里的模块（见 [`link_modules_by_coordinates`]），或者两个根导入了同一个模块、
+/// 同一个源码目录时是一组。这些从各个根自己的导入结果里看，不看合并后的图：合并时重复的模块和库
+/// 只留第一个根的那份，依赖连不连得上、连到哪个模块都随根的顺序变。
+/// 只有一个根的组用这个根单独打开时的 JDK；几个根的组和整个工作区以前一样，取组里要求的最高版本。
+/// 用工作区的 JDK（`ProjectGraph::jdk`）的组是平台 0，其余每个不同的 JDK 一个平台。
+fn assign_platforms(graph: &ProjectGraph, imports: &[RootImport]) -> PlatformPlan {
+    let home = |jdk: &Option<JdkInfo>| jdk.as_ref().map(|jdk| jdk.home.clone());
+    if imports
+        .windows(2)
+        .all(|pair| home(&pair[0].jdk) == home(&pair[1].jdk))
+    {
+        return PlatformPlan::default();
+    }
+
+    let mut group: Vec<usize> = (0..imports.len()).collect();
+    let mut union = |a: usize, b: usize| {
+        let (from, to) = (group[a].max(group[b]), group[a].min(group[b]));
+        for leader in &mut group {
+            if *leader == from {
+                *leader = to;
+            }
+        }
+    };
+    let mut dir_owner: FxHashMap<PathBuf, usize> = FxHashMap::default();
+    let mut coordinate_owners: FxHashMap<(String, String), Vec<usize>> = FxHashMap::default();
+    for (root, import) in imports.iter().enumerate() {
+        for dir in &import.dirs {
+            union(root, *dir_owner.entry(real_path(dir)).or_insert(root));
+        }
+        let poms = import
+            .pom_modules
+            .iter()
+            .filter_map(|module| maven::pom_coordinates(&module.join("pom.xml")));
+        for coordinate in import.coordinates.iter().cloned().chain(poms) {
+            coordinate_owners.entry(coordinate).or_default().push(root);
+        }
+    }
+    // 手动配置的 jar 没有坐标，另一个根的构建系统可能知道它是哪个构件
+    let real_jars: Vec<Vec<PathBuf>> = imports
+        .iter()
+        .map(|import| {
+            import
+                .libraries
+                .iter()
+                .map(|(jar, _)| real_path(jar))
+                .collect()
+        })
+        .collect();
+    let mut jar_coordinates: FxHashMap<&PathBuf, Vec<&(String, String)>> = FxHashMap::default();
+    for (import, jars) in imports.iter().zip(&real_jars) {
+        for (jar, (_, coordinate)) in jars.iter().zip(&import.libraries) {
+            jar_coordinates.entry(jar).or_default().extend(coordinate);
+        }
+    }
+    for (root, import) in imports.iter().enumerate() {
+        let libraries = real_jars[root]
+            .iter()
+            .flat_map(|jar| &jar_coordinates[jar])
+            .copied();
+        for dependency in libraries.chain(&import.unresolved) {
+            for &owner in coordinate_owners.get(dependency).into_iter().flatten() {
+                union(root, owner);
+            }
+        }
+    }
+
+    // 每个根的 JDK：`None` 是工作区的
+    let jdks: Vec<Option<JdkInfo>> = (0..imports.len())
+        .map(|root| {
+            let members = || {
+                imports
+                    .iter()
+                    .zip(&group)
+                    .filter(|(_, leader)| **leader == group[root])
+                    .map(|(import, _)| import)
+            };
+            let first = members().find_map(|import| import.jdk.clone());
+            let requested = members().filter_map(|import| import.requested_jdk).max();
+            let jdk = match requested {
+                Some(wanted)
+                    if members().count() > 1
+                        && first.as_ref().is_none_or(|jdk| jdk.version != wanted) =>
+                {
+                    select_jdk(None, Some(wanted)).or(first)
+                }
+                _ => first,
+            };
+            jdk.filter(|jdk| graph.jdk.as_ref().is_none_or(|ws| ws.home != jdk.home))
+        })
+        .collect();
+    let mut extra: Vec<JdkInfo> = jdks.iter().flatten().cloned().collect();
+    extra.sort_by(|a, b| b.version.cmp(&a.version).then_with(|| a.home.cmp(&b.home)));
+    extra.dedup_by(|a, b| a.home == b.home);
+    if extra.is_empty() {
+        return PlatformPlan::default();
+    }
+    let mut module_platforms = vec![0; graph.modules.len()];
+    let mut releases: Vec<Vec<Option<u32>>> = vec![Vec::new(); extra.len() + 1];
+    let mut libraries: Vec<(PathBuf, u32)> = Vec::new();
+    for (import, jdk) in imports.iter().zip(&jdks) {
+        let platform = jdk
+            .as_ref()
+            .and_then(|jdk| extra.iter().position(|e| e.home == jdk.home))
+            .map_or(0, |idx| idx + 1);
+        module_platforms[import.modules.clone()].fill(platform as u32);
+        releases[platform].extend(import.api_release);
+        let jars = import.libraries.iter().map(|(jar, _)| jar.clone());
+        libraries.extend(jars.map(|jar| (jar, platform as u32)));
+    }
+    libraries.sort();
+    libraries.dedup();
+    // 有一个根不限制就不限制，否则取最高的
+    let highest = |releases: Vec<Option<u32>>| {
+        let releases: Option<Vec<u32>> = releases.into_iter().collect();
+        releases?.into_iter().max()
+    };
+    PlatformPlan {
+        jdks: extra,
+        module_platforms,
+        api_releases: releases.into_iter().map(highest).collect(),
+        libraries,
+    }
+}
+
+/// 规范化的路径；不存在的文件保持原样。
+fn real_path(path: &Path) -> PathBuf {
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// 把"依赖名为 `group:artifact:version` 的库"改成依赖坐标相同的工作区模块；
@@ -907,10 +1123,10 @@ fn link_modules_by_coordinates(
     inherit_module_dependencies(&mut graph.modules, &linked);
 }
 
-fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject {
+fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, Vec<RootImport>) {
     let mut loaded = roots.iter().map(|root| load_root(root, options));
     let Some(mut merged) = loaded.next() else {
-        return LoadedProject {
+        let empty = LoadedProject {
             kind: ProjectKind::Plain,
             graph: ProjectGraph::default(),
             messages: Vec::new(),
@@ -918,9 +1134,13 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject {
             unresolved: Vec::new(),
             coordinates: Vec::new(),
             requested_jdk: None,
+            platforms: PlatformPlan::default(),
         };
+        return (empty, Vec::new());
     };
+    let mut imports = vec![RootImport::new(&merged)];
     for project in loaded {
+        let mut import = RootImport::new(&project);
         let module_offset = merged.graph.modules.len();
         let module_roots: Vec<PathBuf> = project
             .graph
@@ -929,6 +1149,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject {
             .map(|m| m.root.clone())
             .collect();
         merge_graph(&mut merged.graph, project.graph);
+        import.modules = module_offset..merged.graph.modules.len();
+        imports.push(import);
         // 模块编号顺延；嵌套的根里被跳过的重复模块不再记
         let renumber = |module: base_db::ModuleId, graph: &ProjectGraph| {
             let root = module_roots.get(module.0 as usize)?;
@@ -958,7 +1180,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject {
     }
     merged.build_files.sort();
     merged.build_files.dedup();
-    merged
+    (merged, imports)
 }
 
 fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
@@ -1016,25 +1238,106 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
     }
 }
 
-/// 各平台的类路径。现在只有一个平台：工作区的 JDK。
-pub fn build_class_paths(graph: &ProjectGraph) -> base_db::ClassPaths {
-    base_db::ClassPaths::single(build_class_path(graph))
+/// 各平台的类路径。只有一个平台时就是 [`build_class_path`]。
+///
+/// 有多个平台时每个平台都按 `graph.libraries` 的顺序放库槽：这个平台的根导入的、模块用到的库是
+/// 真的容器（几个平台共用一个容器对象），其余的是空的占位；哪里都用不到的库放在平台 0。
+pub fn build_class_paths(graph: &ProjectGraph, plan: &PlatformPlan) -> ClassPaths {
+    if plan.jdks.is_empty() {
+        let class_path = build_class_path(graph);
+        return ClassPaths::new(
+            vec![class_path],
+            graph.jdk.as_ref(),
+            plan.clone(),
+            Vec::new(),
+        );
+    }
+    let platforms = plan.jdks.len() + 1;
+    let mut used = vec![vec![false; platforms]; graph.libraries.len()];
+    for (idx, module) in graph.modules.iter().enumerate() {
+        let platform = plan.module_platform(base_db::ModuleId(idx as u32));
+        for dependency in &module.dependencies {
+            if let DependencyTarget::Library(lib) = dependency.target {
+                used[lib.0 as usize][platform as usize] = true;
+            }
+        }
+    }
+    let slots: FxHashMap<&Path, usize> = graph
+        .libraries
+        .iter()
+        .enumerate()
+        .map(|(slot, lib)| (lib.jar.as_path(), slot))
+        .collect();
+    for (jar, platform) in &plan.libraries {
+        if let Some(&slot) = slots.get(jar.as_path()) {
+            used[slot][*platform as usize] = true;
+        }
+    }
+    for on in &mut used {
+        on[0] |= !on.contains(&true);
+    }
+    let mut first_slots: FxHashMap<PathBuf, u32> = FxHashMap::default();
+    let same_file = graph
+        .libraries
+        .iter()
+        .enumerate()
+        .map(|(slot, lib)| {
+            let first = first_slots.entry(real_path(&lib.jar));
+            *first.or_insert(slot as u32)
+        })
+        .collect();
+    let libraries: Vec<Arc<dyn ClassContainer>> =
+        graph.libraries.iter().map(library_container).collect();
+    let unused: Arc<dyn ClassContainer> = Arc::new(UnusedLibrary);
+    let class_paths = std::iter::once(graph.jdk.as_ref())
+        .chain(plan.jdks.iter().map(Some))
+        .enumerate()
+        .map(|(platform, jdk)| {
+            let mut containers: Vec<Arc<dyn ClassContainer>> = libraries
+                .iter()
+                .zip(&used)
+                .map(|(lib, on)| if on[platform] { lib } else { &unused }.clone())
+                .collect();
+            if let Some(jdk) = jdk {
+                containers.extend(jdk_containers(jdk, plan.api_releases[platform]));
+            }
+            ClassPath::build(containers)
+        })
+        .collect();
+    ClassPaths::new(class_paths, graph.jdk.as_ref(), plan.clone(), same_file)
+}
+
+/// 一个平台用不到的库占的槽：没有类，也没有路径。
+struct UnusedLibrary;
+
+impl ClassContainer for UnusedLibrary {
+    fn display_name(&self) -> String {
+        String::new()
+    }
+    fn path(&self) -> &Path {
+        Path::new("")
+    }
+    fn class_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn read_class(&self, _binary_name: &str) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn library_container(lib: &LibraryData) -> Arc<dyn ClassContainer> {
+    // 依赖也可以是 class 文件目录（编译好的 Kotlin、注解处理器输出等）
+    if lib.jar.is_dir() {
+        Arc::new(DirContainer::new(lib.jar.clone()))
+    } else {
+        Arc::new(JarContainer::new(lib.jar.clone()))
+    }
 }
 
 /// 为工程图建立二进制类路径索引：依赖库在前，JDK 在后。
 pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
-    let mut containers: Vec<Arc<dyn ClassContainer>> = graph
-        .libraries
-        .iter()
-        .map(|lib| {
-            // 依赖也可以是 class 文件目录（编译好的 Kotlin、注解处理器输出等）
-            if lib.jar.is_dir() {
-                Arc::new(DirContainer::new(lib.jar.clone())) as Arc<dyn ClassContainer>
-            } else {
-                Arc::new(JarContainer::new(lib.jar.clone()))
-            }
-        })
-        .collect();
+    let mut containers: Vec<Arc<dyn ClassContainer>> =
+        graph.libraries.iter().map(library_container).collect();
     if let Some(jdk) = &graph.jdk {
         containers.extend(jdk_containers(jdk, graph.api_release()));
     }
@@ -1044,6 +1347,85 @@ pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一组里的几个根导入同一个模块时，合并只留第一份：能用的 JDK API 仍按组里最高的 `--release`，
+    /// 和根的顺序无关。用不到的库在平台上只占位，按路径找不到；根导入了、没有模块用的库在它的平台上。
+    #[test]
+    fn platforms_follow_the_groups_of_roots() {
+        let import = |module: usize, dir: &str, version: u32, release: u32| RootImport {
+            jdk: Some(JdkInfo {
+                home: PathBuf::from(format!("/nonexistent/jdk-{version}")),
+                version,
+                src_zip: None,
+            }),
+            requested_jdk: Some(release),
+            api_release: Some(Some(release)),
+            modules: module..module + 1,
+            dirs: vec![PathBuf::from(dir)],
+            coordinates: Vec::new(),
+            pom_modules: Vec::new(),
+            unresolved: Vec::new(),
+            libraries: Vec::new(),
+        };
+        let module = |library: u32| ModuleData {
+            name: String::new(),
+            root: PathBuf::new(),
+            source_roots: Vec::new(),
+            language_level: None,
+            api_release: None,
+            test_language_level: None,
+            preview: false,
+            dependencies: vec![Dependency {
+                target: DependencyTarget::Library(LibraryId(library)),
+                scope: Scope::Compile,
+            }],
+            output_dirs: Vec::new(),
+            encoding: None,
+            transitive_dependencies: false,
+        };
+        let jar = |name: &str| LibraryData {
+            name: name.to_owned(),
+            jar: PathBuf::from(format!("/nonexistent/{name}")),
+            sources: None,
+        };
+        let app = import(0, "/app", 21, 21);
+        let graph = ProjectGraph {
+            jdk: app.jdk.clone(),
+            modules: vec![module(0), module(1)],
+            libraries: vec![jar("new.jar"), jar("old.jar"), jar("unused.jar")],
+        };
+        // 重复的模块不进合并后的图，第二个导入它的根没有自己的模块
+        let shared = |first: u32, second: u32| {
+            let mut duplicate = import(2, "/shared", 17, second);
+            duplicate.modules = 2..2;
+            [import(1, "/shared", 17, first), duplicate]
+        };
+        for (first, second) in [(8, 17), (17, 8)] {
+            let [a, mut b] = shared(first, second);
+            b.libraries = vec![(PathBuf::from("/nonexistent/unused.jar"), None)];
+            let plan = assign_platforms(&graph, &[import(0, "/app", 21, 21), a, b]);
+            assert_eq!(plan.jdks.len(), 1);
+            assert_eq!(plan.jdks[0].version, 17);
+            assert_eq!(plan.module_platforms, [0, 1]);
+            assert_eq!(plan.api_releases, [Some(21), Some(17)]);
+
+            let class_paths = build_class_paths(&graph, &plan);
+            let on = |platform, name: &str| {
+                class_paths
+                    .container_index_on(platform, Path::new("/nonexistent").join(name).as_path())
+            };
+            assert_eq!([on(0, "new.jar"), on(0, "old.jar")], [Some(0), None]);
+            assert_eq!(on(1, "new.jar"), None);
+            assert_eq!(
+                [on(0, "unused.jar").is_some(), on(1, "unused.jar").is_some()],
+                [false, true]
+            );
+            assert_eq!(class_paths.locate(on(1, "old.jar").unwrap()), Some((1, 1)));
+        }
+        // 都用同一个 JDK 时只有一个平台
+        let one = assign_platforms(&graph, &[app, import(1, "/other", 21, 8)]);
+        assert_eq!(one, PlatformPlan::default());
+    }
 
     #[test]
     fn verbatim_prefix_is_stripped() {

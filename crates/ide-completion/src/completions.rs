@@ -370,7 +370,7 @@ fn unimported_qualifier_members(
         return;
     }
     let db = ctx.db;
-    let mut classes: Vec<ClassId> = source_type_index(db)
+    let mut classes: Vec<ClassId> = source_type_index(db, ctx.platform)
         .exact(name)
         .into_iter()
         .chain(binary_class_index(db, ctx.platform).exact(db, name))
@@ -586,6 +586,7 @@ fn unimported_static_members(acc: &mut Completions, ctx: &CompletionContext<'_>)
     let db = ctx.db;
     let hits = search_static_members(
         db,
+        ctx.platform,
         &ctx.prefix,
         UNIMPORTED_STATIC_LIMIT * UNIMPORTED_STATIC_OVERFETCH,
     );
@@ -876,7 +877,7 @@ pub(crate) fn types_in_scope(
         return;
     }
     let limit = ctx.config.unimported_limit;
-    let source = source_type_index(db);
+    let source = source_type_index(db, ctx.platform);
     let binary = binary_class_index(db, ctx.platform);
     // `@` 后面只能写注解：在截断之前就筛掉普通类。短前缀命中的普通类成千上万，截断之后再筛，
     // 前 `limit` 个可能一个注解都不剩
@@ -1041,7 +1042,7 @@ pub(crate) fn complete_module_package(
     ctx: &CompletionContext<'_>,
     qualifier: &[SmolStr],
 ) {
-    let index = hir::source_class_index(ctx.db);
+    let index = hir::source_class_index(ctx.db, ctx.platform);
     let prefix = qualifier.join("/");
     let mut names: Vec<String> = index
         .packages()

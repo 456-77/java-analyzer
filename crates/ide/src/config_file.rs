@@ -19,10 +19,6 @@ use crate::{
     RangeInfo,
 };
 
-/// 配置文件（没有 SourceFile）的平台：暂按工作区；按资源所属的模块定平台是 #764 的下一步。
-pub(crate) fn platform_of(db: &dyn Db, _resource: &ResourceFile) -> hir::Platform {
-    hir::Platform::of_workspace(db)
-}
 fn decl_definition(decl: PropertyDecl) -> Definition {
     match decl {
         PropertyDecl::Field(field) => Definition::Field(field),
@@ -121,7 +117,7 @@ pub(crate) fn hover(
     offset: TextSize,
 ) -> Option<RangeInfo<HoverResult>> {
     let (key, range) = spring::config_key_at(&resource.name, &resource.text, offset)?;
-    let set = MetadataSet::load(db);
+    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource));
     let info = match set.resolve(&key) {
         KeyMatch::Property(property) | KeyMatch::Within(property) => property_hover(db, property),
         KeyMatch::Group(group) | KeyMatch::WithinGroup(group) => group_hover(group),
@@ -131,8 +127,8 @@ pub(crate) fn hover(
 }
 
 /// 补全条目的文档：按键找到配置项。
-pub(crate) fn resolve_key(db: &dyn Db, key: &str) -> Option<HoverResult> {
-    let set = MetadataSet::load(db);
+pub(crate) fn resolve_key(db: &dyn Db, platform: hir::Platform, key: &str) -> Option<HoverResult> {
+    let set = MetadataSet::load(db, platform);
     set.property(key).map(|p| property_hover(db, p))
 }
 
@@ -173,12 +169,12 @@ fn library_member(
 
 pub(crate) fn goto_definition(
     db: &dyn Db,
-    platform: hir::Platform,
     resource: &ResourceFile,
     offset: TextSize,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let (key, range) = spring::config_key_at(&resource.name, &resource.text, offset)?;
-    let set = MetadataSet::load(db);
+    let platform = hir::Platform::of_resource(db, resource);
+    let set = MetadataSet::load(db, platform);
     let def = match set.resolve(&key) {
         KeyMatch::Property(property) | KeyMatch::Within(property) => match property.decl {
             Some(decl) => decl_definition(decl),
@@ -200,7 +196,7 @@ pub(crate) fn goto_definition(
     };
     Some(RangeInfo {
         range,
-        info: to_nav(db, platform, &def).into_iter().collect(),
+        info: to_nav(db, &def).into_iter().collect(),
     })
 }
 

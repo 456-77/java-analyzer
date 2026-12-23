@@ -19,7 +19,7 @@ use smol_str::SmolStr;
 use crate::{
     data::{ClassData, CopyOrigin, FieldData, MethodData, Modifiers, TypeRef},
     index::{item_tree, source_class_index},
-    ClassId,
+    ClassId, Platform,
 };
 
 /// 打开的库源码文件里的具名类。
@@ -55,23 +55,33 @@ impl LibrarySourceIndex {
     }
 }
 
-pub fn library_source_index(db: &dyn Db) -> Arc<LibrarySourceIndex> {
-    library_source_index_tracked(db, workspace(db))
+/// 平台 `platform` 的依赖库和 JDK 里打开着的源码文件。
+pub fn library_source_index(db: &dyn Db, platform: Platform) -> Arc<LibrarySourceIndex> {
+    library_source_index_tracked(db, workspace(db))[platform.index() as usize].clone()
 }
 
-#[salsa::tracked]
-fn library_source_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<LibrarySourceIndex> {
+/// 每个平台的 [`library_source_index`]，键里不带平台的理由同 `source_class_index_tracked`。
+#[salsa::tracked(returns(ref))]
+fn library_source_index_tracked(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+) -> Vec<Arc<LibrarySourceIndex>> {
     let mut files: Vec<_> = workspace(db)
         .files(db)
         .iter()
         .filter_map(|(id, entry)| match entry.kind {
-            FileKind::Library { container } => Some((id, entry.source, container)),
+            FileKind::Library { container } => {
+                let platform = Platform::of_kind(db, entry.source, entry.kind);
+                Some((id, entry.source, container, platform))
+            }
             FileKind::Workspace { .. } => None,
         })
         .collect();
-    files.sort_by_key(|(id, _, _)| *id);
-    let mut index = LibrarySourceIndex::default();
-    for (_, file, container) in files {
+    files.sort_by_key(|(id, _, _, _)| *id);
+    let mut indexes: Vec<LibrarySourceIndex> = Vec::new();
+    indexes.resize_with(Platform::all(db).len(), Default::default);
+    for (_, file, container, platform) in files {
+        let index = &mut indexes[platform.index() as usize];
         let tree = item_tree(db, file);
         for (idx, class) in tree.classes.iter().enumerate() {
             let loc = (file, idx as u32);
@@ -85,7 +95,23 @@ fn library_source_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<Lib
                 .or_insert(loc);
         }
     }
-    Arc::new(index)
+    indexes.into_iter().map(Arc::new).collect()
+}
+
+/// 库源码文件 `file` 里的类归哪个文件：几个路径可以打开同一个库文件（平台合并之后，以前各平台的
+/// 标签页都还开着），索引只认其中一个，别的文件里的方法体不属于任何类。内容相同，语义查询都用它。
+pub fn library_file_owner(db: &dyn Db, file: SourceFile) -> SourceFile {
+    let Some(FileKind::Library { container }) = crate::visibility::file_kind_of(db, file) else {
+        return file;
+    };
+    let index = library_source_index(db, Platform::of_file(db, file));
+    let owner = item_tree(db, file).classes.first().and_then(|class| {
+        let key = (class.binary_name.clone(), container);
+        index.by_container.get(&key).map(|(owner, _)| *owner)
+    });
+    owner
+        .filter(|owner| owner.text(db) == file.text(db))
+        .unwrap_or(file)
 }
 
 /// 类在打开的库源码文件里的位置：`(文件, ItemTree::classes 的下标)`。
@@ -103,19 +129,20 @@ fn open_library_source_tracked(
     class: ClassId,
 ) -> Option<(SourceFile, u32)> {
     let name = class.binary_name(db);
-    let index = library_source_index(db);
+    let platform = class.platform(db)?;
+    let index = library_source_index(db, platform);
     let class_paths = workspace(db).class_paths(db);
+    let first = class_paths.containers_of(platform.index(), &name).next();
     match class.copy_origin(db) {
         Some(CopyOrigin::Source(_)) => None,
         Some(CopyOrigin::Container(container)) => {
-            let is_primary_binary = class_paths.containers_of_all(&name).next() == Some(container);
-            index.get_in_container(&name, container, is_primary_binary)
+            index.get_in_container(&name, container, first == Some(container))
         }
         None => {
-            if source_class_index(db).get(&name).is_some() {
+            if source_class_index(db, platform).get(&name).is_some() {
                 return None;
             }
-            match class_paths.containers_of_all(&name).next() {
+            match first {
                 Some(container) => index.get_in_container(&name, container, true),
                 // 只出现在打开的库源码文件里的类（不在类路径中）
                 None => index.get(&name),

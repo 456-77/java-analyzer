@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::Context;
 use ide::{
-    CompletionItemKind, DefKey, Diagnostic, FoldKind, HlMods, HlRange, HlTag, LineCol, LineIndex,
-    NavFile, NavigationTarget, Severity, StructureNode, SymbolKind,
+    CompletionItemKind, DefKey, Diagnostic, FileId, FoldKind, HlMods, HlRange, HlTag, LineCol,
+    LineIndex, NavFile, NavigationTarget, Severity, StructureNode, SymbolKind,
 };
 use lsp_types::{Position, Range, Url};
 use syntax::{TextRange, TextSize};
@@ -151,9 +151,9 @@ pub fn completion_item_kind(kind: CompletionItemKind) -> lsp_types::CompletionIt
     }
 }
 
-/// `DefKey` 放进 LSP 的 `data` 字段往返。
-pub fn def_key_to_json(key: &DefKey) -> serde_json::Value {
-    match key {
+/// `DefKey` 和拿到它的文件放进 LSP 的 `data` 字段往返。
+pub fn def_key_to_json(key: &DefKey, from: Option<FileId>) -> serde_json::Value {
+    let mut data = match key {
         DefKey::Class { binary_name } => serde_json::json!({ "k": "c", "c": binary_name.as_str() }),
         DefKey::Method { class, idx } => {
             serde_json::json!({ "k": "m", "c": class.as_str(), "i": idx })
@@ -162,19 +162,34 @@ pub fn def_key_to_json(key: &DefKey) -> serde_json::Value {
             serde_json::json!({ "k": "f", "c": class.as_str(), "i": idx })
         }
         DefKey::ConfigKey { key } => serde_json::json!({ "k": "p", "c": key.as_str() }),
+    };
+    if let Some(from) = from {
+        data["f"] = from.0.into();
     }
+    data
 }
 
-pub fn def_key_from_json(value: &serde_json::Value) -> Option<DefKey> {
+pub fn def_key_from_json(value: &serde_json::Value) -> Option<(DefKey, Option<FileId>)> {
     let class = syntax::SmolStr::new(value.get("c")?.as_str()?);
-    let idx = || value.get("i").and_then(|i| i.as_u64()).map(|i| i as u32);
-    match value.get("k")?.as_str()? {
-        "c" => Some(DefKey::Class { binary_name: class }),
-        "m" => Some(DefKey::Method { class, idx: idx()? }),
-        "f" => Some(DefKey::Field { class, idx: idx()? }),
-        "p" => Some(DefKey::ConfigKey { key: class }),
-        _ => None,
-    }
+    let number = |name| value.get(name).and_then(|i| i.as_u64()).map(|i| i as u32);
+    let idx = || number("i");
+    let key = match value.get("k")?.as_str()? {
+        "c" => DefKey::Class { binary_name: class },
+        "m" => DefKey::Method { class, idx: idx()? },
+        "f" => DefKey::Field { class, idx: idx()? },
+        "p" => DefKey::ConfigKey { key: class },
+        _ => return None,
+    };
+    Some((key, number("f").map(FileId)))
+}
+
+/// 层级条目的 `data`。库里的声明没有自己的文件，沿用上一级条目的 `from`。
+fn item_data(nav: &NavigationTarget, from: Option<FileId>) -> Option<serde_json::Value> {
+    let from = match nav.file {
+        ide::NavFile::Source(file) => Some(file),
+        _ => from,
+    };
+    nav.key.as_ref().map(|key| def_key_to_json(key, from))
 }
 
 pub fn diagnostic(doc: &Doc, diag: &Diagnostic) -> lsp_types::Diagnostic {
@@ -416,8 +431,11 @@ pub fn nav_location(
                 focus_range: doc.range(nav.focus_range),
             }))
         }
-        NavFile::LibraryModule { module } => {
-            let Some(path) = snap.libraries.materialize_module(&snap.analysis, module)? else {
+        NavFile::LibraryModule { module, container } => {
+            let Some(path) =
+                snap.libraries
+                    .materialize_module(&snap.analysis, module, *container)?
+            else {
                 return Ok(None);
             };
             let text = std::fs::read_to_string(&path)
@@ -496,6 +514,7 @@ fn tags(deprecated: bool) -> Option<Vec<lsp_types::SymbolTag>> {
 pub fn call_hierarchy_item(
     nav: &NavigationTarget,
     location: NavLocation,
+    from: Option<FileId>,
 ) -> lsp_types::CallHierarchyItem {
     lsp_types::CallHierarchyItem {
         name: nav.name.to_string(),
@@ -505,13 +524,14 @@ pub fn call_hierarchy_item(
         uri: location.url,
         range: location.full_range,
         selection_range: location.focus_range,
-        data: nav.key.as_ref().map(def_key_to_json),
+        data: item_data(nav, from),
     }
 }
 
 pub fn type_hierarchy_item(
     nav: &NavigationTarget,
     location: NavLocation,
+    from: Option<FileId>,
 ) -> lsp_types::TypeHierarchyItem {
     lsp_types::TypeHierarchyItem {
         name: nav.name.to_string(),
@@ -522,7 +542,7 @@ pub fn type_hierarchy_item(
         uri: location.url,
         range: location.full_range,
         selection_range: location.focus_range,
-        data: nav.key.as_ref().map(def_key_to_json),
+        data: item_data(nav, from),
     }
 }
 
@@ -976,7 +996,10 @@ mod tests {
             class: "a/B$C".into(),
             idx: 3,
         };
-        assert_eq!(def_key_from_json(&def_key_to_json(&key)), Some(key));
+        for from in [None, Some(FileId(7))] {
+            let data = def_key_to_json(&key, from);
+            assert_eq!(def_key_from_json(&data), Some((key.clone(), from)));
+        }
         assert_eq!(
             def_key_from_json(&serde_json::json!({ "k": "x", "c": "a" })),
             None

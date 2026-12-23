@@ -22,7 +22,7 @@ pub use salsa;
 pub use vfs::FileId;
 
 pub use crate::{
-    class_paths::ClassPaths,
+    class_paths::{ClassPaths, ModulePlatforms, PlatformPlan},
     interner::Interner,
     line_idx::{LineCol, LineIndex},
     parse_cache::ParseCache,
@@ -199,6 +199,9 @@ pub struct Workspace {
     /// 非 Java 的资源文件（Spring 的 `application.properties` / `.yml` 等），不参与解析和索引
     #[returns(ref)]
     pub resources: Arc<Vec<ResourceFile>>,
+    /// `class_paths` 里的 [`PlatformPlan::modules`]，和它一起设置，只在变了的时候
+    #[returns(ref)]
+    pub platforms: ModulePlatforms,
 }
 
 /// 一个资源文件：配置文件的文本和它所属的模块。
@@ -237,6 +240,7 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
             Arc::new(ProjectGraph::default()),
             Arc::new(ClassPaths::default()),
             Arc::new(Vec::new()),
+            PlatformPlan::default().modules(),
         )
         .durability(salsa::Durability::MEDIUM)
         .new(db),

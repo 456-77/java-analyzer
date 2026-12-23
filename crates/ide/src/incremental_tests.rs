@@ -613,6 +613,23 @@ class Chi$0ld extends Base {}
     assert_eq!(on_worker, ["Base"]);
 }
 
+/// 换掉依赖库不会让源码的符号重新收集：文件的平台只取决于各个根用哪个 JDK。
+#[test]
+fn replacing_libraries_keeps_the_source_symbols() {
+    let mut fx = fixture(MAIN);
+    let symbols = |db: &RootDatabase| {
+        record_executions(db, || {
+            ide_db::symbol_index::search_symbols(db, "Main", 10, false)
+        })
+        .1
+    };
+    assert!(symbols(&fx.db).count("file_symbols") > 0);
+    base_db::workspace(&fx.db)
+        .set_class_paths(&mut fx.db)
+        .to(Arc::new(base_db::ClassPaths::default()));
+    assert_eq!(symbols(&fx.db).count("file_symbols"), 0);
+}
+
 /// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
 /// 编辑时才降为低耐久度，由它派生的缓存那时全部重算一遍（见 [`AnalysisHost::apply_change`]）。
 /// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
@@ -905,7 +922,14 @@ class Other {
 }
 "#,
     );
-    let search = |db: &RootDatabase| ide_db::symbol_index::search_static_members(db, "helper", 20);
+    let search = |db: &RootDatabase| {
+        ide_db::symbol_index::search_static_members(
+            db,
+            hir::Platform::of_workspace(db),
+            "helper",
+            20,
+        )
+    };
     let first = search(&fx.db);
     assert_eq!(first.len(), 1, "{first:?}");
 
@@ -1202,4 +1226,45 @@ fn parallel_source_warmup_preserves_symbol_order_and_observes_edits() {
     let renamed = query(&parallel, "RenamedAfterWarmup");
     assert_eq!(renamed.len(), 1);
     assert_eq!(renamed[0].0.as_str(), "RenamedAfterWarmup");
+}
+
+/// 有几个平台变成一个之后，不存在的平台的类路径（映射着它的 JDK）要放掉。
+#[test]
+fn class_paths_of_removed_platforms_are_released() {
+    let jdk = |version: u32| base_db::JdkInfo {
+        home: format!("/jdk-{version}").into(),
+        version,
+        src_zip: None,
+    };
+    let class_paths = |others: Vec<base_db::JdkInfo>| {
+        let platforms = others.len() + 1;
+        let plan = base_db::PlatformPlan {
+            jdks: others,
+            api_releases: vec![None; platforms],
+            ..Default::default()
+        };
+        let class_paths = (0..platforms).map(|_| classfile::ClassPath::default());
+        Arc::new(base_db::ClassPaths::new(
+            class_paths.collect(),
+            Some(&jdk(21)),
+            plan,
+            Vec::new(),
+        ))
+    };
+    let mut host = AnalysisHost::new();
+    let two = class_paths(vec![jdk(8)]);
+    let removed = Arc::downgrade(two.view(1));
+    host.apply_change(Change {
+        class_paths: Some(two),
+        ..Change::default()
+    });
+    host.analysis().prime_caches().unwrap();
+    assert!(removed.upgrade().is_some());
+    host.apply_change(Change {
+        class_paths: Some(class_paths(Vec::new())),
+        ..Change::default()
+    });
+    host.analysis().prime_caches().unwrap();
+    assert!(host.release_replaced_results());
+    assert!(removed.upgrade().is_none());
 }

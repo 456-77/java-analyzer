@@ -1589,6 +1589,32 @@ package p;
         assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
     }
 
+    /// 静态方法不会有实现：客户端接口里带映射注解的也不跳到服务端。
+    #[test]
+    fn static_client_method_has_no_implementation() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+@interface GetMapping { String[] value() default {}; }
+@interface RestController {}
+@interface FeignClient { String value() default ""; String name() default ""; }
+@RestController class Api { @GetMapping("/x") String x() { return ""; } }
+//- /p/Client.java
+package p;
+@FeignClient(name = "api") interface Client {
+    @GetMapping("/x") static String call() { return ""; }
+    @GetMapping("/x") String live();
+}
+"#,
+        );
+        let count = |name| {
+            let position = at(&fx, "/p/Client.java", name);
+            crate::navigation::goto_implementation(&fx.db, position).map_or(0, |t| t.info.len())
+        };
+        assert_eq!((count("call"), count("live")), (0, 1));
+    }
+
     /// 工作区里没有映射注解时没有契约接口：在实现了接口的类的方法上悬停，只看光标所在的文件，
     /// 不为找契约的实现逐个解析继承了别的类型的文件。
     #[test]

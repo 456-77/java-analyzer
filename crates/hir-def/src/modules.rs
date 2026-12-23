@@ -104,11 +104,14 @@ fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> 
     let mut graph = ModuleGraph::default();
     // 工作区里的模块声明优先
     let chunks = crate::index::workspace_class_names(db);
-    for (file, _, names) in chunks.iter().flat_map(|chunk| chunk.files.iter()) {
+    for (file, kind, names) in chunks.iter().flat_map(|chunk| chunk.files.iter()) {
         let file = *file;
         let Some(module) = &names.module else {
             continue;
         };
+        if Platform::of_kind(db, file, *kind).index() != platform {
+            continue;
+        }
         graph
             .modules
             .entry(module.name.clone())

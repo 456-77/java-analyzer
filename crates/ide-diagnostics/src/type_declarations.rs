@@ -147,7 +147,8 @@ fn extraneous_semicolons(unit: &SyntaxNode) -> Vec<TextRange> {
 /// `java.lang.Object` 只来自类路径。工程自己声明了 `java.lang.Object`（编译 JDK 本身、自制的标准库）时，
 /// 它不一定有这两个方法。
 fn jdk_object(view: &View<'_>) -> bool {
-    let copies = hir::class_copies(view.db, "java/lang/Object");
+    let platform = hir::Platform::of_file(view.db, view.file);
+    let copies = hir::class_copies(view.db, platform, "java/lang/Object");
     !copies.is_empty()
         && copies
             .iter()

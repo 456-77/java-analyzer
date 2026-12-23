@@ -16,7 +16,7 @@ use syntax::{
     TextRange,
 };
 
-use crate::LibraryClassInfo;
+use crate::{LibraryClassInfo, LibraryContainer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LibraryMemberKind {
@@ -78,26 +78,31 @@ pub(crate) fn library_class_info(
     binary_name: &str,
     container: Option<u32>,
 ) -> Option<LibraryClassInfo> {
-    let ws = workspace(db);
-    let class_paths = ws.class_paths(db);
-    let project = ws.project(db);
+    let class_paths = workspace(db).class_paths(db);
     let outermost = outermost_name(binary_name).to_owned();
-    if !class_paths.contains_any(&outermost) {
-        return None;
-    }
+    let containers = || {
+        hir::Platform::all(db)
+            .flat_map(|platform| class_paths.containers_of(platform.index(), &outermost))
+    };
     let container_idx = container
-        .filter(|&idx| class_paths.containers_of_all(&outermost).any(|c| c == idx))
-        .or_else(|| class_paths.containers_of_all(&outermost).next());
-    let container = container_idx
-        .and_then(|idx| class_paths.container_path_at(idx))
-        .map(|p| p.to_path_buf());
-    let sources = container
-        .as_deref()
-        .and_then(|container| project.sources_of(container));
+        .filter(|&idx| containers().any(|c| c == idx))
+        .or_else(|| containers().next())?;
     Some(LibraryClassInfo {
         outermost,
-        container,
-        sources,
+        container: library_container(db, container_idx)?,
+    })
+}
+
+pub(crate) fn library_container(db: &dyn Db, container: u32) -> Option<LibraryContainer> {
+    let ws = workspace(db);
+    let (class_paths, project) = (ws.class_paths(db), ws.project(db));
+    let path = class_paths.container_path_at(container)?.to_path_buf();
+    Some(LibraryContainer {
+        sources: class_paths.sources_of(project, &path),
+        jdk: class_paths
+            .distinguishing_jdk(project, container)
+            .map(|home| home.to_path_buf()),
+        path,
     })
 }
 
@@ -106,11 +111,16 @@ pub(crate) fn source_class_file(
     binary_name: &str,
     output_dir: Option<&std::path::Path>,
 ) -> Option<base_db::FileId> {
-    let index = source_class_index(db);
+    let indexes: Vec<_> = hir::Platform::all(db)
+        .map(|platform| source_class_index(db, platform))
+        .collect();
     // 匿名类、局部类在源码索引里没有名字：逐级去掉最后一段 `$...`，直到找到具名的外层类
     let mut name = binary_name;
     let declarations: Vec<base_db::SourceFile> = loop {
-        let found: Vec<_> = index.declarations(name).map(|(file, _)| file).collect();
+        let found: Vec<_> = indexes
+            .iter()
+            .flat_map(|index| index.declarations(name).map(|(file, _)| file))
+            .collect();
         if !found.is_empty() {
             break found;
         }
@@ -558,7 +568,6 @@ fn nested_names(db: &dyn Db, class: ClassId, out: &mut Vec<String>) {
 /// 方法体从字节码反编译，反编译不了的方法退回空方法体。
 pub(crate) fn class_stub(
     db: &dyn Db,
-    platform: hir::Platform,
     binary_name: &str,
     container: Option<u32>,
     decompile: bool,
@@ -568,8 +577,12 @@ pub(crate) fn class_stub(
         .and_then(|c| {
             hir::class_in_origin(db, outermost, hir::ClassOrigin::Binary { container: c })
         })
-        .or_else(|| hir::binary_class(db, platform, outermost))
-        .or_else(|| lookup_class(db, platform, outermost))?;
+        .or_else(|| {
+            hir::Platform::all(db).find_map(|platform| {
+                hir::binary_class(db, platform, outermost)
+                    .or_else(|| lookup_class(db, platform, outermost))
+            })
+        })?;
     // 找到类以后按它自己的平台渲染
     let platform = hir::Platform::of_class(db, class);
     let data = class_data(db, class)?;

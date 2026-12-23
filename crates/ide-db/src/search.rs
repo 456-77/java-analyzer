@@ -17,6 +17,211 @@ use syntax::{
 use crate::overrides::overridden_methods;
 use crate::{definition_flags, doc_links};
 
+/// 库里的符号 `def` 在它的类的另一份 `class` 里的那一个（见 [`hir::classes_on`]）。成员按名字、
+/// 是不是构造器和擦除后的形参对应。
+fn definition_in(db: &dyn Db, def: &Definition, class: hir::ClassId) -> Option<Definition> {
+    match def {
+        Definition::Class(_) => Some(Definition::Class(class)),
+        Definition::Field(field) => {
+            let name = &hir::field_data(db, *field)?.name;
+            let data = class_data(db, class)?;
+            let idx = data.fields.iter().position(|f| f.name == *name)? as u32;
+            Some(Definition::Field(hir::FieldId { class, idx }))
+        }
+        Definition::Method(method) => {
+            let wanted = hir::method_data(db, *method)?;
+            let params = erased_params(db, *method);
+            let data = class_data(db, class)?;
+            let mut candidates = data
+                .methods
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.name == wanted.name && m.is_constructor == wanted.is_constructor)
+                .map(|(idx, _)| MethodId {
+                    class,
+                    idx: idx as u32,
+                });
+            candidates
+                .find(|candidate| {
+                    let other = erased_params(db, *candidate);
+                    params.len() == other.len()
+                        && params
+                            .iter()
+                            .zip(&other)
+                            .all(|(a, b)| same_erased_type(db, a, b))
+                })
+                .map(Definition::Method)
+        }
+        _ => None,
+    }
+}
+
+fn erased_params(db: &dyn Db, method: MethodId) -> Vec<hir::Ty> {
+    let platform = hir::Platform::of_class(db, method.class);
+    method_sig(db, method)
+        .params
+        .iter()
+        .map(|param| param.erasure(db, platform))
+        .collect()
+}
+
+fn same_erased_type(db: &dyn Db, a: &hir::Ty, b: &hir::Ty) -> bool {
+    match (a, b) {
+        (hir::Ty::Class(a, _), hir::Ty::Class(b, _)) => a.binary_name(db) == b.binary_name(db),
+        (hir::Ty::Array(a), hir::Ty::Array(b)) => same_erased_type(db, a, b),
+        _ => a == b,
+    }
+}
+
+/// `def` 和它在各个平台上的其他各份（见 [`definition_in`]），自己在最前。只有一个平台时就是它自己。
+pub fn on_all_platforms(db: &dyn Db, def: &Definition) -> Vec<Definition> {
+    let classes = own_class(def).map(|class| class_on_all_platforms(db, class));
+    let others = classes.into_iter().flatten().skip(1);
+    std::iter::once(def.clone())
+        .chain(others.filter_map(|class| definition_in(db, def, class)))
+        .collect()
+}
+
+/// 同 [`on_all_platforms`]，只看类。
+pub fn class_on_all_platforms(db: &dyn Db, class: hir::ClassId) -> Vec<hir::ClassId> {
+    let platforms = hir::Platform::all(db);
+    if platforms.len() == 1 {
+        return vec![class];
+    }
+    let copies = platforms.flat_map(|platform| hir::classes_on(db, class, platform));
+    std::iter::once(class)
+        .chain(copies.filter(|copy| *copy != class))
+        .collect()
+}
+
+fn own_class(def: &Definition) -> Option<hir::ClassId> {
+    match def {
+        Definition::Class(class) => Some(*class),
+        _ => def.container_class(),
+    }
+}
+
+/// 在一个平台的文件里要找的定义。
+struct Target {
+    def: Definition,
+    /// 只找 `def` 自己，不含和它在同一条覆写链上的方法
+    exact: bool,
+}
+
+impl Target {
+    fn matches(&self, db: &dyn Db, found: &Definition) -> bool {
+        match self.exact {
+            true => *found == self.def,
+            false => refers_to(db, found, &self.def),
+        }
+    }
+}
+
+/// 查找 `def` 时各个平台上要找什么：库里的符号在每个平台上的那一份。方法在别的平台上没有那一份时，
+/// 找它在那里覆写的方法：工作区里的方法覆写了库里的方法；JDK 9 才有的 `ByteBuffer.flip()`，
+/// 在 JDK 8 上调用的是 `Buffer.flip()`。静态方法只会隐藏同名的方法，那是另一个方法。
+fn targets(db: &dyn Db, def: &Definition) -> Vec<Target> {
+    let mut res: Vec<Target> = on_all_platforms(db, def)
+        .into_iter()
+        .map(|def| Target { def, exact: false })
+        .collect();
+    let Definition::Method(method) = def else {
+        return res;
+    };
+    let own = hir::Platform::of_class(db, method.class);
+    let is_source = class_data(db, method.class).is_some_and(|data| data.is_source);
+    let missing: Vec<hir::Platform> = hir::Platform::all(db)
+        .filter(|platform| {
+            *platform != own
+                && (is_source || {
+                    let classes = hir::classes_on(db, method.class, *platform);
+                    !classes.is_empty()
+                        && classes
+                            .iter()
+                            .all(|class| definition_in(db, def, *class).is_none())
+                })
+        })
+        .collect();
+    let is_static = |method| {
+        hir::method_data(db, method).is_none_or(|data| data.flags.contains(hir::Modifiers::STATIC))
+    };
+    if missing.is_empty() || is_static(*method) {
+        return res;
+    }
+    for overridden in overridden_methods(db, *method).methods {
+        if is_static(overridden.method) {
+            continue;
+        }
+        let class = overridden.method.class;
+        let overridden = Definition::Method(overridden.method);
+        for &platform in &missing {
+            for class in hir::classes_on(db, class, platform) {
+                let Some(def) = definition_in(db, &overridden, class) else {
+                    continue;
+                };
+                if !res.iter().any(|target| target.def == def) {
+                    res.push(Target { def, exact: true });
+                }
+            }
+        }
+    }
+    res
+}
+
+/// 要搜索的文件和在里面找的 `targets` 的下标：每个目标只在它自己的平台的文件里找。
+/// 工作区里的方法只在工作区的文件里找，它在别的平台上覆写的库方法也一样。
+fn targeted_files(db: &dyn Db, targets: &[Target]) -> Vec<(SourceFile, usize)> {
+    let one_platform = hir::Platform::all(db).len() == 1;
+    let is_source = own_class(&targets[0].def)
+        .is_some_and(|class| class_data(db, class).is_some_and(|data| data.is_source));
+    let mut res = Vec::new();
+    for (idx, target) in targets.iter().enumerate() {
+        let platform = own_class(&target.def)
+            .filter(|_| !one_platform)
+            .map(|class| hir::Platform::of_class(db, class));
+        res.extend(
+            search_scope(db, &target.def)
+                .into_iter()
+                .filter(|(_, file)| {
+                    platform.is_none_or(|platform| {
+                        hir::Platform::of_file(db, *file) == platform
+                            && !(is_source && is_library_file(db, *file))
+                    })
+                })
+                .map(|(_, file)| (file, idx)),
+        );
+    }
+    res
+}
+
+fn is_library_file(db: &dyn Db, file: SourceFile) -> bool {
+    let entry = base_db::file_entry(db, file.file_id(db));
+    entry.is_some_and(|entry| matches!(entry.kind, FileKind::Library { .. }))
+}
+
+/// 几个平台共用的 jar 的源码文件每个平台上各有一份，同一处用法只留第一份里的：
+/// 要找的定义自己的平台排在最前。
+fn dedup_library_copies(db: &dyn Db, references: &mut Vec<Reference>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    references.retain(|reference| {
+        let Some(entry) = base_db::file_entry(db, reference.file_id) else {
+            return true;
+        };
+        let FileKind::Library {
+            container: Some(container),
+        } = entry.kind
+        else {
+            return true;
+        };
+        let Some(library) = workspace(db).class_paths(db).library_of(container) else {
+            return true;
+        };
+        let package = hir::item_tree(db, entry.source).package.clone();
+        let name = entry.source.name(db).clone();
+        seen.insert((library, package, name, reference.range))
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReferenceKind {
     Read,
@@ -341,7 +546,7 @@ pub fn references_in_file(
     def: &Definition,
     name: &str,
 ) -> Vec<Reference> {
-    search_file(db, file, def, &Finder::new(name), SearchMode::Code)
+    search_file(db, file, &itself(def), &Finder::new(name), SearchMode::Code)
 }
 
 /// 同时检查代码和文档注释里的引用。
@@ -351,12 +556,32 @@ pub fn references_with_docs_in_file(
     def: &Definition,
     name: &str,
 ) -> Vec<Reference> {
-    search_file(db, file, def, &Finder::new(name), SearchMode::WithDocs)
+    search_file(
+        db,
+        file,
+        &itself(def),
+        &Finder::new(name),
+        SearchMode::WithDocs,
+    )
 }
 
 /// 未使用成员检查只需要知道有没有引用，不必解析后面的同名位置。
 pub fn has_reference_in_file(db: &dyn Db, file: SourceFile, def: &Definition, name: &str) -> bool {
-    !search_file(db, file, def, &Finder::new(name), SearchMode::First).is_empty()
+    !search_file(
+        db,
+        file,
+        &itself(def),
+        &Finder::new(name),
+        SearchMode::First,
+    )
+    .is_empty()
+}
+
+fn itself(def: &Definition) -> Target {
+    Target {
+        def: def.clone(),
+        exact: false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,10 +594,11 @@ enum SearchMode {
 fn search_file(
     db: &dyn Db,
     file: SourceFile,
-    def: &Definition,
+    target: &Target,
     finder: &Finder<'_>,
     mode: SearchMode,
 ) -> Vec<Reference> {
+    let def = &target.def;
     let text = file.text(db);
     let name = finder.needle();
     let mut offsets = finder.find_iter(text.as_bytes()).peekable();
@@ -416,7 +642,7 @@ fn search_file(
                     continue;
                 }
                 if let Some(found) = doc_links::resolve_segment(db, file, &token, &segment.target) {
-                    if refers_to(db, &found, def) {
+                    if target.matches(db, &found) {
                         docs.push(Reference {
                             file_id,
                             range: segment.range,
@@ -436,7 +662,7 @@ fn search_file(
         let Some(found) = sema.classify_name_ref(file, &name_ref) else {
             continue;
         };
-        if refers_to(db, &found, def) {
+        if target.matches(db, &found) {
             res.push(Reference {
                 file_id,
                 range: token.text_range(),
@@ -473,7 +699,8 @@ fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
     } else {
         SearchMode::Code
     };
-    let scope = search_scope(db, def);
+    let targets = targets(db, def);
+    let scope = targeted_files(db, &targets);
     // 文件多时分块在多个线程上并行搜索（每块一个共享存储的数据库句柄）
     const PARALLEL_MIN_FILES: usize = 256;
     if scope.len() >= PARALLEL_MIN_FILES {
@@ -493,22 +720,29 @@ fn search(db: &dyn Db, def: &Definition, docs: bool) -> Vec<Reference> {
                 .map(|(chunk, fork)| {
                     let db = &*fork;
                     let mut res = Vec::new();
-                    for (_, file) in chunk {
+                    for (file, target) in chunk {
                         // 被新的编辑取消时在这里展开，由调用方的取消处理接住
                         db.unwind_if_revision_cancelled();
-                        res.extend(search_file(db, *file, def, &finder, mode));
+                        res.extend(search_file(db, *file, &targets[*target], &finder, mode));
                     }
                     res
                 })
                 .collect();
-            return chunks.into_iter().flatten().collect();
+            let mut res = chunks.into_iter().flatten().collect();
+            if targets.len() > 1 {
+                dedup_library_copies(db, &mut res);
+            }
+            return res;
         }
     }
     let mut res = Vec::new();
-    for (_, file) in scope {
+    for (file, target) in scope {
         // 引用搜索可能很久；每个文件检查一次是否已被新的编辑取消
         db.unwind_if_revision_cancelled();
-        res.extend(search_file(db, file, def, &finder, mode));
+        res.extend(search_file(db, file, &targets[target], &finder, mode));
+    }
+    if targets.len() > 1 {
+        dedup_library_copies(db, &mut res);
     }
     res
 }

@@ -845,9 +845,7 @@ class Main { Object o = OperationType.CRE$0ATE; OperationType t; }
     // 补全项的文档不带这一行
     let (_, def) = crate::navigation::definition_at(&fx.db, main.source, offset.into()).unwrap();
     assert_eq!(
-        hover::hover_for_definition(&fx.db, hir::Platform::of_workspace(&fx.db), &def)
-            .docs
-            .as_deref(),
+        hover::hover_for_definition(&fx.db, &def).docs.as_deref(),
         Some("Order operations."),
     );
 }
@@ -4283,7 +4281,10 @@ class App {}
     let beta = resolve("/beta/src/main/java/com/acme/App.java").unwrap();
     assert_ne!(alpha, beta);
     assert_eq!(alpha.binary_name(db), beta.binary_name(db));
-    assert_eq!(hir::class_copies(db, "com/acme/Config").len(), 2);
+    assert_eq!(
+        hir::class_copies(db, hir::Platform::of_workspace(db), "com/acme/Config").len(),
+        2
+    );
     let fields = |class| {
         hir::class_data(db, class)
             .unwrap()

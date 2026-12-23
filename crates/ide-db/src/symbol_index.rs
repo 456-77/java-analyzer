@@ -176,6 +176,7 @@ pub struct SymbolEntry {
 
 /// 只保留简单名和类路径摘要下标。命中后再驻留二进制名、分配 ClassId 和构造包名。
 pub struct SymbolIndex {
+    platform: hir::Platform,
     class_path: Arc<classfile::ClassPath>,
     /// 摘要下标和类的种类：种类跟名字放在一起，按种类筛选时不必再去读摘要
     index: NameIndex<(u32, SymbolKind)>,
@@ -213,7 +214,7 @@ impl SymbolIndex {
     fn entry(&self, db: &dyn Db, (idx, kind): (u32, SymbolKind)) -> SymbolEntry {
         let summary = &self.class_path.summaries()[idx as usize];
         SymbolEntry {
-            def: Definition::Class(ClassId::from_binary_name(db, &summary.name)),
+            def: Definition::Class(ClassId::primary(db, self.platform, &summary.name)),
             kind,
             container: container_of(&summary.name),
             deprecated: false,
@@ -241,6 +242,22 @@ impl SymbolIndex {
             .into_iter()
             .map(|(score, name, &item)| (score, name, self.entry(db, item)))
             .collect()
+    }
+
+    /// 同 [`Self::search`]，不含编号更小的平台上也有的类（在截断之前筛）。
+    fn search_new(
+        &self,
+        db: &dyn Db,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(i32, &SmolStr, SymbolEntry)> {
+        let summaries = self.class_path.summaries();
+        NameIndex::search_many([&self.index], query, limit, |&(idx, _)| {
+            !hir::is_on_earlier_platform(db, self.platform, &summaries[idx as usize].name)
+        })
+        .into_iter()
+        .map(|(score, name, &item)| (score, name, self.entry(db, item)))
+        .collect()
     }
 
     /// 名字恰好是 `name` 的全部条目（不截断）。
@@ -278,6 +295,7 @@ type FileSymbols = Arc<Vec<(SmolStr, SymbolEntry)>>;
 /// 类按二进制名取主副本，重复声明的类在检索时改正（见 [`class_fixups`]）。
 #[salsa::tracked]
 fn file_symbols(db: &dyn Db, file: SourceFile) -> FileSymbols {
+    let platform = hir::Platform::of_file(db, file);
     let tree = item_tree(db, file);
     let mut items: Vec<(SmolStr, SymbolEntry)> = Vec::new();
     for data in tree.classes.iter() {
@@ -286,7 +304,7 @@ fn file_symbols(db: &dyn Db, file: SourceFile) -> FileSymbols {
         if data.flags.contains(Modifiers::ANONYMOUS) {
             continue;
         }
-        let class = ClassId::from_binary_name(db, binary_name);
+        let class = ClassId::primary(db, platform, binary_name);
         let class_name = SmolStr::new(binary_name.replace(['/', '$'], "."));
         items.push((
             data.name.clone(),
@@ -370,13 +388,14 @@ fn static_member_names(data: &hir::ClassData) -> Vec<(SmolStr, bool)> {
 /// 一个工作区文件里可以静态导入的成员，见 [`static_member_names`]。
 #[salsa::tracked]
 fn file_static_members(db: &dyn Db, file: SourceFile) -> FileSymbols {
+    let platform = hir::Platform::of_file(db, file);
     let tree = item_tree(db, file);
     let mut items: Vec<(SmolStr, SymbolEntry)> = Vec::new();
     for data in tree.classes.iter() {
         if data.flags.contains(Modifiers::LOCAL_CLASS) {
             continue;
         }
-        let class = ClassId::from_binary_name(db, &data.binary_name);
+        let class = ClassId::primary(db, platform, &data.binary_name);
         let class_name = SmolStr::new(data.binary_name.replace(['/', '$'], "."));
         for (name, is_field) in static_member_names(data) {
             // 条目里的下标只用来区分字段和方法，补全时按名字在类里重新查
@@ -405,15 +424,20 @@ fn file_static_members(db: &dyn Db, file: SourceFile) -> FileSymbols {
     Arc::new(items)
 }
 
-/// 工作区源码文件，按文件号排序（索引里同名条目的先后因此是确定的）。只有文件的增删会改变它。
+/// 平台 `platform` 的工作区源码文件，按文件号排序（索引里同名条目的先后因此是确定的）。
+/// 只有文件的增删会改变它。
 #[salsa::tracked]
-fn workspace_source_files(db: &dyn Db) -> Arc<Vec<SourceFile>> {
+fn workspace_source_files(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    platform: hir::Platform,
+) -> Arc<Vec<SourceFile>> {
     Arc::new(
-        workspace(db)
-            .files(db)
+        ws.files(db)
             .workspace_files()
             .into_iter()
             .map(|(_, file)| file)
+            .filter(|file| hir::Platform::of_file(db, *file) == platform)
             .collect(),
     )
 }
@@ -517,20 +541,22 @@ type ClassFixups = FxHashMap<(SourceFile, ClassId), ClassId>;
 /// 检索时按这张表改正。通常是空的。
 #[salsa::tracked]
 fn class_fixups(db: &dyn Db) -> Arc<ClassFixups> {
-    let index = hir::source_class_index(db);
     let mut res = ClassFixups::default();
-    for (binary_name, file, _) in index.iter_shadowed() {
-        let primary = ClassId::from_binary_name(db, binary_name);
-        let actual = hir::class_in_file(db, file, binary_name);
-        if actual != primary {
-            res.insert((file, primary), actual);
+    for platform in hir::Platform::all(db) {
+        let index = hir::source_class_index(db, platform);
+        for (binary_name, file, _) in index.iter_shadowed() {
+            let primary = ClassId::primary(db, platform, binary_name);
+            let actual = hir::class_in_file(db, file, binary_name);
+            if actual != primary {
+                res.insert((file, primary), actual);
+            }
         }
     }
     Arc::new(res)
 }
 
-fn chunk_files(db: &dyn Db, chunk: u32) -> Vec<SourceFile> {
-    let files = workspace_source_files(db);
+fn chunk_files(db: &dyn Db, platform: hir::Platform, chunk: u32) -> Vec<SourceFile> {
+    let files = workspace_source_files(db, workspace(db), platform);
     let start = chunk as usize * CHUNK_SIZE;
     let end = (start + CHUNK_SIZE).min(files.len());
     files.get(start..end).unwrap_or_default().to_vec()
@@ -538,12 +564,13 @@ fn chunk_files(db: &dyn Db, chunk: u32) -> Vec<SourceFile> {
 
 fn build_chunk(
     db: &dyn Db,
+    platform: hir::Platform,
     chunk: u32,
     symbols: fn(&dyn Db, SourceFile) -> FileSymbols,
     keep: impl Fn(&SymbolEntry) -> bool,
 ) -> SourceChunk {
     let mut items: Vec<(SmolStr, (SymbolEntry, SourceFile))> = Vec::new();
-    for file in chunk_files(db, chunk) {
+    for file in chunk_files(db, platform, chunk) {
         items.extend(
             symbols(db, file)
                 .iter()
@@ -557,46 +584,72 @@ fn build_chunk(
 }
 
 #[salsa::tracked]
-fn symbol_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, chunk, file_symbols, |_| true))
+fn symbol_chunk(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    platform: hir::Platform,
+    chunk: u32,
+) -> Arc<SourceChunk> {
+    Arc::new(build_chunk(db, platform, chunk, file_symbols, |_| true))
 }
 
 // 只有类的增删、改名、过时标记的变化会改变它：改方法签名、加方法都不会让它重建
 #[salsa::tracked]
-fn type_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, chunk, file_symbols, |entry| {
+fn type_chunk(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    platform: hir::Platform,
+    chunk: u32,
+) -> Arc<SourceChunk> {
+    Arc::new(build_chunk(db, platform, chunk, file_symbols, |entry| {
         matches!(entry.def, Definition::Class(_))
     }))
 }
 
 // 只依赖各文件的静态成员名：方法体、非静态成员的改动不会让它重建
 #[salsa::tracked]
-fn static_member_chunk(db: &dyn Db, _ws: base_db::Workspace, chunk: u32) -> Arc<SourceChunk> {
-    Arc::new(build_chunk(db, chunk, file_static_members, |_| true))
+fn static_member_chunk(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    platform: hir::Platform,
+    chunk: u32,
+) -> Arc<SourceChunk> {
+    Arc::new(build_chunk(
+        db,
+        platform,
+        chunk,
+        file_static_members,
+        |_| true,
+    ))
 }
 
 fn chunked(
     db: &dyn Db,
-    build: fn(&dyn Db, base_db::Workspace, u32) -> Arc<SourceChunk>,
+    platforms: impl IntoIterator<Item = hir::Platform>,
+    build: fn(&dyn Db, base_db::Workspace, hir::Platform, u32) -> Arc<SourceChunk>,
 ) -> SourceIndex {
     let ws = workspace(db);
-    let count = workspace_source_files(db).len().div_ceil(CHUNK_SIZE);
+    let mut chunks = Vec::new();
+    for platform in platforms {
+        let files = workspace_source_files(db, ws, platform);
+        let count = files.len().div_ceil(CHUNK_SIZE) as u32;
+        chunks.extend((0..count).map(|chunk| build(db, ws, platform, chunk)));
+    }
     SourceIndex {
-        chunks: (0..count as u32)
-            .map(|chunk| build(db, ws, chunk))
-            .collect(),
+        chunks,
         fixups: class_fixups(db),
     }
 }
 
-/// 工作区源码里的类、字段、方法。
+/// 全部工作区源码里的类、字段、方法。
 pub fn source_symbol_index(db: &dyn Db) -> SourceIndex {
-    chunked(db, symbol_chunk)
+    chunked(db, hir::Platform::all(db), symbol_chunk)
 }
 
-/// 工作区源码里的类（不含成员）：补全未导入的类型、补 import 时用，条目比全部符号少得多。
-pub fn source_type_index(db: &dyn Db) -> SourceIndex {
-    chunked(db, type_chunk)
+/// 平台 `platform` 的工作区源码里的类（不含成员）：补全未导入的类型、补 import 时用，
+/// 条目比全部符号少得多。
+pub fn source_type_index(db: &dyn Db, platform: hir::Platform) -> SourceIndex {
+    chunked(db, [platform], type_chunk)
 }
 
 /// 同名的类谁排在前面（小的在前）：顶层类先于嵌套类，`java.lang` / `java.util` 最先，
@@ -621,20 +674,24 @@ fn binary_preference(binary_name: &str) -> (bool, u8) {
 
 /// 依赖库和 JDK 里的公开类（不含匿名类、局部类）。同名的类按 [`binary_preference`] 排序。
 pub fn binary_class_index(db: &dyn Db, platform: hir::Platform) -> Arc<SymbolIndex> {
-    tracked::binary_class_index(db, workspace(db), platform.index())
+    tracked::binary_class_index(db, workspace(db))[platform.index() as usize].clone()
 }
 
 mod tracked {
     use super::*;
 
     // Same name as the public function, so query statistics keep reporting `binary_class_index`.
-    #[salsa::tracked]
-    pub(super) fn binary_class_index(
-        db: &dyn Db,
-        ws: base_db::Workspace,
-        platform: u32,
-    ) -> Arc<SymbolIndex> {
-        let class_path = ws.class_paths(db).view(platform);
+    // One result for all platforms: it holds their class paths, and a value kept for a platform
+    // that no longer exists would keep its JDK mapped.
+    #[salsa::tracked(returns(ref))]
+    pub(super) fn binary_class_index(db: &dyn Db, ws: base_db::Workspace) -> Vec<Arc<SymbolIndex>> {
+        hir::Platform::all(db)
+            .map(|platform| Arc::new(build(ws.class_paths(db), platform)))
+            .collect()
+    }
+
+    fn build(class_paths: &base_db::ClassPaths, platform: hir::Platform) -> SymbolIndex {
+        let class_path = class_paths.view(platform.index());
         let summaries = class_path.summaries();
         let mut indices: Vec<u32> = summaries
             .iter()
@@ -654,10 +711,11 @@ mod tracked {
                 )
             })
             .collect();
-        Arc::new(SymbolIndex {
+        SymbolIndex {
+            platform,
             class_path: class_path.clone(),
             index: NameIndex::build(items),
-        })
+        }
     }
 }
 
@@ -725,21 +783,21 @@ fn file_imported_class_paths(db: &dyn Db, file: SourceFile) -> Arc<Vec<Vec<SmolS
     Arc::new(paths)
 }
 
-/// 要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
+/// 平台 `platform` 上要收录静态成员的库类：工作区文件 import 过的类（含 `import static` 的所属类）加上常用类，
 /// 不含工作区自己的类。每条不同的路径只解析一次。结果是排好序的类集合：改的不是 import 时它不变，
 /// 下游的索引也就不会重建。
 #[salsa::tracked]
-fn static_member_library_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
-    let workspace_files = workspace_source_files(db);
+fn static_member_library_classes(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    platform: hir::Platform,
+) -> Arc<Vec<ClassId>> {
+    let workspace_files = workspace_source_files(db, ws, platform);
     let workspace_set: rustc_hash::FxHashSet<SourceFile> =
         workspace_files.iter().copied().collect();
-    // 同一条路径在不同平台上可能解析到不同的类，按平台分开去重
-    let mut seen_paths: rustc_hash::FxHashMap<hir::Platform, rustc_hash::FxHashSet<Vec<SmolStr>>> =
-        rustc_hash::FxHashMap::default();
+    let mut seen_paths: rustc_hash::FxHashSet<Vec<SmolStr>> = rustc_hash::FxHashSet::default();
     let mut classes: rustc_hash::FxHashSet<ClassId> = rustc_hash::FxHashSet::default();
     for file in workspace_files.iter() {
-        let platform = hir::Platform::of_file(db, *file);
-        let seen_paths = seen_paths.entry(platform).or_default();
         for path in file_imported_class_paths(db, *file).iter() {
             if !seen_paths.contains(path) {
                 classes.extend(hir::resolve_qualified_class(db, platform, path));
@@ -750,7 +808,7 @@ fn static_member_library_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
     classes.extend(
         WELL_KNOWN_STATIC_HOLDERS
             .iter()
-            .filter_map(|name| hir::lookup_class(db, hir::Platform::of_workspace(db), name)),
+            .filter_map(|name| hir::lookup_class(db, platform, name)),
     );
     let mut classes: Vec<ClassId> = classes
         .into_iter()
@@ -783,10 +841,13 @@ fn library_class_static_names(
 }
 
 #[salsa::tracked]
-fn library_static_members(db: &dyn Db) -> Arc<LibraryStaticMembers> {
-    let ws = workspace(db);
+fn library_static_members(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    platform: hir::Platform,
+) -> Arc<LibraryStaticMembers> {
     let mut items: Vec<(SmolStr, ClassId)> = Vec::new();
-    for &class in static_member_library_classes(db).iter() {
+    for &class in static_member_library_classes(db, ws, platform).iter() {
         let names = library_class_static_names(db, ws, class);
         items.extend(names.iter().map(|name| (name.clone(), class)));
     }
@@ -803,11 +864,11 @@ pub struct StaticMemberHit {
     pub class: ClassId,
 }
 
-/// 声明了名为 `name` 的可静态导入成员的类（同名全部给出，不截断）：补全按前缀模糊检索同一份索引，
+/// 平台 `platform` 上声明了名为 `name` 的可静态导入成员的类（同名全部给出，不截断）：补全按前缀模糊检索同一份索引，
 /// 解析不了的简单名上的"静态导入"快速修复按全名精确查。
-pub fn static_member_owners(db: &dyn Db, name: &str) -> Vec<ClassId> {
-    let source = chunked(db, static_member_chunk);
-    let library = library_static_members(db);
+pub fn static_member_owners(db: &dyn Db, platform: hir::Platform, name: &str) -> Vec<ClassId> {
+    let source = chunked(db, [platform], static_member_chunk);
+    let library = library_static_members(db, workspace(db), platform);
     let mut classes: Vec<ClassId> = source
         .exact(name)
         .into_iter()
@@ -825,11 +886,16 @@ pub fn static_member_owners(db: &dyn Db, name: &str) -> Vec<ClassId> {
 
 /// 按名字模糊检索可以静态导入的成员，至多 `limit` 条，同一个类里的同名成员只算一条。
 ///
-/// 范围：工作区源码里的类（含生成源码目录）、工作区文件 import 过的库类、
+/// 范围：平台 `platform` 的工作区源码里的类（含生成源码目录）、那些文件 import 过的库类、
 /// 一小撮常见的静态成员持有类。
-pub fn search_static_members(db: &dyn Db, query: &str, limit: usize) -> Vec<StaticMemberHit> {
-    let source = chunked(db, static_member_chunk);
-    let library = library_static_members(db);
+pub fn search_static_members(
+    db: &dyn Db,
+    platform: hir::Platform,
+    query: &str,
+    limit: usize,
+) -> Vec<StaticMemberHit> {
+    let source = chunked(db, [platform], static_member_chunk);
+    let library = library_static_members(db, workspace(db), platform);
     let mut hits: Vec<StaticMemberHit> = source
         .search(query, limit)
         .into_iter()
@@ -876,7 +942,8 @@ pub struct Symbol {
     pub score: i32,
 }
 
-/// 在源码符号（以及可选的二进制类）里模糊检索。源码符号排在同分的库符号前面。
+/// 在源码符号（以及可选的二进制类）里模糊检索。源码符号排在同分的库符号前面；
+/// 几个平台上都有的库类只列一次。
 pub fn search_symbols(
     db: &dyn Db,
     query: &str,
@@ -895,13 +962,14 @@ pub fn search_symbols(
         .map(|hit| to_symbol(hit, 5))
         .collect();
     if include_libraries {
-        let binary = binary_class_index(db, hir::Platform::of_workspace(db));
-        res.extend(
-            binary
-                .search(db, query, limit)
-                .into_iter()
-                .map(|hit| to_symbol(hit, 0)),
-        );
+        for platform in hir::Platform::all(db) {
+            res.extend(
+                binary_class_index(db, platform)
+                    .search_new(db, query, limit)
+                    .into_iter()
+                    .map(|hit| to_symbol(hit, 0)),
+            );
+        }
     }
     res.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
     res.truncate(limit);

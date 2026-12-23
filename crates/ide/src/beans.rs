@@ -844,12 +844,11 @@ fn bean_of(db: &dyn Db, def: &Definition) -> Option<Bean> {
 /// 注入点收到的 Bean 定义（跳转到实现时用）。不是注入点时返回 `None`。
 pub(crate) fn injected_beans(db: &dyn Db, def: &Definition) -> Option<Vec<NavigationTarget>> {
     let point = point_of(db, def)?;
-    let platform = point_platform(db, &point);
     let beans = workspace_beans(db);
     Some(
         candidates(db, &point, &beans)
             .into_iter()
-            .filter_map(|bean| to_nav(db, platform, &bean.def))
+            .filter_map(|bean| to_nav(db, &bean.def))
             .collect(),
     )
 }
@@ -914,7 +913,6 @@ fn matched<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> (Vec<&
 
 /// 一个文件里的全部注入关系，两个方向一次给出（编辑器画行侧图标用）。
 pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
-    let platform = hir::Platform::of_file(db, file);
     let file_id = file.file_id(db);
     let points = file_injection_points(db, file);
     let own_beans = file_beans(db, file);
@@ -935,7 +933,7 @@ pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
         let targets: Vec<BeanMarkerTarget> = found
             .into_iter()
             .filter_map(|bean| {
-                let nav = to_nav(db, platform, &bean.def)?;
+                let nav = to_nav(db, &bean.def)?;
                 let NavFile::Source(file_id) = nav.file else {
                     return None;
                 };

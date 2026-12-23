@@ -299,8 +299,9 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         (*receiver.syntax() == parent).then(|| (member.text(), is_call))
     });
 
-    let source = source_type_index(ctx.db);
-    let binary = binary_class_index(ctx.db, hir::Platform::of_file(ctx.db, ctx.file));
+    let platform = hir::Platform::of_file(ctx.db, ctx.file);
+    let source = source_type_index(ctx.db, platform);
+    let binary = binary_class_index(ctx.db, platform);
     // 按名字精确查全部同名类：模糊检索会截断，同名的嵌套类一多（Bean Validation 每个约束注解
     // 都有个嵌套的 `List`）就把 `java.util.List` 挤掉了
     let mut candidates: Vec<(String, Option<ClassId>)> = source

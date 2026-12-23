@@ -4,7 +4,11 @@ use base_db::{workspace, Db, SourceFile};
 use hir::{
     all_supers, class_data, field_ty, method_sig, ClassId, Definition, MethodId, Semantics, Ty,
 };
-use ide_db::{search::refers_to, symbol_index::search_symbols, SymbolKind};
+use ide_db::{
+    search::{class_on_all_platforms, on_all_platforms, refers_to},
+    symbol_index::search_symbols,
+    SymbolKind,
+};
 use rustc_hash::FxHashSet;
 use smol_str::SmolStr;
 use syntax::{
@@ -33,7 +37,11 @@ pub enum NavFile {
         member: Option<LibraryMember>,
     },
     /// JDK 或依赖库里的模块声明
-    LibraryModule { module: SmolStr },
+    LibraryModule {
+        module: SmolStr,
+        /// 类路径上的第几个容器（jar 或 JDK 镜像）
+        container: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,11 +135,8 @@ fn anonymous_class_label(
 }
 
 /// 把定义变成跳转目标。包没有位置，返回 `None`。
-pub(crate) fn to_nav(
-    db: &dyn Db,
-    platform: hir::Platform,
-    def: &Definition,
-) -> Option<NavigationTarget> {
+pub(crate) fn to_nav(db: &dyn Db, def: &Definition) -> Option<NavigationTarget> {
+    let platform = crate::platform_of(db, def);
     let name = def.name(db)?;
     let kind = SymbolKind::of_definition(db, def);
     let container = container_name(db, def);
@@ -342,9 +347,7 @@ pub(crate) fn goto_definition(
         return Some(found);
     }
     let (range, def) = definition_at(db, file, position.offset)?;
-    let targets: Vec<NavigationTarget> = to_nav(db, crate::platform_at(db, position.file_id), &def)
-        .into_iter()
-        .collect();
+    let targets: Vec<NavigationTarget> = to_nav(db, &def).into_iter().collect();
     Some(RangeInfo {
         range,
         info: targets,
@@ -384,13 +387,7 @@ pub(crate) fn goto_declaration(
     let (range, def) = definition_at(db, file, position.offset)?;
     if let Definition::Method(method) = &def {
         if let Some(sup) = super_methods(db, *method).into_iter().next() {
-            let targets: Vec<_> = to_nav(
-                db,
-                crate::platform_at(db, position.file_id),
-                &Definition::Method(sup),
-            )
-            .into_iter()
-            .collect();
+            let targets: Vec<_> = to_nav(db, &Definition::Method(sup)).into_iter().collect();
             if !targets.is_empty() {
                 return Some(RangeInfo {
                     range,
@@ -401,9 +398,7 @@ pub(crate) fn goto_declaration(
     }
     Some(RangeInfo {
         range,
-        info: to_nav(db, crate::platform_at(db, position.file_id), &def)
-            .into_iter()
-            .collect(),
+        info: to_nav(db, &def).into_iter().collect(),
     })
 }
 
@@ -449,13 +444,7 @@ pub(crate) fn goto_type_definition(
     );
     let targets: Vec<NavigationTarget> = classes
         .into_iter()
-        .filter_map(|class| {
-            to_nav(
-                db,
-                crate::platform_at(db, position.file_id),
-                &Definition::Class(class),
-            )
-        })
+        .filter_map(|class| to_nav(db, &Definition::Class(class)))
         .collect();
     Some(RangeInfo {
         range,
@@ -504,17 +493,16 @@ pub(crate) fn all_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
     // 依赖库和源码一起遍历：类路径给出库里的直接子类型，源码索引给出源码里的直接子类型。
     // 每到一个类都要接上它的源码子类：`class WorkerServlet extends GenericServlet` 的直接
     // 父类型是库里的类，只从接口出发的源码遍历到不了它（#578）。
+    let platform = hir::Platform::of_class(db, class);
     let source_subs = hir::source_direct_subtypes(db);
-    let class_path = workspace(db)
-        .class_paths(db)
-        .view(hir::Platform::of_class(db, class).index());
+    let class_path = workspace(db).class_paths(db).view(platform.index());
     let mut queue = vec![class];
     while let Some(current) = queue.pop() {
         for summary in class_path.direct_subtypes(&current.binary_name(db)) {
             if summary.is_anonymous_or_local() {
                 continue;
             }
-            let candidate = ClassId::from_binary_name(db, &summary.name);
+            let candidate = ClassId::primary(db, platform, &summary.name);
             if seen.insert(candidate) {
                 res.push(candidate);
                 queue.push(candidate);
@@ -652,59 +640,99 @@ pub(crate) fn goto_implementation(
     let mut library_left = LIBRARY_IMPLEMENTATIONS;
     match &def {
         Definition::Class(class) => {
-            for sub in all_subclasses(db, *class) {
-                if !class_data(db, sub).is_some_and(|d| d.is_source) {
+            let classes = class_on_all_platforms(db, *class);
+            // 截断之前只查索引：读签名很贵，而大多数库类不会列出
+            let is_library = |sub: &ClassId| hir::class_source_file(db, *sub).is_none();
+            let mut subclasses: Vec<ClassId> = classes
+                .iter()
+                .flat_map(|class| all_subclasses(db, *class))
+                .collect();
+            if classes.len() > 1 {
+                subclasses.sort_by_key(is_library);
+            }
+            // 几个平台上都有的库类只列一次
+            let mut listed = FxHashSet::default();
+            for sub in subclasses {
+                if is_library(&sub) {
                     if library_left == 0 {
                         break;
                     }
+                    if !listed.insert(hir::library_identity(db, sub)) {
+                        continue;
+                    }
                     library_left -= 1;
                 }
-                targets.extend(to_nav(
-                    db,
-                    crate::platform_at(db, position.file_id),
-                    &Definition::Class(sub),
-                ));
+                targets.extend(to_nav(db, &Definition::Class(sub)));
             }
-            targets.extend(diamond_anonymous_navs(db, *class, false));
+            for class in classes {
+                targets.extend(diamond_anonymous_navs(db, class, false));
+            }
         }
-        Definition::Method(method) if cannot_be_overridden(db, *method) => {}
-        Definition::Method(method) => {
+        Definition::Method(_) => {
             let name = def.name(db)?;
-            for sub in all_subclasses(db, method.class) {
+            let methods: Vec<(Definition, MethodId)> = on_all_platforms(db, &def)
+                .into_iter()
+                .filter_map(|def| match def {
+                    // 几个 JDK 里不一定都是 `final`
+                    Definition::Method(method) if !cannot_be_overridden(db, method) => {
+                        Some((def, method))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if methods.is_empty() {
+                return Some(RangeInfo {
+                    range,
+                    info: targets,
+                });
+            }
+            let mut subclasses: Vec<(ClassId, &Definition)> = Vec::new();
+            for (def, method) in &methods {
+                let subs = all_subclasses(db, method.class);
+                subclasses.extend(subs.into_iter().map(|sub| (sub, def)));
+            }
+            if methods.len() > 1 {
+                subclasses.sort_by_key(|(sub, _)| hir::class_source_file(db, *sub).is_none());
+            }
+            let mut listed = FxHashSet::default();
+            for (sub, def) in subclasses {
                 db.unwind_if_revision_cancelled();
                 let Some(data) = class_data(db, sub) else {
                     continue;
                 };
+                let library = hir::library_identity(db, sub).filter(|_| !data.is_source);
+                if library.as_ref().is_some_and(|it| listed.contains(it)) {
+                    continue;
+                }
                 if !data.is_source && library_left == 0 {
                     break;
                 }
                 for (idx, _) in data.methods_named(&name) {
                     let candidate = Definition::Method(MethodId { class: sub, idx });
-                    if refers_to(db, &candidate, &def) {
-                        targets.extend(to_nav(
-                            db,
-                            crate::platform_at(db, position.file_id),
-                            &candidate,
-                        ));
+                    if refers_to(db, &candidate, def) {
+                        targets.extend(to_nav(db, &candidate));
                         if !data.is_source {
                             library_left = library_left.saturating_sub(1);
                         }
+                        listed.extend(library.clone());
                     }
                 }
             }
-            // 菱形匿名类里的覆写
-            for (file, member) in diamond_anonymous_overrides(db, &[*method]) {
-                targets.push(NavigationTarget {
-                    file: NavFile::Source(file.file_id(db)),
-                    full_range: member.full_range,
-                    focus_range: member.name_range,
-                    name: member.name.clone(),
-                    kind: SymbolKind::Method,
-                    container: None,
-                    detail: None,
-                    deprecated: false,
-                    key: None,
-                });
+            for (_, method) in &methods {
+                // 菱形匿名类里的覆写
+                for (file, member) in diamond_anonymous_overrides(db, &[*method]) {
+                    targets.push(NavigationTarget {
+                        file: NavFile::Source(file.file_id(db)),
+                        full_range: member.full_range,
+                        focus_range: member.name_range,
+                        name: member.name.clone(),
+                        kind: SymbolKind::Method,
+                        container: None,
+                        detail: None,
+                        deprecated: false,
+                        key: None,
+                    });
+                }
             }
             // HTTP 客户端方法的"实现"是它调用的服务端控制器方法；控制器本身就实现了
             // 这个方法（契约接口）时，继承关系已经找到它了，不重复列出
@@ -720,13 +748,13 @@ pub(crate) fn goto_implementation(
             if targets.is_empty()
                 && ide_db::definition_flags(db, &def).contains(hir::Modifiers::DEFAULT)
             {
-                targets.extend(to_nav(db, crate::platform_at(db, position.file_id), &def));
+                targets.extend(to_nav(db, &def));
             }
         }
         // Spring 注入点（字段、构造器形参 …）的"实现"是注入进来的 Bean 定义
         _ => match crate::beans::injected_beans(db, &def) {
             Some(beans) if !beans.is_empty() => targets.extend(beans),
-            _ => targets.extend(to_nav(db, crate::platform_at(db, position.file_id), &def)),
+            _ => targets.extend(to_nav(db, &def)),
         },
     }
     Some(RangeInfo {
@@ -737,7 +765,6 @@ pub(crate) fn goto_implementation(
 
 pub(crate) fn workspace_symbols(
     db: &dyn Db,
-    platform: hir::Platform,
     query: &str,
     limit: usize,
     mut library_limit: usize,
@@ -757,7 +784,7 @@ pub(crate) fn workspace_symbols(
                     hir::class_decl_file(db, *class)?;
                 }
             }
-            let nav = to_nav(db, platform, &symbol.entry.def)?;
+            let nav = to_nav(db, &symbol.entry.def)?;
             if matches!(nav.file, NavFile::Library { .. }) {
                 library_limit = library_limit.checked_sub(1)?;
             }

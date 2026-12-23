@@ -129,11 +129,34 @@ pub use crate::{
 
 pub type Cancellable<T> = Result<T, Cancelled>;
 
-/// 请求所在文件的平台；文件不在数据库里时用工作区的。
+/// 请求所在文件（源码或者配置文件）的平台；文件不在数据库里时用工作区的。
 pub(crate) fn platform_at(db: &dyn hir::Db, file_id: FileId) -> hir::Platform {
-    base_db::source_file(db, file_id).map_or_else(
+    if let Some(file) = base_db::source_file(db, file_id) {
+        return hir::Platform::of_file(db, file);
+    }
+    base_db::resource_file(db, file_id).map_or_else(
         || hir::Platform::of_workspace(db),
-        |file| hir::Platform::of_file(db, file),
+        |resource| hir::Platform::of_resource(db, &resource),
+    )
+}
+
+/// 拿到 [`DefKey`] 的那个文件的平台（见 [`hir::class_by_key`]）。
+fn key_platform(db: &dyn hir::Db, from: Option<FileId>) -> hir::Platform {
+    from.map_or_else(
+        || hir::Platform::of_workspace(db),
+        |file_id| platform_at(db, file_id),
+    )
+}
+
+/// 声明 `def` 的代码的平台：它的签名在这里解析。
+pub(crate) fn platform_of(db: &dyn hir::Db, def: &hir::Definition) -> hir::Platform {
+    let class = match def {
+        hir::Definition::Class(class) => Some(*class),
+        _ => def.container_class(),
+    };
+    class.map_or_else(
+        || hir::Platform::of_workspace(db),
+        |class| hir::Platform::of_class(db, class),
     )
 }
 
@@ -410,6 +433,12 @@ impl AnalysisHost {
                 .to(project);
         }
         if let Some(class_paths) = change.class_paths {
+            let platforms = class_paths.plan().modules();
+            if *ws.platforms(&self.db) != platforms {
+                ws.set_platforms(&mut self.db)
+                    .with_durability(salsa::Durability::HIGH)
+                    .to(platforms);
+            }
             ws.set_class_paths(&mut self.db)
                 .with_durability(salsa::Durability::HIGH)
                 .to(class_paths);
@@ -441,9 +470,18 @@ pub struct LibraryClassInfo {
     /// 最外层类的二进制名（一个源文件对应一个最外层类）
     pub outermost: String,
     /// 包含它的 jar / JDK 镜像
-    pub container: Option<PathBuf>,
+    pub container: LibraryContainer,
+}
+
+/// 类路径上的一个容器（jar / JDK 镜像），供宿主把里面的类"物化"成文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryContainer {
+    pub path: PathBuf,
     /// 附带的源码包（sources jar 或 JDK 的 `src.zip`）
     pub sources: Option<PathBuf>,
+    /// 几个根用不同的 JDK 而共用这个 jar 时，它所在平台的 JDK（第一个平台上的那份没有）：
+    /// 库源码里的 JDK 类要在各自的平台上解析，所以每个平台各有一份文件
+    pub jdk: Option<PathBuf>,
 }
 
 const MIN_PARALLEL_WARMUP_FILES: usize = 512;
@@ -550,18 +588,31 @@ impl Analysis {
         })
     }
 
+    /// 对文件 `file_id` 的语义查询该在哪个文件上做（见 [`hir::library_file_owner`]）。
+    pub fn semantic_file(&self, file_id: FileId) -> Cancellable<FileId> {
+        self.with_db(|db| {
+            Self::file(db, file_id).map_or(file_id, |file| {
+                hir::library_file_owner(db, file).file_id(db)
+            })
+        })
+    }
+
     /// 预热：解析所有工作区文件并建立符号索引。返回（文件数，符号数）。
     pub fn prime_caches(&self) -> Cancellable<(usize, usize)> {
         self.with_db(|db| {
             let files = workspace(db).files(db).workspace_files();
             warm_source_declarations(db, &files, source_warmup_workers(files.len()));
             let symbols = ide_db::symbol_index::source_symbol_index(db).len();
-            ide_db::symbol_index::source_type_index(db);
-            ide_db::symbol_index::binary_class_index(db, hir::Platform::of_workspace(db));
+            for platform in hir::Platform::all(db) {
+                ide_db::symbol_index::source_type_index(db, platform);
+                ide_db::symbol_index::binary_class_index(db, platform);
+            }
             // Spring 的元数据要扫全部 Java 源码找 `@ConfigurationProperties`：有 Spring 配置的
             // 工作区在这里先加载，第一个 `springConfigAssociations` 请求就不用再等
             if ide_db::spring::workspace_has_spring_config(db) {
-                let _ = ide_db::spring_metadata::MetadataSet::load(db);
+                for platform in hir::Platform::all(db) {
+                    let _ = ide_db::spring_metadata::MetadataSet::load(db, platform);
+                }
             }
             (files.len(), symbols)
         })
@@ -649,34 +700,32 @@ impl Analysis {
         position: FilePosition,
         config: &CompletionConfig,
     ) -> Cancellable<CompletionList> {
-        self.with_db(|db| match Self::file(db, position.file_id) {
-            Some(file) => ide_completion::completions(db, file, position.offset, config),
-            None => Self::config_file(db, position.file_id)
-                .map(|r| {
-                    ide_completion::config_file_completions(
-                        db,
-                        config_file::platform_of(db, &r),
-                        &r,
-                        position.offset,
-                        config,
-                    )
-                })
-                .unwrap_or_default(),
+        self.with_db(|db| {
+            if let Some(file) = Self::file(db, position.file_id) {
+                return ide_completion::completions(db, file, position.offset, config);
+            }
+            let Some(r) = Self::config_file(db, position.file_id) else {
+                return CompletionList::default();
+            };
+            let platform = hir::Platform::of_resource(db, &r);
+            ide_completion::config_file_completions(db, platform, &r, position.offset, config)
         })
     }
 
     /// 补全条目的延迟信息：完整签名和文档（Markdown）。
-    pub fn resolve_completion(&self, key: &DefKey) -> Cancellable<Option<HoverResult>> {
+    /// `from` 是请求补全的文件。
+    pub fn resolve_completion(
+        &self,
+        key: &DefKey,
+        from: Option<FileId>,
+    ) -> Cancellable<Option<HoverResult>> {
         self.with_db(|db| {
+            let from = key_platform(db, from);
             if let DefKey::ConfigKey { key } = key {
-                return config_file::resolve_key(db, key);
+                return config_file::resolve_key(db, from, key);
             }
-            let def = ide_completion::resolve_definition(db, hir::Platform::of_workspace(db), key)?;
-            Some(hover::hover_for_definition(
-                db,
-                hir::Platform::of_workspace(db),
-                &def,
-            ))
+            let def = ide_completion::resolve_definition(db, from, key)?;
+            Some(hover::hover_for_definition(db, &def))
         })
     }
 
@@ -697,12 +746,7 @@ impl Analysis {
         position: FilePosition,
     ) -> Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
-            Some(r) => config_file::goto_definition(
-                db,
-                config_file::platform_of(db, &r),
-                &r,
-                position.offset,
-            ),
+            Some(r) => config_file::goto_definition(db, &r, position.offset),
             None => navigation::goto_definition(db, position),
         })
     }
@@ -788,15 +832,7 @@ impl Analysis {
         limit: usize,
         library_limit: usize,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| {
-            navigation::workspace_symbols(
-                db,
-                hir::Platform::of_workspace(db),
-                query,
-                limit,
-                library_limit,
-            )
-        })
+        self.with_db(|db| navigation::workspace_symbols(db, query, limit, library_limit))
     }
 
     pub fn file_structure(&self, file_id: FileId) -> Cancellable<Vec<StructureNode>> {
@@ -869,12 +905,12 @@ impl Analysis {
         self.with_db(|db| hierarchy::prepare_call_hierarchy(db, position))
     }
 
-    pub fn incoming_calls(&self, key: &DefKey) -> Cancellable<Vec<CallItem>> {
-        self.with_db(|db| hierarchy::incoming_calls(db, hir::Platform::of_workspace(db), key))
+    pub fn incoming_calls(&self, key: &DefKey, from: Option<FileId>) -> Cancellable<Vec<CallItem>> {
+        self.with_db(|db| hierarchy::incoming_calls(db, key_platform(db, from), key))
     }
 
-    pub fn outgoing_calls(&self, key: &DefKey) -> Cancellable<Vec<CallItem>> {
-        self.with_db(|db| hierarchy::outgoing_calls(db, hir::Platform::of_workspace(db), key))
+    pub fn outgoing_calls(&self, key: &DefKey, from: Option<FileId>) -> Cancellable<Vec<CallItem>> {
+        self.with_db(|db| hierarchy::outgoing_calls(db, key_platform(db, from), key))
     }
 
     pub fn prepare_type_hierarchy(
@@ -884,12 +920,20 @@ impl Analysis {
         self.with_db(|db| hierarchy::prepare_type_hierarchy(db, position))
     }
 
-    pub fn supertypes(&self, key: &DefKey) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| hierarchy::supertypes(db, hir::Platform::of_workspace(db), key))
+    pub fn supertypes(
+        &self,
+        key: &DefKey,
+        from: Option<FileId>,
+    ) -> Cancellable<Vec<NavigationTarget>> {
+        self.with_db(|db| hierarchy::supertypes(db, key_platform(db, from), key))
     }
 
-    pub fn subtypes(&self, key: &DefKey) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| hierarchy::subtypes(db, hir::Platform::of_workspace(db), key))
+    pub fn subtypes(
+        &self,
+        key: &DefKey,
+        from: Option<FileId>,
+    ) -> Cancellable<Vec<NavigationTarget>> {
+        self.with_db(|db| hierarchy::subtypes(db, key_platform(db, from), key))
     }
 
     /// Pull Members Up 对话框：类、可以上移的成员和父类型。
@@ -1290,21 +1334,19 @@ impl Analysis {
         self.with_db(|db| library::library_class_info(db, binary_name, container))
     }
 
-    /// 类路径上的模块 `name` 在哪个 jar / JDK 镜像里，以及它配的源码包。
-    pub fn library_module(&self, name: &str) -> Cancellable<Option<(PathBuf, Option<PathBuf>)>> {
-        self.with_db(|db| {
-            let container = hir::module_graph(db, hir::Platform::of_workspace(db))
-                .get(name)?
-                .container
-                .clone()?;
-            let sources = workspace(db).project(db).sources_of(&container);
-            Some((container, sources))
-        })
-    }
-
     /// 磁盘路径对应的类路径容器下标（`archive` 参数选中的 jar）。
     pub fn container_index(&self, path: &std::path::Path) -> Cancellable<Option<u32>> {
         self.with_db(|db| workspace(db).class_paths(db).container_index(path))
+    }
+
+    /// 类路径上的第 `container` 个容器。
+    pub fn library_container(&self, container: u32) -> Cancellable<Option<LibraryContainer>> {
+        self.with_db(|db| library::library_container(db, container))
+    }
+
+    /// 文件的平台在 [`base_db::ClassPaths`] 里的编号。
+    pub fn platform_index(&self, file_id: FileId) -> Cancellable<u32> {
+        self.with_db(|db| platform_at(db, file_id).index())
     }
 
     /// 类路径容器（jar / JDK 镜像）配的源码包：库自己的 sources jar，JDK 则是 `src.zip`。
@@ -1312,7 +1354,10 @@ impl Analysis {
         &self,
         container: &std::path::Path,
     ) -> Cancellable<Option<PathBuf>> {
-        self.with_db(|db| workspace(db).project(db).sources_of(container))
+        self.with_db(|db| {
+            let ws = workspace(db);
+            ws.class_paths(db).sources_of(ws.project(db), container)
+        })
     }
 
     /// 没有源码时，按 class 文件的签名生成一份只读的 Java 桩代码。
@@ -1323,15 +1368,7 @@ impl Analysis {
         container: Option<u32>,
         decompile: bool,
     ) -> Cancellable<Option<String>> {
-        self.with_db(|db| {
-            library::class_stub(
-                db,
-                hir::Platform::of_workspace(db),
-                binary_name,
-                container,
-                decompile,
-            )
-        })
+        self.with_db(|db| library::class_stub(db, binary_name, container, decompile))
     }
 
     /// 不在类路径上的 class 文件的桩代码（同 [`Analysis::class_stub`]）：`container` 接在类路径
@@ -1342,8 +1379,21 @@ impl Analysis {
         binary_name: &str,
         decompile: bool,
     ) -> Cancellable<Option<String>> {
-        // 只放进平台 0 的类路径：单独的数据库里只有一个平台
-        let class_path = self.with_db(|db| workspace(db).class_paths(db).view(0).clone())?;
+        // 单独的数据库里只有一个平台：编译出这个文件的模块的
+        let class_path = self.with_db(|db| {
+            let ws = workspace(db);
+            let class_paths = ws.class_paths(db);
+            let module = ws.project(db).modules.iter().position(|module| {
+                let mut outputs = module.output_dirs.iter();
+                outputs.any(|output| container.path().starts_with(&output.path))
+            });
+            let platform = module.map_or(0, |module| {
+                class_paths
+                    .plan()
+                    .module_platform(base_db::ModuleId(module as u32))
+            });
+            class_paths.view(platform).clone()
+        })?;
         let index = class_path.container_count() as u32;
         let mut host = AnalysisHost::new();
         host.apply_change(Change {

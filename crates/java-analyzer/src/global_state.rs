@@ -96,9 +96,14 @@ pub type Signatures = FxHashMap<FileId, ide::SignatureTracker>;
 impl Snapshot {
     pub fn file_id(&self, url: &Url) -> anyhow::Result<FileId> {
         let path = proto::url_to_path(url)?;
-        let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
-        vfs.file_id(&path)
-            .with_context(|| base_db::tr!("未知的文件: {}", "Unknown file: {}", path.display()))
+        let file_id = {
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            vfs.file_id(&path).with_context(|| {
+                base_db::tr!("未知的文件: {}", "Unknown file: {}", path.display())
+            })?
+        };
+        // Not an unknown file when cancelled: the caller's next query reports the cancellation
+        Ok(self.analysis.semantic_file(file_id).unwrap_or(file_id))
     }
 
     pub fn url(&self, file_id: FileId) -> Option<Url> {
@@ -912,8 +917,10 @@ impl GlobalState {
             // 再用指纹判断类的内容是否真的变了；没变就不重建类路径、不刷新诊断。
             // 目录容器要读并解析每个 class 文件，放到后台做，主循环才能继续处理编辑和取消。
             let tx = self.task_tx.clone();
+            // 加库不改变模块，各模块用的 JDK 也就不变
+            let plan = self.class_path.plan().clone();
             self.pool.spawn(Tier::Background, move || {
-                let class_path = Arc::new(project_model::build_class_paths(&graph));
+                let class_path = Arc::new(project_model::build_class_paths(&graph, &plan));
                 let managed = library_snapshot::managed_library_ids(&graph, &snapshot);
                 let fingerprint = class_path.fingerprint_of(&managed);
                 let _ = tx.send(Task::LibrariesBuilt {
@@ -1206,7 +1213,10 @@ impl GlobalState {
         if self.loading {
             return;
         }
-        let class_path = Arc::new(project_model::build_class_paths(&self.project));
+        let class_path = Arc::new(project_model::build_class_paths(
+            &self.project,
+            self.class_path.plan(),
+        ));
         self.class_path = class_path.clone();
         // 物化过的库源码桩来自旧的类，重新打开时再生成
         self.libraries.clear();
@@ -1296,9 +1306,11 @@ impl GlobalState {
                 .filter(|(_, path)| self.libraries.is_library_path(path))
                 .filter(|(_, path)| {
                     // 容器还在类路径里（工程自己的依赖、快照里的其它库）就保留
-                    self.libraries
-                        .container_of(path)
-                        .is_some_and(|jar| self.class_path.container_index(&jar).is_none())
+                    self.libraries.container_of(path).is_some_and(|(jar, jdk)| {
+                        self.class_path
+                            .container_of_jdk(&self.project, &jar, jdk.as_deref())
+                            .is_none()
+                    })
                 })
                 .map(|(id, _)| id)
                 .collect()
@@ -1337,19 +1349,27 @@ impl GlobalState {
 
     fn file_kind(&self, path: &Path) -> FileKind {
         if self.libraries.is_library_path(path) {
+            let class_paths = &self.class_path;
             let container = match self.libraries.container_of(path) {
-                Some(jar) => self.class_path.container_index(&jar),
+                Some((jar, jdk)) => {
+                    class_paths.container_of_jdk(&self.project, &jar, jdk.as_deref())
+                }
                 // 重启后本次运行还没物化过这个文件（编辑器恢复的标签页），用磁盘上记下的来源。
                 // 多个 jar 共用一个源码包时目录里只记着最后一个，所以还要确认那个 jar 里有这个类。
                 None => self
                     .libraries
-                    .recorded_class(path, |jar| self.project.sources_of(jar))
-                    .and_then(|(jar, class)| {
-                        let idx = self.class_path.container_index(&jar)?;
-                        self.class_path
-                            .containers_of_all(&class)
-                            .any(|c| c == idx)
-                            .then_some(idx)
+                    .recorded_class(path, |jar| class_paths.sources_of(&self.project, jar))
+                    .and_then(|((jar, jdk), class)| {
+                        let idx =
+                            class_paths.container_of_jdk(&self.project, &jar, jdk.as_deref())?;
+                        let (platform, _) = class_paths.locate(idx)?;
+                        // 模块描述符不在类索引里；没有容器的文件用工作区的 JDK，别的平台上的要指明
+                        let is_module = platform > 0 && class.ends_with("module-info");
+                        (is_module
+                            || class_paths
+                                .containers_of(platform, &class)
+                                .any(|c| c == idx))
+                        .then_some(idx)
                     }),
             };
             return FileKind::Library { container };
@@ -1546,7 +1566,8 @@ impl GlobalState {
             .name("ja-project-load".to_owned())
             .spawn(move || {
                 let project = project_model::load_projects(&roots, &options);
-                let class_path = project_model::build_class_paths(&project.graph);
+                let class_path =
+                    project_model::build_class_paths(&project.graph, &project.platforms);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
                     .with_fallback(fallback_encoding);
                 let files = vfs::load_java_files(&project.graph.all_source_roots(), &encodings);
@@ -1712,7 +1733,13 @@ impl GlobalState {
             });
         }
         self.libraries.clear();
-        let replaced = self.libraries.replace_stubs(jar, &sources);
+        let replaced = self.libraries.replace_stubs(
+            jar,
+            &sources,
+            self.class_path
+                .jdks(&self.project)
+                .map(|jdk| jdk.home.as_path()),
+        );
         tracing::info!(
             "{} 用上了源码包，替换了 {} 个桩文件",
             jar.display(),
@@ -1759,7 +1786,10 @@ impl GlobalState {
             self.class_path = Arc::new(class_path);
             self.managed_fingerprint = None;
         } else {
-            self.class_path = Arc::new(project_model::build_class_paths(&self.project));
+            self.class_path = Arc::new(project_model::build_class_paths(
+                &self.project,
+                class_path.plan(),
+            ));
             let managed =
                 library_snapshot::managed_library_ids(&self.project, &self.library_snapshot);
             self.managed_fingerprint = Some(self.class_path.fingerprint_of(&managed));

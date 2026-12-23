@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use syntax::ast::{self, AstNode};
 
-use crate::{class_data, ClassId, MethodData, MethodId, Name, TypeRef};
+use crate::{class_data, ClassId, MethodData, MethodId, Name, Platform, TypeRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LibraryMethodSource {
@@ -144,24 +144,13 @@ fn outermost_name(binary_name: &str) -> &str {
 fn library_source_file(
     db: &dyn Db,
     ws: Workspace,
-    container: Option<u32>,
+    container: u32,
     outermost: SmolStr,
 ) -> Option<Arc<SourceFile>> {
     let class_paths = ws.class_paths(db);
     let project = ws.project(db);
-    let container = container
-        .and_then(|idx| class_paths.container_path_at(idx))
-        .or_else(|| class_paths.container_path(&outermost))?;
-    let archive = match project.library_by_jar(container) {
-        Some(library) => library.sources.clone()?,
-        None => {
-            let jdk = project.jdk.as_ref()?;
-            if !container.starts_with(&jdk.home) {
-                return None;
-            }
-            jdk.src_zip.clone()?
-        }
-    };
+    let container = class_paths.container_path_at(container)?;
+    let archive = class_paths.sources_of(project, container)?;
     let text = classfile::read_source(&archive, &format!("{outermost}.java"))?;
     let unit = ast::CompilationUnit::parse(&text).tree();
     let simple = outermost.rsplit('/').next().unwrap_or(&outermost);
@@ -188,11 +177,15 @@ pub fn library_class_source(db: &dyn Db, class: ClassId) -> Option<Arc<LibraryCl
     if data.is_source {
         return None;
     }
-    let container = match crate::index::class_origin(db, class) {
-        Some(crate::index::ClassOrigin::Binary { container }) => Some(container),
-        _ => None,
-    };
     let outermost = SmolStr::new(outermost_name(&data.binary_name));
+    let container = match crate::index::class_origin(db, class) {
+        Some(crate::index::ClassOrigin::Binary { container }) => container,
+        // 只出现在打开的库源码文件里的类：外层类在类路径上的哪个容器里
+        _ => workspace(db)
+            .class_paths(db)
+            .containers_of(Platform::of_class(db, class).index(), &outermost)
+            .next()?,
+    };
     library_source_file(db, workspace(db), container, outermost)?
         .get(&data.binary_name)
         .cloned()
