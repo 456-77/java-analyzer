@@ -12,7 +12,7 @@ use std::{
         Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender};
@@ -3846,4 +3846,731 @@ fn suspend_policy_thread_stops_only_the_hit_thread() {
     client.wait_output("done ");
     client.wait_event("terminated");
     client.finish();
+}
+
+const FRAGMENT_JAVA: &str = r#"package demo;
+
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public class Main {
+    static int calls = 0;
+    static int field = 7;
+    static Object[] slot = { new int[] {42}, new int[] {43} };
+    static int[] row = {1, 2, 3};
+    int own = 1;
+
+    static int twice(int n) { return n * 2; }
+    static int touch() { return ++calls; }
+    static boolean yes() { calls++; return true; }
+    static void nothing() { }
+    static int boom() { throw new IllegalStateException("bad fragment"); }
+    static int stubborn(long millis) {
+        long end = System.nanoTime() + millis * 1_000_000L;
+        while (true) {
+            try {
+                while (System.nanoTime() < end) { }
+                return 37;
+            } catch (RuntimeException e) { }
+        }
+    }
+    static int spin() { int i = 0; while (true) { i++; } }
+    static int first(Object array) { return ((int[]) array)[0]; }
+
+    static void dropAndCollect() throws Exception {
+        slot[0] = null;
+        collect();
+    }
+
+    static int[] dropLast() throws Exception {
+        slot[1] = null;
+        collect();
+        return new int[] {0};
+    }
+
+    static void dropRow() throws Exception {
+        row = null;
+        collect();
+    }
+
+    static void collect() throws Exception {
+        WeakReference<Object> probe = new WeakReference<>(new Object());
+        while (probe.get() != null) {
+            System.gc();
+            Thread.sleep(10);
+        }
+        System.gc();
+    }
+
+    public static void main(String[] args) {
+        int count = 3;
+        int[] nums = {1, 2, 3};
+        List<Integer> list = new ArrayList<>(Arrays.asList(4, 5, 6));
+        String text = "frame";
+        Main self = new Main();
+        System.out.println(count + nums.length); // breakpoint
+        System.out.println("next line");
+        System.out.println("last line");
+    }
+}
+
+class Unused {
+    static { Main.calls++; }
+}
+
+class Late {
+    static int value = Main.twice(3) + 1;
+}
+
+class Later extends Late {
+    static int value = Main.twice(3) + 1;
+}
+"#;
+
+fn line_of(source: &str, text: &str) -> usize {
+    1 + source.lines().position(|l| l.contains(text)).unwrap()
+}
+
+/// 启动 `FRAGMENT_JAVA`，停在断点那一行：`(客户端, 目录, 线程, 栈帧)`。
+fn stopped_for_fragments(jdk: &Path, name: &str) -> (Client, PathBuf, i64, i64) {
+    stopped_with(jdk, name, "all")
+}
+
+/// `suspend` 是断点的 `suspendPolicy`。
+fn stopped_with(jdk: &Path, name: &str, suspend: &str) -> (Client, PathBuf, i64, i64) {
+    let dir = temp_dir(name);
+    let source = dir.join("src/demo/Main.java");
+    write(&source, FRAGMENT_JAVA);
+    let out = dir.join("out");
+    javac(jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Main",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(jdk),
+            "vmArgs": "-Xmx64m",
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": line_of(FRAGMENT_JAVA, "// breakpoint"), "suspendPolicy": suspend},
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    (client, dir, thread, frame)
+}
+
+fn finish_fragments(mut client: Client, dir: &Path, thread: i64) {
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("last line"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn evaluate_fragments() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments");
+    for (fragment, expected) in [
+        ("int a = 1;\nif (a > 0) {\n    a++;\n}\na", "2"),
+        ("int a = 1; a + 1", "2"),
+        ("int a = 1; twice(a)", "2"),
+        ("int s = 0; for (int n : nums) { s += n; } s", "6"),
+        ("int i = 0; while (i < 3) { i++; } i", "3"),
+        ("int a = 1; return a;", "1"),
+        ("{}", "void"),
+        ("{{}}", "void"),
+        ("int s = 0; for (var v : list) { v++; s += v; } s", "18"),
+        ("Object[] o = new String[] {\"a\"}; o.length", "1"),
+        ("var a = (Object) \"s\"; a = 1; a", "1"),
+        ("String s = null; s += 1; s", "\"null1\""),
+        // 字符串拼接：左边先转换
+        (
+            "Object v = new StringBuilder(\"x\"); \
+             v += ((StringBuilder) v).append(\"a\").toString(); v",
+            "\"xxa\"",
+        ),
+        // 声明不初始化类，用到时才初始化
+        (
+            "Unused[] a = {}; a = new Unused[1]; Object o = (Unused) null; \
+             boolean b = o instanceof Unused; var c = Unused.class; calls",
+            "0",
+        ),
+        ("Late l = null; Late.value", "7"),
+        ("Later l = null; 1", "1"),
+        // 片段加载的类，之后的单个表达式也读得到初始化之后的值
+        ("Later.value", "7"),
+        ("Unused u = null; calls", "0"),
+        ("Unused u = null; u = new Unused(); calls", "1"),
+        ("if (count > 0) { twice(count); }", "6"),
+        (
+            "StringBuilder sb = new StringBuilder(); sb.append(count); sb.toString()",
+            "\"3\"",
+        ),
+        // 结果：最后一条语句的值，没有值时和 void 方法一样
+        ("int a = 1; a;", "1"),
+        ("int a = 1; a // comment", "1"),
+        ("twice(1); { twice(2); }", "4"),
+        ("if (count < 0) { twice(count); } else twice(5);", "10"),
+        ("int a = 1;", "void"),
+        ("if (count < 0) { twice(count); }", "void"),
+        ("return;", "void"),
+        ("nothing();", "void"),
+        ("for (int n : nums) { if (n == 2) return n * 10; } 0", "20"),
+        // 作用域：遮蔽栈帧里的变量，离开块之后又看得到
+        ("{ int count = 40; count++; } count", "3"),
+        ("int count = 40; count += 2; count", "42"),
+        ("int s = 0; for (int i = 0; i < 2; i++) { int t = i; s += t; } for (int i = 5; i < 6; i++) s += i; s", "6"),
+        // 循环
+        ("int s = 0; for (int i = 0, j = 10; i < j; i++, j--) s += j - i; s", "30"),
+        ("int s = 0; for (int i = 0; ; i++) { if (i % 2 == 0) continue; if (i > 6) break; s += i; } s", "9"),
+        ("int i = 9; do { i++; } while (i < 5); i", "10"),
+        ("int i = 0; do { if (++i == 2) continue; if (i == 4) break; } while (i < 9); i", "4"),
+        ("int s = 0; for (int n : list) s += n; s", "15"),
+        ("long s = 0; for (final long n : nums) { s += n; } s", "6"),
+        ("int c = 0; for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { if (j == 1) break; c++; } } c", "3"),
+        // 赋值的转换
+        ("byte b = 5; b += 300; b", "49"),
+        ("byte b = 127; b++; b", "-128"),
+        ("char c = 'a'; c++; c", "'b'"),
+        ("char c = 65; c", "'A'"),
+        ("final int k = 5; byte b = k; b", "5"),
+        ("short s = (short) 70000; s", "4464"),
+        ("int i = 7; i /= 2; i", "3"),
+        ("int i = 3; i *= 1.5; i", "4"),
+        ("int i = 1; i <<= 33L; i", "2"),
+        ("int i = -8; i >>>= 28; i", "15"),
+        ("long l = Integer.MAX_VALUE; l += 1; l", "2147483648"),
+        ("double d = 1; d / 2", "0.5"),
+        ("float f = 1; f += 0.5; f", "1.5"),
+        ("boolean b = true; b &= false; b", "false"),
+        ("Integer i = 5; i++; i += 2; i", "8"),
+        ("long l = list.get(0); l", "4"),
+        ("String s = null; s += 1; s += 'x'; s", "\"null1x\""),
+        ("Object o = 5; o instanceof Integer", "true"),
+        ("Byte b = 5; b", "5"),
+        ("byte[] b = {1, 2}; b[1]", "2"),
+        ("int a[] = {4, 5}, n = 1; a[n]", "5"),
+        ("int[][] m = {{1}, {2, 3}}; m[1][1]", "3"),
+        ("var v = list.get(1); v + 1", "6"),
+        (
+            "java.util.Map<String, Integer> m = new java.util.HashMap<>(); m.put(\"k\", 5); int s = 0; \
+             for (java.util.Map.Entry<String, Integer> e : m.entrySet()) { s += e.getValue() + e.getKey().length(); } s",
+            "6",
+        ),
+        // 求值顺序和表达式的值
+        ("int i = 5; i++ + ++i", "12"),
+        ("int i = 5; i += i++; i", "10"),
+        ("int a, b; a = b = 4; a + b", "8"),
+        ("int i = 0; (i)++; i", "1"),
+        ("int i = 0; boolean b = i > 0 && i++ > 0 || true; i", "0"),
+        ("final int a; a = 3; a", "3"),
+        // 自己的初始化表达式里可以给自己赋值
+        ("int a = (a = 2) * 3; a", "6"),
+    ] {
+        assert_eq!(client.evaluate(frame, fragment), expected, "{fragment}");
+    }
+
+    // 栈帧里的变量、字段、数组都没有变
+    assert_eq!(client.evaluate(frame, "count"), "3");
+    assert_eq!(client.evaluate(frame, "nums[0]"), "1");
+    // 片段的变量只在这一次求值里有效
+    assert!(evaluate_error(&mut client, frame, "sb").contains("Cannot find name `sb`"));
+    let field = client.request(
+        "evaluate",
+        json!({"expression": "int[] r = {1, 2}; r", "frameId": frame, "context": "repl"}),
+    );
+    let elements = client.variables(field["variablesReference"].as_i64().unwrap());
+    assert_eq!(value_of(&elements, "[1]").1, "2");
+    finish_fragments(client, &dir, thread);
+}
+
+/// 不支持的语法、给别的变量赋值：什么都不执行就拒绝，错误里指名是什么。
+#[test]
+fn unsupported_fragments_are_rejected_before_running() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments_rejected");
+    for (rest, expected) in [
+        ("count = 1;", "Assignment to `count`"),
+        ("count++;", "Assignment to `count`"),
+        ("--count;", "Assignment to `count`"),
+        ("count += 1;", "Assignment to `count`"),
+        ("field = 1;", "Assignment to `field`"),
+        ("Main.field = 1;", "Assignment to `Main.field`"),
+        ("self.own++;", "Assignment to `self.own`"),
+        ("nums[0] = 9;", "Assignment to `nums[0]`"),
+        ("int[] a = {1}; a[0] = 9;", "Assignment to `a[0]`"),
+        ("{ int a = 1; } a = 2;", "Assignment to `a`"),
+        ("twice(count = 4);", "Assignment to `count`"),
+        (
+            "if (count > 9) { while (yes()) { count = 1; } }",
+            "Assignment to `count`",
+        ),
+        ("final int k = 1; k++;", "final variable `k`"),
+        ("for (final int n : nums) n++;", "final variable `n`"),
+        ("Runnable r = () -> touch();", "lambdas"),
+        ("list.forEach(x -> touch());", "lambdas"),
+        ("Runnable r = Main::touch;", "method references"),
+        ("Object o = new Object() { };", "anonymous classes"),
+        ("switch (count) { case 3: touch(); }", "`switch`"),
+        ("int x = switch (count) { default -> 1; };", "`switch`"),
+        ("try { touch(); } finally { }", "`try`"),
+        ("synchronized (list) { touch(); }", "`synchronized`"),
+        ("throw new RuntimeException();", "`throw`"),
+        ("assert yes();", "`assert`"),
+        ("outer: while (true) { break outer; }", "labels"),
+        ("while (true) { break outer; }", "labels"),
+        ("class Local { }", "local type declarations"),
+        ("record Pair(int a) { }", "local type declarations"),
+        ("@interface Note { }", "local type declarations"),
+        ("{ @interface Note { } }", "local type declarations"),
+        ("int _ = 1;", "unnamed variables"),
+        ("count + 1; count", "`count + 1` is not a statement"),
+        ("while (yes()) count + 1;", "`count + 1` is not a statement"),
+        ("for (count; yes(); ) { }", "`count` is not a statement"),
+        ("if (list instanceof List l) touch();", "pattern variables"),
+        ("self.new Inner();", "outer.new Inner()"),
+        (
+            "int[][] m = new int[2][];",
+            "array dimensions without a length",
+        ),
+        ("var a = 1, b = 2;", "`var`"),
+        ("var count = count + 1;", "`var`"),
+        ("break;", "`break` outside of a loop"),
+        ("if (yes()) continue;", "`continue` outside of a loop"),
+        ("if (yes()) int a = 1;", "declaration is not allowed here"),
+        ("int a = 1; { int a = 2; }", "`a` is already declared"),
+        (
+            "for (int i = 0; i < 1; i++) { int i = 2; }",
+            "`i` is already declared",
+        ),
+        ("var v;", "`var`"),
+        ("int a = 99999999999;", "99999999999"),
+        ("int a = ;", "Syntax error in the code fragment"),
+        ("int a = 1", "Expected `;`"),
+        ("} void other() { touch();", "Unexpected `}`"),
+    ] {
+        let fragment = format!("touch(); {rest}");
+        let error = evaluate_error(&mut client, frame, &fragment);
+        assert!(error.contains(expected), "{fragment}: {error}");
+        assert_eq!(client.evaluate(frame, "calls"), "0", "{fragment}");
+    }
+    assert_eq!(client.evaluate(frame, "touch(); calls"), "1");
+    finish_fragments(client, &dir, thread);
+}
+
+/// 执行到一半出错就停下：后面的语句不执行，之前调用的方法不撤销，会话照常。
+#[test]
+fn failing_fragments_stop_and_report() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments_failing");
+    for (rest, expected) in [
+        ("boom(); touch();", "IllegalStateException: bad fragment"),
+        ("for (int n : nums) { boom(); } touch();", "bad fragment"),
+        ("int a = 1 / 0; touch();", "ArithmeticException"),
+        (
+            "int count; count++; touch();",
+            "`count` might not have been initialized",
+        ),
+        (
+            "int count = count + 1; touch();",
+            "`count` might not have been initialized",
+        ),
+        (
+            "final int a; a = 1; a = touch();",
+            "`a` might already have been assigned",
+        ),
+        ("Integer i = null; i += touch();", "NullPointerException"),
+        ("Boolean b = null; b &= yes();", "NullPointerException"),
+        (
+            "int i = 1; Integer n = null; i += n; touch();",
+            "NullPointerException",
+        ),
+        ("Integer i = null; i++; touch();", "NullPointerException"),
+        ("Boolean b = null; if (b) touch();", "NullPointerException"),
+        (
+            "byte b = count; touch();",
+            "int cannot be converted to byte",
+        ),
+        ("byte b = 128; touch();", "int cannot be converted to byte"),
+        ("int i = 1.0; touch();", "double cannot be converted to int"),
+        (
+            "float f = 1.0; touch();",
+            "double cannot be converted to float",
+        ),
+        ("int i = 1L; touch();", "long cannot be converted to int"),
+        (
+            "Long l = 1; touch();",
+            "int cannot be converted to java.lang.Long",
+        ),
+        (
+            "Byte b = 1; b += 1; touch();",
+            "int cannot be converted to java.lang.Byte",
+        ),
+        ("int i = null; touch();", "NullPointerException"),
+        ("int i = nothing(); touch();", "void method"),
+        (
+            "String s = list; touch();",
+            "java.util.ArrayList cannot be converted to java.lang.String",
+        ),
+        (
+            "int i = \"1\"; touch();",
+            "java.lang.String cannot be converted to int",
+        ),
+        (
+            "int[] a = {1.5}; touch();",
+            "double cannot be converted to int",
+        ),
+        ("boolean b = true; b++; touch();", "`++`"),
+        ("if (count) { } touch();", "not a boolean"),
+        (
+            "for (int n : count) { } touch();",
+            "neither an array nor an Iterable",
+        ),
+        (
+            "int[] a = null; for (int n : a) { } touch();",
+            "NullPointerException",
+        ),
+    ] {
+        let before: i32 = client.evaluate(frame, "calls").parse().unwrap();
+        let fragment = format!("touch(); {rest}");
+        let error = evaluate_error(&mut client, frame, &fragment);
+        assert!(error.contains(expected), "{fragment}: {error}");
+        let after: i32 = client.evaluate(frame, "calls").parse().unwrap();
+        assert_eq!(after, before + 1, "{fragment}");
+    }
+    finish_fragments(client, &dir, thread);
+}
+
+/// 片段用完的对象可以回收，断点挂起全部线程时也一样；结果和之前的结果还能展开。
+#[test]
+fn fragments_release_their_objects() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments_memory");
+    let result = |client: &mut Client, fragment: &str| {
+        client.request(
+            "evaluate",
+            json!({"expression": fragment, "frameId": frame}),
+        )["variablesReference"]
+            .clone()
+    };
+    let before = result(&mut client, "new int[] {7}");
+    for (fragment, expected) in [
+        (
+            "byte[] b = null; for (int i = 0; i < 12; i++) { b = new byte[8 << 20]; } b.length",
+            "8388608",
+        ),
+        (
+            "int n = 0; for (; n < 96; n += new byte[8 << 20].length >> 20) ; n",
+            "96",
+        ),
+    ] {
+        assert_eq!(client.evaluate(frame, fragment), expected, "{fragment}");
+    }
+    for _ in 0..15 {
+        let fragment = "byte[] b = new byte[8 << 20]; return 1;";
+        assert_eq!(client.evaluate(frame, fragment), "1");
+        let error = evaluate_error(&mut client, frame, "byte[] b = new byte[8 << 20]; 1 / 0");
+        assert!(error.contains("ArithmeticException"), "{error}");
+    }
+    let after = result(&mut client, "int[] a = {8}; a");
+    for (reference, expected) in [(before, "7"), (after, "8")] {
+        let variables = client.request("variables", json!({"variablesReference": reference}));
+        assert_eq!(variables["variables"][0]["value"], json!(expected));
+    }
+    finish_fragments(client, &dir, thread);
+}
+
+/// 只由片段的变量引用着的对象，在之后的方法调用里不会被回收。断点只挂起一个线程：
+/// 挂起全部线程时，JDK 16 起的 JDWP 自己就不回收调试器见过的对象。
+#[test]
+fn fragment_locals_survive_garbage_collection() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_with(&jdk, "fragments_gc", "thread");
+    // 不再用到的对象可以回收，循环不会占满内存
+    assert_eq!(
+        client.evaluate(
+            frame,
+            "Object a = new int[1]; WeakReference w = new WeakReference(a); a = null; collect(); \
+             w.get() == null"
+        ),
+        "true"
+    );
+    // 正在遍历的数组也一样
+    assert_eq!(
+        client.evaluate(
+            frame,
+            "int s = 0; for (int n : row) { dropRow(); s += n; } s"
+        ),
+        "6"
+    );
+    assert_eq!(
+        client.evaluate(
+            frame,
+            "Object kept = slot[0]; dropAndCollect(); first(kept)"
+        ),
+        "42"
+    );
+    assert_eq!(client.evaluate(frame, "slot[0] == null"), "true");
+    // 还没放进数组的元素也一样
+    assert_eq!(
+        client.evaluate(frame, "Object[] a = {slot[1], dropLast()}; first(a[0])"),
+        "43"
+    );
+    assert_eq!(
+        client.evaluate(
+            frame,
+            "String s = \"a\" + count; int[] a = {7}; StringBuilder sb = new StringBuilder(s); \
+             dropAndCollect(); sb.append(s).append(first(a)); sb.toString()"
+        ),
+        "\"a3a37\""
+    );
+    finish_fragments(client, &dir, thread);
+}
+
+/// 整个片段共用一个时限；超时之后会话照常求值、单步、继续运行。
+#[test]
+fn fragments_have_one_time_limit() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments_time");
+    for fragment in [
+        // 本地方法打断不了，会自己返回：中止用的异常不能留到程序继续运行时才抛出。
+        // 放在最先：求值途中发生过别的事件，JDWP 就不再推迟异常；而且打断会留下中断状态，
+        // 之后的 `sleep` 会马上抛出异常，所以后面都用不受中断影响的 `stubborn`
+        "while (true) { Thread.sleep(700); }",
+        // 时限过了才返回，不能当作成功
+        "return stubborn(5500);",
+        // 最后一条语句里的时间也算
+        "int a = 1, b = stubborn(4900), c = stubborn(200);",
+        "while (true) {}",
+        "for (;;) ;",
+        "do { } while (true);",
+        "int i = 0; while (true) { i++; }",
+        // 每次调用都没有超时，加起来超时
+        "for (int i = 0; i < 100; i++) { stubborn(400); }",
+    ] {
+        let start = Instant::now();
+        let error = evaluate_error(&mut client, frame, fragment);
+        assert!(
+            error.contains("The code fragment timed out"),
+            "{fragment}: {error}"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_secs(4)..Duration::from_secs(9)).contains(&elapsed),
+            "{fragment}: {elapsed:?}"
+        );
+        assert_eq!(client.evaluate(frame, "twice(count)"), "6", "{fragment}");
+    }
+
+    client.request("next", json!({"threadId": thread}));
+    assert_eq!(client.wait_stopped("step"), thread);
+    let (frame, _, line, _) = client.top_frame(thread);
+    assert_eq!(line as usize, line_of(FRAGMENT_JAVA, "next line"));
+    assert_eq!(client.evaluate(frame, "int a = 1; twice(a)"), "2");
+
+    // 时限到的时候正在调用方法：打断它
+    let start = Instant::now();
+    let error = evaluate_error(&mut client, frame, "stubborn(4500); spin(); touch();");
+    assert!(error.contains("The code fragment timed out"), "{error}");
+    // 从片段开始算的 5 秒，不是从 `spin()` 开始
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(9), "{elapsed:?}");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "calls"), "0");
+    client.request("next", json!({"threadId": thread}));
+    assert_eq!(client.wait_stopped("step"), thread);
+    finish_fragments(client, &dir, thread);
+}
+
+/// 等没能打断的调用返回：在那之前线程还在运行，不能求值。
+fn wait_until_evaluated(client: &mut Client, frame: i64, expression: &str, expected: &str) {
+    let start = Instant::now();
+    loop {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "repl"}),
+        );
+        if response["success"] == json!(true) {
+            assert_eq!(response["body"]["result"], json!(expected));
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{response}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// 没能打断的调用后来返回了：又能求值和单步，中止用的异常也不会抛进程序。
+#[test]
+fn session_recovers_when_an_unabortable_call_returns() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments_stuck");
+    let error = evaluate_error(&mut client, frame, "int a = 1; stubborn(12000);");
+    assert!(error.contains("could not be aborted"), "{error}");
+    wait_until_evaluated(&mut client, frame, "int a = 1; twice(a)", "2");
+    client.request("next", json!({"threadId": thread}));
+    assert_eq!(client.wait_stopped("step"), thread);
+    finish_fragments(client, &dir, thread);
+}
+
+/// 两个线程上的调用都没能打断：各自返回之后都要收尾，中止用的异常不会抛进程序。
+#[test]
+fn calls_stuck_on_two_threads_are_both_cleaned_up() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("fragments_two_threads");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+
+public class Main {
+    static void pause(int millis) throws Exception { Thread.sleep(millis); }
+
+    static void work() {
+        int count = 3;
+        System.out.println("done " + count); // breakpoint
+    }
+
+    public static void main(String[] args) throws Exception {
+        Thread child = new Thread(Main::work);
+        child.start();
+        work();
+        // 打断求值会留下中断状态，不清除的话 `join` 会抛出异常
+        Thread.interrupted();
+        child.join();
+        System.out.println("last line");
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.Main", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": line_of(text, "// breakpoint"), "suspendPolicy": "thread"},
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let threads = [
+        client.wait_stopped("breakpoint"),
+        client.wait_stopped("breakpoint"),
+    ];
+    // 中止用的异常不是程序抛出的，异常断点不停在它上面
+    client.request(
+        "setExceptionBreakpoints",
+        json!({"filters": ["caught", "uncaught"]}),
+    );
+    let frames = threads.map(|thread| client.top_frame(thread).0);
+    for frame in frames {
+        let error = evaluate_error(&mut client, frame, "pause(9500);");
+        assert!(error.contains("timed out"), "{error}");
+    }
+    for frame in frames {
+        wait_until_evaluated(&mut client, frame, "Math.abs(count)", "3");
+    }
+    for thread in threads {
+        client.request("continue", json!({"threadId": thread}));
+    }
+    client.wait_event("terminated");
+    assert!(client.output.contains("last line"), "{}", client.output);
+    let stops = client.transcript.iter().filter(|m| m["event"] == "stopped");
+    assert_eq!(stops.count(), 2, "{:#?}", client.transcript);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 单个表达式、悬停、条件断点、日志断点和修改变量都不当作片段。
+#[test]
+fn only_evaluate_requests_run_fragments() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "fragments_scope");
+    // 单个表达式的结果和报错都和以前一样
+    for (expression, expected) in [
+        (
+            "count = 1",
+            "Assignment is not supported (change variables in the Variables view)",
+        ),
+        ("count++", "Increment and decrement are not supported"),
+        ("() -> 1", "Lambdas and method references are not supported"),
+        (
+            "switch (count) { default -> 1; }",
+            "Switch expressions are not supported",
+        ),
+        ("count +", "Syntax error in the expression: "),
+        ("twice(count", "Syntax error in the expression: "),
+        ("count nums", "Syntax error in the expression: "),
+        ("count // comment", ""),
+        ("", "The expression is empty"),
+    ] {
+        let error = evaluate_error(&mut client, frame, expression);
+        assert!(error.starts_with(expected), "{expression}: {error}");
+    }
+    assert_eq!(client.evaluate(frame, "list instanceof List l"), "true");
+    // 单个表达式的时限仍然是一次调用的
+    let error = evaluate_error(&mut client, frame, "spin()");
+    assert!(error.contains("The method call timed out"), "{error}");
+    assert!(error.contains("was aborted"), "{error}");
+    let (frame, ..) = client.top_frame(thread);
+
+    let fragment = "int a = 1; a + 1";
+    let hover = client.response(
+        "evaluate",
+        json!({"expression": fragment, "frameId": frame, "context": "hover"}),
+    );
+    let message = hover["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("Syntax error in the expression: "),
+        "{hover}"
+    );
+    // 片段只加载、没有初始化的类：悬停不能初始化它，也不显示字段的默认值
+    let hover_late = json!({"expression": "Late.value", "frameId": frame, "context": "hover"});
+    assert_eq!(client.evaluate(frame, "Late l = null; 1"), "1");
+    let hover = client.response("evaluate", hover_late.clone());
+    assert_eq!(
+        hover["message"],
+        json!("The class is not initialized yet"),
+        "{hover}"
+    );
+    assert_eq!(client.evaluate(frame, "Late.value"), "7");
+    let hover = client.request("evaluate", hover_late);
+    assert_eq!(hover["result"], json!("7"));
+    let scopes = client.request("scopes", json!({"frameId": frame}));
+    let set = client.response(
+        "setVariable",
+        json!({
+            "variablesReference": scopes["scopes"][0]["variablesReference"],
+            "name": "count",
+            "value": fragment,
+        }),
+    );
+    assert_eq!(set["success"], json!(false), "{set}");
+
+    let source = dir.join("src/demo/Main.java");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [
+            {"line": line_of(FRAGMENT_JAVA, "next line"), "logMessage": "log {int a = 1; a + 1}"},
+            {"line": line_of(FRAGMENT_JAVA, "last line"), "condition": "int a = 1; a > 0"},
+        ]}),
+    );
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_output("log <Syntax error in the expression: ");
+    client.wait_output("Failed to evaluate the breakpoint condition");
+    let thread = client.wait_stopped("breakpoint");
+    finish_fragments(client, &dir, thread);
 }

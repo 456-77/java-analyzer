@@ -14,6 +14,7 @@ mod completions;
 mod decompiled;
 mod eval;
 mod evaluator;
+mod fragment;
 mod hibernate;
 mod hotswap;
 pub mod jdwp;

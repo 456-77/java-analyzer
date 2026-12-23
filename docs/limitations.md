@@ -120,9 +120,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
-- **Debugger**: does not build the project; evaluation does not support assignments, lambdas or
-  anonymous classes, invokes methods only on threads stopped by a breakpoint, step or exception,
-  and aborts calls after 5 seconds (on some JDKs, such as 11, a call stuck in a loop cannot be aborted). Hot swap is triggered manually and, as in the JVM, cannot add or
+- **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
+  assigns only to variables declared in the same code fragment, invokes methods only on threads
+  stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
+  (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections show their fields rather than a logical view; function
   and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
   an exception event queued while a `continue` cancels its suspension is attributed by comparing

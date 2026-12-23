@@ -4,7 +4,7 @@
 //! 发给 JVM 的命令都是同步的（带超时），所以处理请求期间到达的事件会排队，处理完请求后再处理。
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     rc::Rc,
@@ -203,8 +203,13 @@ pub struct Session {
     pub(crate) invoking: Option<u64>,
     /// 打断超时调用用的异常对象（第一次调用方法前创建，整个会话复用）
     pub(crate) abort_exception: Option<u64>,
-    /// 求值时新建的对象：禁止回收，程序继续运行时放开
-    pub(crate) pinned: Vec<u64>,
+    pub(crate) abandoned_calls: Vec<crate::evaluator::AbandonedCall>,
+    /// 求值时新建的对象和 JVM 返回它的次数：禁止回收，程序继续运行时放开
+    pub(crate) pinned: HashMap<u64, i32>,
+    /// 执行代码片段时：之前的求值禁止回收的对象，执行完放回 `pinned`
+    pub(crate) pinned_before: HashMap<u64, i32>,
+    /// 代码片段加载、还没有初始化的类
+    pub(crate) uninitialized: HashSet<u64>,
     /// 正在回答悬停求值：结果里的集合不按元素展开（展开要调用方法）
     pub(crate) hovering: bool,
     pub(crate) vm: Option<Rc<Vm>>,
@@ -268,7 +273,10 @@ impl Session {
             deferred: VecDeque::new(),
             invoking: None,
             abort_exception: None,
-            pinned: Vec::new(),
+            abandoned_calls: Vec::new(),
+            pinned: HashMap::new(),
+            pinned_before: HashMap::new(),
+            uninitialized: HashSet::new(),
             hovering: false,
             vm: None,
             debuggee: None,
@@ -375,6 +383,7 @@ impl Session {
             return;
         };
         let args = &request.arguments;
+        self.settle_abandoned_calls();
         let result = match request.command.as_str() {
             "initialize" => self.initialize(args),
             "launch" => self.launch(args),
@@ -708,7 +717,9 @@ impl Session {
         vm.set_event(event_kind::THREAD_DEATH, suspend_policy::NONE, &[])?;
         self.vm = Some(vm);
         self.abort_exception = None;
+        self.abandoned_calls.clear();
         self.pinned.clear();
+        self.uninitialized.clear();
 
         let deadline = Instant::now() + start_wait;
         while !self.vm_start_pending {
@@ -817,7 +828,9 @@ impl Session {
         self.suspends = 0;
         self.thread_stops.clear();
         self.abort_exception = None;
+        self.abandoned_calls.clear();
         self.pinned.clear();
+        self.uninitialized.clear();
         for source in self.breakpoints.values_mut() {
             source.reset();
         }
@@ -865,6 +878,12 @@ impl Session {
             }
         };
         for event in &set.events {
+            // 没能打断的调用后来抛出了中止用的异常：不是程序的异常，不停下
+            if matches!(event, Event::Exception { exception, .. }
+                if exception.object_id().is_some() && exception.object_id() == self.abort_exception)
+            {
+                continue;
+            }
             // 求值调用方法期间，被调用的方法碰到断点、单步或异常都不停下，接着执行
             if self.invoking.is_some()
                 && matches!(
@@ -1203,7 +1222,7 @@ impl Session {
         let vm = self.vm()?;
         self.invalidate_handles();
         self.vm_start_pending = false;
-        for object in self.pinned.drain(..) {
+        for (object, _) in self.pinned.drain() {
             let _ = vm.enable_collection(object);
         }
         for thread in self.thread_stops.drain(..) {
@@ -1223,7 +1242,7 @@ impl Session {
         self.invalidate_handles();
         self.thread_stops.retain(|t| *t != thread);
         if self.thread_stops.is_empty() {
-            for object in self.pinned.drain(..) {
+            for (object, _) in self.pinned.drain() {
                 let _ = vm.enable_collection(object);
             }
         }

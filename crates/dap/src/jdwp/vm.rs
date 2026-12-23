@@ -21,6 +21,7 @@ mod cmd {
     pub const VM_RESUME: (u8, u8) = (1, 9);
     pub const VM_EXIT: (u8, u8) = (1, 10);
     pub const VM_CREATE_STRING: (u8, u8) = (1, 11);
+    pub const VM_DISPOSE_OBJECTS: (u8, u8) = (1, 14);
     pub const VM_CAPABILITIES_NEW: (u8, u8) = (1, 17);
     pub const VM_REDEFINE_CLASSES: (u8, u8) = (1, 18);
     pub const RT_SIGNATURE: (u8, u8) = (2, 1);
@@ -30,6 +31,7 @@ mod cmd {
     pub const RT_METHODS: (u8, u8) = (2, 5);
     pub const RT_GET_VALUES: (u8, u8) = (2, 6);
     pub const RT_SOURCE_FILE: (u8, u8) = (2, 7);
+    pub const RT_STATUS: (u8, u8) = (2, 9);
     pub const RT_INTERFACES: (u8, u8) = (2, 10);
     pub const RT_CLASS_OBJECT: (u8, u8) = (2, 11);
     pub const CT_SUPERCLASS: (u8, u8) = (3, 1);
@@ -233,6 +235,8 @@ pub enum Modifier {
         caught: bool,
         uncaught: bool,
     },
+    /// 线程执行下一条字节码指令
+    NextInstruction(u64),
     Step {
         thread: u64,
         depth: StepDepth,
@@ -506,6 +510,9 @@ impl Vm {
                     uncaught,
                 } => {
                     w.u8(8).ref_type(*class).bool(*caught).bool(*uncaught);
+                }
+                Modifier::NextInstruction(thread) => {
+                    w.u8(10).object(*thread).i32(0).i32(StepDepth::Into as i32);
                 }
                 Modifier::Step { thread, depth } => {
                     // 步长固定按行
@@ -924,6 +931,14 @@ impl Vm {
         Reader::new(&data, self.sizes).object()
     }
 
+    pub fn is_initialized(&self, class: u64) -> anyhow::Result<bool> {
+        const INITIALIZED: i32 = 4;
+        let mut w = self.writer();
+        w.ref_type(class);
+        let data = self.send(cmd::RT_STATUS, w.finish())?;
+        Ok(Reader::new(&data, self.sizes).i32()? & INITIALIZED != 0)
+    }
+
     /// 类型对应的 `java.lang.Class` 对象。
     pub fn class_object(&self, class: u64) -> anyhow::Result<u64> {
         let mut w = self.writer();
@@ -1032,6 +1047,16 @@ impl Vm {
         let mut w = self.writer();
         w.object(object);
         self.send(cmd::OR_ENABLE_COLLECTION, w.finish()).map(drop)
+    }
+
+    /// 归还对象 ID：`(对象, 收到这个 ID 的次数)`。次数不能多报，多报会让目标 JVM 退出。
+    pub fn dispose_objects(&self, objects: &[(u64, i32)]) -> anyhow::Result<()> {
+        let mut w = self.writer();
+        w.i32(objects.len() as i32);
+        for (object, received) in objects {
+            w.object(*object).i32(*received);
+        }
+        self.send(cmd::VM_DISPOSE_OBJECTS, w.finish()).map(drop)
     }
 
     /// 类和它的所有父类（自身在前）。

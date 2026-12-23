@@ -375,7 +375,7 @@ impl Session {
     }
 
     /// 线程的栈顶帧。
-    fn top_frame(&self, vm: &Vm, thread: u64) -> anyhow::Result<FrameRef> {
+    pub(crate) fn top_frame(&self, vm: &Vm, thread: u64) -> anyhow::Result<FrameRef> {
         let (frame, location) = vm
             .frames(thread, 0, 1)?
             .into_iter()
@@ -918,10 +918,15 @@ impl Session {
                 "The program is not stopped; cannot evaluate"
             ))?,
         };
-        // 悬停时只读：不调用方法、不新建对象
+        // 悬停时只读：不调用方法、不新建对象，也不执行代码片段
         let allow_invoke = args.get("context").and_then(Json::as_str) != Some("hover");
         let mut cx = Cx::new(vm.clone(), frame, allow_invoke);
-        let (value, signature) = match self.eval_text(&mut cx, expression)? {
+        let val = if allow_invoke {
+            self.eval_source(&mut cx, expression)?
+        } else {
+            self.eval_text(&mut cx, expression)?
+        };
+        let (value, signature) = match val {
             Val::Str(text) => {
                 return Ok(json!({
                     "result": quote(&text),

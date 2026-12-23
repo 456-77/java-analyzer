@@ -1251,8 +1251,28 @@ Method calls resume just the stopped thread and suppress breakpoints within the 
 Thrown exceptions produce an evaluation error with the exception type and message.
 The adapter attempts to abort a call after five seconds. Invocations require a thread
 stopped by a breakpoint, step or exception. A manually paused thread supports read-only
-evaluation. Hover evaluation avoids method calls and object creation. Assignment,
-increment and decrement, lambdas, method references and anonymous classes are unsupported.
+evaluation. Hover evaluation avoids method calls and object creation. Lambdas, method
+references and anonymous classes are unsupported, and so are assignment, increment and
+decrement outside a code fragment.
+
+Watches and the debug console also run code fragments, such as
+`int s = 0; for (int n : nums) { s += n; } s`:
+
+- Fragments can use local variable declarations, blocks, `if`, `for`, `while`, `do`, `break`,
+  `continue`, `return` and expression statements. Other statements, labels, lambdas and
+  pattern variables are rejected before anything runs. Array creation needs every length.
+- A fragment's variables exist only for that evaluation and hide locals of the frame with the
+  same name. Assignment, `++` and `--` work on these variables only, not on the frame's locals,
+  fields or array elements.
+- The result is the value of `return` or of the last statement. The semicolon after a last
+  expression is optional.
+- Types are checked while the fragment runs, not up front: a type error is reported when its
+  statement is reached. Generic types are not known at run time, so `var` gets `Object` from
+  `list.get(0)` or a loop over a `List<String>`; declare the type when it matters.
+- The whole fragment has five seconds. If it fails or times out partway, the effects of methods
+  it already called remain.
+
+Hover, breakpoint conditions and logpoints accept a single expression.
 
 The DAP `completions` request supports the evaluation input, watches and debug console.
 After typing `.`, it can show fields and methods for a value, static members and nested

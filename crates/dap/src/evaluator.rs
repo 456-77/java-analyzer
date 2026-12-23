@@ -1,4 +1,5 @@
 //! 在目标 JVM 的一个栈帧上求值 Java 表达式：`evaluate`、条件断点和日志断点共用。
+//! 多条语句的代码片段在 `fragment.rs`，其中的表达式也在这里求值。
 //!
 //! 表达式用仓库自己的语法分析器解析，按语法树求值：
 //! - 名字依次在局部变量、`this`（和外层实例）的字段、当前类的静态字段里找，找不到时当作类型名
@@ -29,9 +30,10 @@ use syntax::{
 
 use crate::{
     eval::{self, Lit},
+    fragment::{fragment_timeout, Fragment},
     jdwp::{
-        self, reply_result, signature_to_type_name, tag, FieldInfo, Invoke, JdwpEvent, MethodInfo,
-        Value, Vm,
+        self, event_kind, reply_result, signature_to_type_name, suspend_policy, tag, FieldInfo,
+        Invoke, JdwpEvent, MethodInfo, Modifier, Value, Vm,
     },
     session::{FrameRef, Session, VarRef},
     sources::{relative_source_path, FoundSource},
@@ -39,7 +41,7 @@ use crate::{
 };
 
 /// 一次方法调用最多等这么久，超时后打断它
-const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 打断之后再等多久
 const ABORT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -73,7 +75,25 @@ pub(crate) struct Cx {
     pub frame: FrameRef,
     /// 能不能调用方法、新建对象。悬停求值不能：鼠标划过不该改变程序状态
     pub allow_invoke: bool,
+    /// 正在执行代码片段时：它的局部变量和时限
+    pub fragment: Option<Fragment>,
     imports: Option<Rc<Imports>>,
+}
+
+/// 没能打断、不再等的方法调用：异常和单步请求还留在目标 JVM 里，返回之后要收尾。
+pub(crate) struct AbandonedCall {
+    pending: jdwp::PendingReply,
+    thread: u64,
+    step: i32,
+}
+
+/// 让 `thread` 在下一条字节码指令上发生一次单步事件，不停下。返回请求号。
+fn request_step(vm: &Vm, thread: u64) -> anyhow::Result<i32> {
+    vm.set_event(
+        event_kind::SINGLE_STEP,
+        suspend_policy::NONE,
+        &[Modifier::Count(1), Modifier::NextInstruction(thread)],
+    )
 }
 
 impl Cx {
@@ -82,6 +102,7 @@ impl Cx {
             vm,
             frame,
             allow_invoke,
+            fragment: None,
             imports: None,
         }
     }
@@ -114,7 +135,7 @@ impl ArgType {
     }
 }
 
-fn is_primitive_signature(signature: &str) -> bool {
+pub(crate) fn is_primitive_signature(signature: &str) -> bool {
     signature.len() == 1 && signature != "V"
 }
 
@@ -123,7 +144,7 @@ fn operand(expr: Option<ast::Expr>) -> anyhow::Result<ast::Expr> {
 }
 
 /// 语法树缺了一部分（表达式没写完）。
-fn incomplete() -> &'static str {
+pub(crate) fn incomplete() -> &'static str {
     trs!("表达式不完整", "The expression is incomplete")
 }
 
@@ -154,7 +175,7 @@ fn field_value(vm: &Vm, declaring: u64, field: FieldInfo, object: u64) -> anyhow
     Ok(Val::Jdwp(value, Some(field.signature)))
 }
 
-fn null_pointer(expr: impl std::fmt::Display) -> String {
+pub(crate) fn null_pointer(expr: impl std::fmt::Display) -> String {
     tr!(
         "java.lang.NullPointerException: `{expr}` 是 null",
         "java.lang.NullPointerException: `{expr}` is null"
@@ -173,7 +194,12 @@ impl Session {
     /// 解析并求值。结果不会是类型名或包名。
     pub(crate) fn eval_text(&mut self, cx: &mut Cx, text: &str) -> anyhow::Result<Val> {
         let expr = eval::parse(text).map_err(anyhow::Error::msg)?;
-        match self.eval(cx, &expr)? {
+        self.eval_value(cx, &expr)
+    }
+
+    /// 求值，结果必须是值。
+    pub(crate) fn eval_value(&mut self, cx: &mut Cx, expr: &ast::Expr) -> anyhow::Result<Val> {
+        match self.eval(cx, expr)? {
             Val::Type { signature, .. } => {
                 bail!(type_not_value(&signature))
             }
@@ -232,6 +258,7 @@ impl Session {
     }
 
     pub(crate) fn eval(&mut self, cx: &mut Cx, expr: &ast::Expr) -> anyhow::Result<Val> {
+        self.check_deadline(cx)?;
         use ast::Expr as E;
         match expr {
             E::Literal(literal) => {
@@ -258,6 +285,9 @@ impl Session {
             E::UnaryExpr(unary) => {
                 let op = unary.op_token().map(|t| t.kind()).context(incomplete())?;
                 if matches!(op, SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) {
+                    if cx.fragment.is_some() {
+                        return self.eval_increment(cx, unary.operand(), op, false);
+                    }
                     bail!(trs!(
                         "不支持自增自减",
                         "Increment and decrement are not supported"
@@ -300,6 +330,13 @@ impl Session {
             E::InstanceofExpr(instanceof) => self.eval_instanceof(cx, instanceof),
             E::CastExpr(cast) => self.eval_cast(cx, cast),
             E::ClassLiteral(literal) => self.eval_class_literal(cx, literal),
+            E::PostfixExpr(postfix) if cx.fragment.is_some() => {
+                let op = postfix.op_token().map(|t| t.kind()).context(incomplete())?;
+                self.eval_increment(cx, postfix.operand(), op, true)
+            }
+            E::AssignExpr(assignment) if cx.fragment.is_some() => {
+                self.eval_assignment(cx, assignment)
+            }
             E::PostfixExpr(_) => bail!(trs!(
                 "不支持自增自减",
                 "Increment and decrement are not supported"
@@ -328,8 +365,12 @@ impl Session {
     // 名字、字段、数组
     // ---------------------------------------------------------------
 
-    /// 名字依次在局部变量、`this` 和外层实例的字段、当前类的静态字段里找，然后当作类型名。
+    /// 名字依次在片段的局部变量、栈帧的局部变量、`this` 和外层实例的字段、当前类的静态字段里找，
+    /// 然后当作类型名。
     fn eval_name(&mut self, cx: &mut Cx, name: &str) -> anyhow::Result<Val> {
+        if let Some(value) = cx.fragment.as_ref().and_then(|f| f.read(name)) {
+            return value;
+        }
         let vm = cx.vm.clone();
         let frame = cx.frame;
         if let Some(vars) = self.visible_locals(&vm, &frame)? {
@@ -479,6 +520,7 @@ impl Session {
                         field.is_static(),
                         tr!("`{name}` 不是静态字段", "`{name}` is not a static field")
                     );
+                    self.ensure_initialized(cx, declaring)?;
                     return field_value(&vm, declaring, field, 0);
                 }
                 let nested = format!("{}${name}", signature_to_type_name(&signature));
@@ -535,6 +577,9 @@ impl Session {
                 // 静态字段不读接收者，接收者是 null 也合法
                 if id == 0 && !field.is_static() {
                     bail!(null_pointer(receiver_expr.syntax().text()));
+                }
+                if field.is_static() {
+                    self.ensure_initialized(cx, declaring)?;
                 }
                 field_value(&vm, declaring, field, id)
             }
@@ -637,6 +682,7 @@ impl Session {
                 "包装类型没有 TYPE 字段",
                 "The wrapper class has no TYPE field"
             ))?;
+            self.ensure_initialized(cx, declaring)?;
             let value = *vm
                 .static_values(declaring, &[field.id])?
                 .first()
@@ -660,7 +706,7 @@ impl Session {
     // ---------------------------------------------------------------
 
     /// 基本类型的值；包装类型拆箱；别的返回 `None`。
-    fn primitive(&mut self, cx: &Cx, val: &Val) -> anyhow::Result<Option<Value>> {
+    pub(crate) fn primitive(&mut self, cx: &Cx, val: &Val) -> anyhow::Result<Option<Value>> {
         match val {
             Val::Jdwp(value, _) if eval::primitive_tag(value).is_some() => Ok(Some(*value)),
             Val::Jdwp(Value::Object { id, .. }, _) if *id != 0 => unbox(&cx.vm, *id),
@@ -668,7 +714,7 @@ impl Session {
         }
     }
 
-    fn is_string(&self, val: &Val) -> bool {
+    pub(crate) fn is_string(&self, val: &Val) -> bool {
         match val {
             Val::Str(_) => true,
             Val::Jdwp(Value::Object { tag: t, id }, signature) => {
@@ -695,12 +741,25 @@ impl Session {
         }
         let left = self.eval(cx, &lhs)?;
         let right = self.eval(cx, &rhs)?;
-        if op == SyntaxKind::PLUS && (self.is_string(&left) || self.is_string(&right)) {
-            let text = self.string_of(cx, &left)? + &self.string_of(cx, &right)?;
+        self.binary_values(cx, op, &left, &right, &lhs, &rhs)
+    }
+
+    /// 已经求出的两个值的二元运算（短路运算除外）；`lhs`、`rhs` 只用在报错里。
+    pub(crate) fn binary_values(
+        &mut self,
+        cx: &mut Cx,
+        op: SyntaxKind,
+        left: &Val,
+        right: &Val,
+        lhs: &ast::Expr,
+        rhs: &ast::Expr,
+    ) -> anyhow::Result<Val> {
+        if op == SyntaxKind::PLUS && (self.is_string(left) || self.is_string(right)) {
+            let text = self.string_of(cx, left)? + &self.string_of(cx, right)?;
             return Ok(Val::Str(text));
         }
         if matches!(op, SyntaxKind::EQ_EQ | SyntaxKind::NEQ) {
-            if let Some(equal) = self.reference_equality(cx, &left, &right)? {
+            if let Some(equal) = self.reference_equality(cx, left, right)? {
                 return Ok(Val::Jdwp(
                     Value::Boolean(equal == (op == SyntaxKind::EQ_EQ)),
                     None,
@@ -716,8 +775,8 @@ impl Session {
                 rhs.syntax().text()
             ))
         };
-        let left = self.primitive(cx, &left)?.ok_or_else(bad)?;
-        let right = self.primitive(cx, &right)?.ok_or_else(bad)?;
+        let left = self.primitive(cx, left)?.ok_or_else(bad)?;
+        let right = self.primitive(cx, right)?.ok_or_else(bad)?;
         Ok(Val::Jdwp(
             eval::binary(op, left, right).map_err(anyhow::Error::msg)?,
             None,
@@ -753,7 +812,7 @@ impl Session {
     }
 
     /// `String.valueOf(x)`：对象调用 `toString()`（悬停求值时不调用，显示摘要）。
-    fn string_of(&mut self, cx: &mut Cx, val: &Val) -> anyhow::Result<String> {
+    pub(crate) fn string_of(&mut self, cx: &mut Cx, val: &Val) -> anyhow::Result<String> {
         let vm = cx.vm.clone();
         match val {
             Val::Str(text) => Ok(text.clone()),
@@ -1043,50 +1102,111 @@ impl Session {
     fn load_class(&mut self, cx: &mut Cx, name: &str) -> anyhow::Result<Option<(u64, String)>> {
         self.ensure_abort_exception(cx);
         let vm = cx.vm.clone();
-        let Some(class_class) = loaded_class(&vm, CLASS)? else {
-            return Ok(None);
-        };
-        let Some(for_name) = vm
-            .methods(class_class)?
-            .iter()
-            .find(|m| {
-                m.name == "forName"
-                    && m.signature
-                        == "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"
-            })
-            .cloned()
-        else {
-            return Ok(None);
-        };
         let loader = vm.class_loader(cx.frame.location.class)?;
+        // 片段里提到类型不初始化它（JLS 12.4.1）
+        let initialize = cx.fragment.is_none();
         for binary in binary_name_variants(name) {
-            let text = self.new_string(cx, &binary)?;
-            let result = self.raw_invoke(
-                cx,
-                &Invoke::Static {
-                    class: class_class,
-                    interface: false,
-                    thread: cx.frame.thread,
-                    method: for_name.id,
-                    args: vec![
-                        text,
-                        Value::Boolean(true),
-                        Value::Object {
-                            tag: tag::CLASS_LOADER,
-                            id: loader,
-                        },
-                    ],
-                },
-            )?;
+            let Some(invoke) = self.for_name(cx, &binary, initialize, loader)? else {
+                return Ok(None);
+            };
+            let result = self.raw_invoke(cx, &invoke)?;
             if let (Value::Object { id, .. }, 0) = result {
                 if id != 0 {
                     let class = vm.reflected_type(id)?;
+                    if !initialize {
+                        self.link_class(cx, id)?;
+                        self.uninitialized.insert(class);
+                    }
                     let signature = vm.class_signature(class)?;
                     return Ok(Some((class, signature)));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// `Class.forName(name, initialize, loader)`。
+    fn for_name(
+        &mut self,
+        cx: &Cx,
+        name: &str,
+        initialize: bool,
+        loader: u64,
+    ) -> anyhow::Result<Option<Invoke>> {
+        let vm = &cx.vm;
+        let Some(class) = loaded_class(vm, CLASS)? else {
+            return Ok(None);
+        };
+        let Some(method) = vm
+            .methods(class)?
+            .iter()
+            .find(|m| {
+                m.name == "forName"
+                    && m.signature
+                        == "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"
+            })
+            .map(|m| m.id)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Invoke::Static {
+            class,
+            interface: false,
+            thread: cx.frame.thread,
+            method,
+            args: vec![
+                self.new_string(cx, name)?,
+                Value::Boolean(initialize),
+                Value::Object {
+                    tag: tag::CLASS_LOADER,
+                    id: loader,
+                },
+            ],
+        }))
+    }
+
+    /// 没有连接的类 JDWP 查不了成员和接口；反射取字段会连接它，但不初始化。
+    fn link_class(&mut self, cx: &mut Cx, class_object: u64) -> anyhow::Result<()> {
+        let class = loaded_class(&cx.vm, CLASS)?.context(incomplete())?;
+        let method = cx
+            .vm
+            .methods(class)?
+            .iter()
+            .find(|m| {
+                m.name == "getDeclaredFields" && m.signature == "()[Ljava/lang/reflect/Field;"
+            })
+            .context(incomplete())?
+            .id;
+        let invoke = Invoke::Instance {
+            object: class_object,
+            class,
+            thread: cx.frame.thread,
+            method,
+            args: Vec::new(),
+            nonvirtual: false,
+        };
+        self.raw_invoke(cx, &invoke).map(drop)
+    }
+
+    /// JDWP 读静态字段不会初始化类，读到的是默认值：片段里读之前、以及读片段加载的类之前先初始化。
+    fn ensure_initialized(&mut self, cx: &mut Cx, class: u64) -> anyhow::Result<()> {
+        if cx.fragment.is_none() && !self.uninitialized.contains(&class) {
+            return Ok(());
+        }
+        let vm = cx.vm.clone();
+        if !vm.is_initialized(class)? {
+            anyhow::ensure!(
+                cx.allow_invoke,
+                trs!("类还没有初始化", "The class is not initialized yet")
+            );
+            let name = signature_to_type_name(&vm.class_signature(class)?);
+            let loader = vm.class_loader(class)?;
+            if let Some(invoke) = self.for_name(cx, &name, true, loader)? {
+                self.invoke(cx, invoke)?;
+            }
+        }
+        self.uninitialized.remove(&class);
+        Ok(())
     }
 
     /// 签名对应的已加载类；数组和包装类型这类签名直接查，类名不需要解析。
@@ -1104,7 +1224,7 @@ impl Session {
         Ok(None)
     }
 
-    fn signature_is_subtype(
+    pub(crate) fn signature_is_subtype(
         &mut self,
         cx: &mut Cx,
         signature: &str,
@@ -1474,7 +1594,7 @@ impl Session {
         Ok(Val::Jdwp(value, Some(signature)))
     }
 
-    fn array_from_initializer(
+    pub(crate) fn array_from_initializer(
         &mut self,
         cx: &mut Cx,
         signature: &str,
@@ -1493,9 +1613,18 @@ impl Session {
                 }
                 other => {
                     let val = self.eval(cx, other)?;
-                    self.convert_arg(cx, val, &component)?
+                    match cx.fragment.as_ref().map(|f| f.is_constant(other)) {
+                        Some(constant) => {
+                            self.convert_for_assignment(cx, val, &component, constant)?
+                        }
+                        None => self.convert_arg(cx, val, &component)?,
+                    }
                 }
             };
+            if let Some(id) = value.object_id().filter(|_| cx.fragment.is_some()) {
+                // 放进数组之前，JVM 不知道这里引用着它
+                self.pin(&cx.vm, id, false);
+            }
             values.push(value);
         }
         let array = self.new_array(cx, signature, values.len() as i32)?;
@@ -1526,11 +1655,17 @@ impl Session {
 
     /// 新建数组：数组类型已经加载时直接创建，否则用 `java.lang.reflect.Array.newInstance`。
     fn new_array(&mut self, cx: &mut Cx, signature: &str, length: i32) -> anyhow::Result<Value> {
+        self.check_deadline(cx)?;
         let vm = cx.vm.clone();
-        if let Some(class) = loaded_class(&vm, signature)? {
+        // JDK 11 及更早的 JDWP 创建数组时会初始化元素的类，片段里用反射创建
+        let loaded = match cx.fragment {
+            Some(_) => None,
+            None => loaded_class(&vm, signature)?,
+        };
+        if let Some(class) = loaded {
             let array = vm.new_array(class, length)?;
             if let Some(id) = array.object_id() {
-                self.pin(&vm, id);
+                self.pin(&vm, id, true);
             }
             return Ok(array);
         }
@@ -1859,7 +1994,7 @@ impl Session {
     }
 
     /// 装箱：调用包装类的 `valueOf`。
-    fn box_value(&mut self, cx: &mut Cx, value: Value) -> anyhow::Result<Value> {
+    pub(crate) fn box_value(&mut self, cx: &mut Cx, value: Value) -> anyhow::Result<Value> {
         let tag =
             eval::primitive_tag(&value).context(trs!("不是基本类型", "Not a primitive type"))?;
         let signature =
@@ -1891,19 +2026,43 @@ impl Session {
         )
     }
 
-    fn new_string(&mut self, cx: &Cx, text: &str) -> anyhow::Result<Value> {
+    pub(crate) fn new_string(&mut self, cx: &Cx, text: &str) -> anyhow::Result<Value> {
         let id = cx.vm.create_string(text)?;
-        self.pin(&cx.vm, id);
+        self.pin(&cx.vm, id, true);
         Ok(Value::Object {
             tag: tag::STRING,
             id,
         })
     }
 
-    /// 禁止回收求值时新建的对象，程序继续运行时再放开。
-    fn pin(&mut self, vm: &Vm, id: u64) {
-        if id != 0 && vm.disable_collection(id).is_ok() {
-            self.pinned.push(id);
+    /// 禁止回收求值时新建的对象，程序继续运行时再放开。`received`：`id` 来自 JVM 刚返回的结果。
+    pub(crate) fn pin(&mut self, vm: &Vm, id: u64, received: bool) {
+        if id == 0 || self.pinned_before.contains_key(&id) {
+            return;
+        }
+        // 有的 JDK 给禁止回收计数：同一个对象只禁止一次，放开一次才够
+        if !self.pinned.contains_key(&id) && vm.disable_collection(id).is_err() {
+            return;
+        }
+        *self.pinned.entry(id).or_default() += i32::from(received);
+    }
+
+    /// 放开 `keep` 以外的对象。挂起全部线程时，JDK 16 起的 JDWP 强引用着给过调试器的每个对象，
+    /// 光允许回收不够，要把 ID 也还回去。
+    pub(crate) fn release(&mut self, vm: &Vm, keep: impl Fn(u64) -> bool) {
+        let mut returned = Vec::new();
+        self.pinned.retain(|&id, &mut received| {
+            if keep(id) {
+                return true;
+            }
+            let _ = vm.enable_collection(id);
+            if received > 0 {
+                returned.push((id, received));
+            }
+            false
+        });
+        if !returned.is_empty() {
+            let _ = vm.dispose_objects(&returned);
         }
     }
 
@@ -1921,6 +2080,9 @@ impl Session {
         let (value, exception) = self.raw_invoke(cx, &invoke)?;
         if exception != 0 {
             if Some(exception) == self.abort_exception {
+                if cx.fragment.is_some() {
+                    bail!(fragment_timeout());
+                }
                 bail!(tr!(
                     "方法调用超时（{} 秒内没有返回），已经中止",
                     "The method call timed out (no return within {} seconds) and was aborted",
@@ -1941,7 +2103,7 @@ impl Session {
             }
         }
         if let Some(id) = value.object_id() {
-            self.pin(&cx.vm, id);
+            self.pin(&cx.vm, id, true);
         }
         Ok(value)
     }
@@ -1951,54 +2113,78 @@ impl Session {
         if self.abort_exception.is_some() {
             return;
         }
-        let created = (|| -> anyhow::Result<Option<u64>> {
-            let vm = cx.vm.clone();
-            let Some(class) = loaded_class(&vm, "Ljava/lang/RuntimeException;")? else {
-                return Ok(None);
-            };
-            let Some(constructor) = vm
-                .methods(class)?
-                .iter()
-                .find(|m| m.name == "<init>" && m.signature == "(Ljava/lang/String;)V")
-                .cloned()
-            else {
-                return Ok(None);
-            };
-            let message = vm.create_string("evaluation timed out (java-analyzer)")?;
-            let (value, exception) = self.raw_invoke(
-                cx,
-                &Invoke::New {
-                    class,
-                    thread: cx.frame.thread,
-                    method: constructor.id,
-                    args: vec![Value::Object {
-                        tag: tag::STRING,
-                        id: message,
-                    }],
-                },
-            )?;
-            match (value.object_id(), exception) {
-                (Some(id), 0) => {
-                    vm.disable_collection(id)?;
-                    Ok(Some(id))
-                }
-                _ => Ok(None),
+        match self.new_abort_exception(cx) {
+            Ok(id) => {
+                self.abort_exception = id.filter(|id| cx.vm.disable_collection(*id).is_ok());
             }
-        })();
-        match created {
-            Ok(id) => self.abort_exception = id,
             Err(err) => tracing::debug!("创建中止求值用的异常对象失败: {err:#}"),
         }
     }
 
+    fn new_abort_exception(&mut self, cx: &mut Cx) -> anyhow::Result<Option<u64>> {
+        let vm = cx.vm.clone();
+        let Some(class) = loaded_class(&vm, "Ljava/lang/RuntimeException;")? else {
+            return Ok(None);
+        };
+        let Some(constructor) = vm
+            .methods(class)?
+            .iter()
+            .find(|m| m.name == "<init>" && m.signature == "(Ljava/lang/String;)V")
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let message = vm.create_string("evaluation timed out (java-analyzer)")?;
+        let (value, exception) = self.invoke_until(
+            cx,
+            &Invoke::New {
+                class,
+                thread: cx.frame.thread,
+                method: constructor.id,
+                args: vec![Value::Object {
+                    tag: tag::STRING,
+                    id: message,
+                }],
+            },
+            Instant::now() + INVOKE_TIMEOUT,
+        )?;
+        Ok(value.object_id().filter(|_| exception == 0))
+    }
+
     /// 发出调用并等结果：`(返回值, 抛出的异常（没有时为 0）)`。线程恢复过，调用结束后重新取帧 ID。
     fn raw_invoke(&mut self, cx: &mut Cx, invoke: &Invoke) -> anyhow::Result<(Value, u64)> {
+        self.check_deadline(cx)?;
+        let deadline = Instant::now() + INVOKE_TIMEOUT;
+        let deadline = cx
+            .fragment
+            .as_ref()
+            .map_or(deadline, |fragment| fragment.deadline.min(deadline));
+        let result = self.invoke_until(cx, invoke, deadline)?;
+        // 时限到了以后才返回的也算超时，哪怕这是片段的最后一步
+        self.check_deadline(cx)?;
+        Ok(result)
+    }
+
+    fn invoke_until(
+        &mut self,
+        cx: &mut Cx,
+        invoke: &Invoke,
+        deadline: Instant,
+    ) -> anyhow::Result<(Value, u64)> {
         let vm = cx.vm.clone();
         let thread = cx.frame.thread;
         let depth_before = vm.frames(thread, 0, -1)?.len();
         let pending = vm.start_invoke(invoke)?;
         self.invoking = Some(thread);
-        let result = self.wait_invoke(&vm, pending, thread, depth_before);
+        let mut abort_step = None;
+        let result = self.wait_invoke(
+            &vm,
+            pending,
+            thread,
+            depth_before,
+            deadline,
+            &mut abort_step,
+        );
         self.invoking = None;
         if result.is_err() {
             self.forget_consumed_step();
@@ -2013,20 +2199,60 @@ impl Session {
                 err
             }
         })?;
-        vm.invoke_result(&data)
+        let result = vm.invoke_result(&data)?;
+        if let Some(request) = abort_step {
+            self.finish_abort(cx, request, result.1);
+        }
+        Ok(result)
+    }
+
+    /// 打断过的调用返回之后收尾。方法自己返回了的话异常可能还没投递，用一次调用接住，
+    /// 免得抛进程序自己的代码。
+    fn finish_abort(&mut self, cx: &mut Cx, step: i32, exception: u64) {
+        if Some(exception) != self.abort_exception {
+            if let Err(err) = self.new_abort_exception(cx) {
+                tracing::debug!("接住没有投递的中止异常失败: {err:#}");
+            }
+        }
+        let _ = cx.vm.clear_event(event_kind::SINGLE_STEP, step);
+    }
+
+    /// 没能打断、不再等的调用后来返回了：收尾，线程又能求值和单步。
+    pub(crate) fn settle_abandoned_calls(&mut self) {
+        for call in std::mem::take(&mut self.abandoned_calls) {
+            let reply = match call.pending.rx.try_recv() {
+                Ok(reply) => reply,
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.abandoned_calls.push(call);
+                    continue;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => continue,
+            };
+            let Some(vm) = self.vm.clone() else { return };
+            let Ok(frame) = self.top_frame(&vm, call.thread) else {
+                continue;
+            };
+            let mut cx = Cx::new(vm.clone(), frame, true);
+            self.refresh_frames(&vm, call.thread, &mut cx);
+            let exception = reply_result(reply)
+                .and_then(|data| vm.invoke_result(&data))
+                .map_or(0, |(_, exception)| exception);
+            self.finish_abort(&mut cx, call.step, exception);
+        }
     }
 
     /// 等调用的回复。期间被调用线程的事件就地处理（不停下，接着执行），别的事件留到之后处理；
-    /// 超时后打断被调用的方法。
+    /// 到 `deadline` 还没返回就打断被调用的方法。
     fn wait_invoke(
         &mut self,
         vm: &Rc<Vm>,
         pending: jdwp::PendingReply,
         thread: u64,
         depth_before: usize,
+        mut deadline: Instant,
+        abort_step: &mut Option<i32>,
     ) -> anyhow::Result<Vec<u8>> {
         let events = self.events_rx.clone();
-        let mut deadline = Instant::now() + INVOKE_TIMEOUT;
         let mut aborted = false;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2052,13 +2278,22 @@ impl Session {
                 },
                 default(left) => {
                     if aborted {
-                        vm.connection().forget(pending.id);
+                        match *abort_step {
+                            Some(step) => {
+                                self.abandoned_calls.push(AbandonedCall {
+                                    pending,
+                                    thread,
+                                    step,
+                                });
+                            }
+                            None => vm.connection().forget(pending.id),
+                        }
                         bail!(
                             tr!("方法调用超时（{} 秒内没有返回），也没能中止：线程还在执行被调用的方法", "The method call timed out (no return within {} seconds) and could not be aborted: the thread is still running the called method",
                             INVOKE_TIMEOUT.as_secs()));
                     }
                     aborted = true;
-                    self.abort_invoke(vm, thread, depth_before);
+                    *abort_step = self.abort_invoke(vm, thread, depth_before);
                     deadline = Instant::now() + ABORT_TIMEOUT;
                 }
             }
@@ -2067,22 +2302,27 @@ impl Session {
 
     /// 让还在执行的被调用方法抛出异常退出。先挂起线程确认调用还没返回（栈比调用前深），
     /// 免得把异常抛进程序自己的代码里。
-    fn abort_invoke(&mut self, vm: &Vm, thread: u64, depth_before: usize) {
-        let Some(throwable) = self.abort_exception else {
-            return;
-        };
-        if vm.thread_suspend(thread).is_err() {
-            return;
-        }
+    ///
+    /// 线程停在事件里时，JDWP 把异常留到这个事件处理完、也就是程序继续运行时才投递，被调用的方法
+    /// 打断不了；方法里再发生一个事件，它处理完就会投递，所以同时请求一次单步。返回单步的请求号。
+    fn abort_invoke(&mut self, vm: &Vm, thread: u64, depth_before: usize) -> Option<i32> {
+        let throwable = self.abort_exception?;
+        vm.thread_suspend(thread).ok()?;
+        let mut step = None;
         let running = vm
             .frames(thread, 0, -1)
             .is_ok_and(|frames| frames.len() > depth_before);
         if running {
             if let Err(err) = vm.thread_stop(thread, throwable) {
                 tracing::debug!("中止求值调用失败: {err:#}");
+            } else {
+                step = request_step(vm, thread)
+                    .inspect_err(|err| tracing::debug!("请求投递中止异常的单步失败: {err:#}"))
+                    .ok();
             }
         }
         let _ = vm.thread_resume(thread);
+        step
     }
 
     /// 线程恢复过：按调用栈位置重新取这个线程的帧 ID（会话里记着的栈帧和当前求值的栈帧）。
