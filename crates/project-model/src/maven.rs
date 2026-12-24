@@ -1637,6 +1637,10 @@ struct Resolver {
     repo: PathBuf,
     /// reactor 里的模块：坐标 → pom.xml 路径
     reactor: FxHashMap<Coord, PathBuf>,
+    /// reactor 里的模块的版本（pom.xml 路径 → 版本）：同 G:A 但版本不同的依赖不能当成本模块
+    reactor_versions: FxHashMap<PathBuf, String>,
+    /// 索引阶段读有效 POM 时算到某个模块头上的缺件次数（区分哪个模块缺父 POM / BOM）
+    reactor_missing: FxHashMap<PathBuf, usize>,
     /// (pom.xml 路径, 按什么身份读) → 有效 POM：几种读法的用户属性优先级和 `-P` 不同
     cache: FxHashMap<(PathBuf, PomRole), Option<Arc<Effective>>>,
     messages: Vec<String>,
@@ -1682,36 +1686,64 @@ impl Resolver {
         }
         let needs_interpolation =
             |coord: &Coord| coord.group.contains("${") || coord.artifact.contains("${");
-        if !coordinates
+        if coordinates
             .iter()
             .any(|(coord, _)| needs_interpolation(coord))
         {
-            return;
-        }
-
-        // Effective POMs reuse the normal parent/property/profile machinery.
-        // This preliminary read is only for identities, as BOM imports and
-        // dependencies may still be resolved against the provisional index.
-        for (coord, pom) in &mut coordinates {
-            if !needs_interpolation(coord) {
-                continue;
+            // Effective POMs reuse the normal parent/property/profile machinery.
+            // This preliminary read is only for identities, as BOM imports and
+            // dependencies may still be resolved against the provisional index.
+            for (coord, pom) in &mut coordinates {
+                if !needs_interpolation(coord) {
+                    continue;
+                }
+                if let Some(effective) = self.effective(pom, 0) {
+                    *coord = Coord {
+                        group: effective.group.clone(),
+                        artifact: effective.artifact.clone(),
+                    };
+                }
             }
+            // Preserve the original reactor ordering and duplicate-coordinate
+            // policy; discard all model/relocation/missing-artifact state from
+            // the provisional read before performing real dependency resolution.
+            self.reactor = coordinates.into_iter().collect();
+            self.cache.clear();
+            self.relocations.clear();
+            self.messages.clear();
+            self.missing.clear();
+            self.missing_hits = 0;
+        }
+        // 各模块自己的版本：同 G:A 不同版本的依赖要从仓库解析，不能算成 reactor 模块。
+        // 有效 POM 的结果留在缓存里，后面的导入直接复用；算版本期间 reactor_versions 还是空的，
+        // BOM 导入里的 `pom_for` 照旧按 reactor 模块找，不受这里部分填好的表影响。
+        self.reactor_versions.clear();
+        self.reactor_missing.clear();
+        let mut versions = Vec::with_capacity(poms.len());
+        for pom in poms {
+            let before = self.missing_hits;
             if let Some(effective) = self.effective(pom, 0) {
-                *coord = Coord {
-                    group: effective.group.clone(),
-                    artifact: effective.artifact.clone(),
-                };
+                versions.push((pom.clone(), effective.version.clone()));
+            }
+            let hits = self.missing_hits - before;
+            if hits > 0 {
+                self.reactor_missing.insert(pom.clone(), hits);
             }
         }
-        // Preserve the original reactor ordering and duplicate-coordinate
-        // policy; discard all model/relocation/missing-artifact state from
-        // the provisional read before performing real dependency resolution.
-        self.reactor = coordinates.into_iter().collect();
-        self.cache.clear();
-        self.relocations.clear();
-        self.messages.clear();
-        self.missing.clear();
-        self.missing_hits = 0;
+        self.reactor_versions = versions.into_iter().collect();
+    }
+
+    /// `coord` 对应的 reactor 模块，要求依赖写的版本和模块自己的版本一致。
+    ///
+    /// 同 G:A 但版本不同的依赖（项目依赖自己这个构件的另一个版本，如 `lib:2.0` 与模块 `lib:1.0`）
+    /// 在 Maven 里是普通依赖，从仓库解析；版本为空（依赖没写版本号，用 reactor 兜底）或者
+    /// 不知道模块版本（测试里直接塞的 reactor）时照旧算 reactor 模块。
+    fn reactor_pom_for(&self, coord: &Coord, version: &str) -> Option<&PathBuf> {
+        let pom = self.reactor.get(coord)?;
+        match self.reactor_versions.get(pom) {
+            Some(module_version) if !version.is_empty() && module_version != version => None,
+            _ => Some(pom),
+        }
     }
 
     /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本，候选只看本地仓库里的
@@ -1737,12 +1769,22 @@ impl Resolver {
             group: group.to_owned(),
             artifact: artifact.to_owned(),
         };
-        if self.reactor.contains_key(&coord) {
-            // reactor 里的模块不看本地仓库，版本号也用不上：照旧取第一个界
-            return ranges
-                .first()
-                .and_then(|(lower, upper)| lower.as_ref().or(upper.as_ref()))
-                .map_or_else(|| spec.to_owned(), |(v, _)| v.clone());
+        if let Some(pom) = self.reactor.get(&coord) {
+            match self.reactor_versions.get(pom) {
+                // reactor 里的模块不看本地仓库：版本落在区间里就用模块自己的版本
+                Some(version) if ranges.iter().any(|range| in_range(version, range)) => {
+                    return version.clone();
+                }
+                // 版本不在区间里：照常从本地仓库解析，交给 Maven 按区间下载
+                Some(_) => {}
+                // 不知道模块版本时照旧取第一个界
+                None => {
+                    return ranges
+                        .first()
+                        .and_then(|(lower, upper)| lower.as_ref().or(upper.as_ref()))
+                        .map_or_else(|| spec.to_owned(), |(v, _)| v.clone());
+                }
+            }
         }
         let in_range_versions: Vec<String> = self
             .local_versions(group, artifact)
@@ -1767,10 +1809,18 @@ impl Resolver {
             group: group.to_owned(),
             artifact: artifact.to_owned(),
         };
-        if self.reactor.contains_key(&coord) {
-            return spec.to_owned();
-        }
         let release = spec == "RELEASE";
+        if let Some(pom) = self.reactor.get(&coord) {
+            match self.reactor_versions.get(pom) {
+                // 模块自己的版本符合要求（`RELEASE` 不算 SNAPSHOT）：用它
+                Some(version) if !release || !version.ends_with("-SNAPSHOT") => {
+                    return version.clone();
+                }
+                // 不符合时照常从本地仓库找
+                Some(_) => {}
+                None => return spec.to_owned(),
+            }
+        }
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
         let recorded: Vec<String> = std::fs::read_dir(&dir)
             .into_iter()
@@ -1866,7 +1916,7 @@ impl Resolver {
     }
 
     fn pom_for(&self, coord: &Coord, version: &str) -> PathBuf {
-        match self.reactor.get(coord) {
+        match self.reactor_pom_for(coord, version) {
             Some(path) => path.clone(),
             None => self.repo_pom(&coord.group, &coord.artifact, version),
         }
@@ -2466,7 +2516,9 @@ impl Resolver {
         while let Some(pending) = queue.pop_front() {
             // 老构件在本地仓库里可能只有指向新坐标的 relocation POM：和 Maven 一样改按新坐标找
             let (coord, version) = if pending.system_path.is_some()
-                || self.reactor.contains_key(&pending.dep.coord())
+                || self
+                    .reactor_pom_for(&pending.dep.coord(), &pending.version)
+                    .is_some()
             {
                 (pending.dep.coord(), pending.version.clone())
             } else {
@@ -2534,7 +2586,7 @@ impl Resolver {
                     },
                 );
                 continue;
-            } else if let Some(pom) = self.reactor.get(&coord).cloned() {
+            } else if let Some(pom) = self.reactor_pom_for(&coord, &version).cloned() {
                 // `<type>test-jar</type>` 和 `<classifier>tests</classifier>` 都是测试代码的 jar
                 let test_jar =
                     kind == "test-jar" || pending.dep.classifier.as_deref() == Some("tests");
@@ -3333,6 +3385,8 @@ fn import_once(
     let mut resolver = Resolver {
         repo: repo.to_path_buf(),
         reactor: FxHashMap::default(),
+        reactor_versions: FxHashMap::default(),
+        reactor_missing: FxHashMap::default(),
         cache: FxHashMap::default(),
         messages: Vec::new(),
         missing: FxHashSet::default(),
@@ -3390,7 +3444,9 @@ fn import_once(
         };
         let mut dependencies = Vec::new();
         let resolved = resolver.resolve_dependencies(&eff);
-        let module_missing = resolver.missing_hits > missing_before;
+        // 有效 POM 在索引阶段已经读过：那时这个模块的缺件次数单独记在 reactor_missing 里
+        let module_missing =
+            resolver.missing_hits > missing_before || resolver.reactor_missing.contains_key(pom);
         let listed = cli_lists
             .filter(|_| module_missing)
             .map(|lists| lists.get(&eff.dir));
@@ -3402,7 +3458,7 @@ fn import_once(
                     group: dep.group.clone(),
                     artifact: dep.artifact.clone(),
                 };
-                let target = if let Some(module_pom) = resolver.reactor.get(&coord) {
+                let target = if let Some(module_pom) = resolver.reactor_pom_for(&coord, &dep.version) {
                     let Some(&id) = module_index.get(module_pom.as_path()) else {
                         continue;
                     };
@@ -3777,6 +3833,8 @@ mod tests {
         Resolver {
             repo,
             reactor: FxHashMap::default(),
+            reactor_versions: FxHashMap::default(),
+            reactor_missing: FxHashMap::default(),
             cache: FxHashMap::default(),
             messages: Vec::new(),
             missing: FxHashSet::default(),
@@ -5469,6 +5527,43 @@ mod tests {
                 ..
             }]
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 模块依赖同 G:A、不同版本的构件：
+    /// 它是普通依赖，要从仓库解析，jar 和它的传递依赖都要进类路径，不能被当成模块自己丢掉。
+    #[test]
+    fn dependency_on_same_coordinates_with_another_version_is_not_reactor_module() {
+        let dir = temp_dir("self-dependency");
+        let repo = dir.join("repo");
+        install_version(&repo, "extra", "1", "");
+        install_version(
+            &repo,
+            "app",
+            "2",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>extra</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        write(
+            &dir.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging><modules><module>app</module></modules></project>",
+        );
+        write(
+            &dir.join("app/pom.xml"),
+            "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>app</artifactId>\
+             <version>2</version></dependency></dependencies></project>",
+        );
+        let setup = ResolvedSetup {
+            repo,
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let import = import_with(&dir.join("pom.xml"), false, None, &setup).unwrap();
+        let libraries: Vec<&str> = import.libraries.iter().map(|lib| lib.name.as_str()).collect();
+        assert!(libraries.contains(&"g:app:2"), "{libraries:?}");
+        assert!(libraries.contains(&"g:extra:1"), "{libraries:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
