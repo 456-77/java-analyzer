@@ -247,6 +247,59 @@ fn known_annotation(
     })
 }
 
+/// `class` 或它的成员上的注解 `annotation`（`ClassData` 里的写法）会不会是 Lombok 的。不会的只有名字和 Lombok 的一样、
+/// 实际来自别处的。规则同 Lombok 的 `TypeResolver`：先看单个导入，再看 `lombok` 的按需导入有没有被这个文件里的
+/// 声明遮住；它看不到同一个包里别的文件声明的注解。
+pub(crate) fn may_be_lombok(
+    annotation: &str,
+    class: &ast::TypeDecl,
+    imports: &Imports<'_>,
+) -> bool {
+    let last = annotation.rsplit(['.', '$']).next().unwrap_or(annotation);
+    // `@RequiredArgsConstructor` 也认别的库的 `@NonNull`
+    if last == "NonNull" || !is_lombok_name(last) {
+        return true;
+    }
+    let first = SmolStr::new(annotation.split(['.', '$']).next().unwrap_or(annotation));
+    let in_lombok = |segments: &[SmolStr]| segments.first().is_some_and(|s| s == "lombok");
+    if first == "lombok" {
+        return true;
+    }
+    let by_name = imports.by_name();
+    if let Some(import) = by_name.single.get(&first) {
+        return import.is_none_or(|import| in_lombok(&import.segments));
+    }
+    // `@other.Value`
+    if !is_lombok_name(&first) {
+        return false;
+    }
+    let mut from = class.syntax().clone();
+    for node in class.syntax().ancestors() {
+        // 方法体（和 `case 1:` 后面的语句）里的声明只遮住它后面的语句。并排的类遮不住：Lombok 从类直接
+        // 往上走到方法时不看方法体
+        let in_block = matches!(node.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE);
+        let beside = in_block && ast::TypeDecl::cast(from.clone()).is_some();
+        if !beside
+            && node
+                .children()
+                .take_while(|child| !in_block || *child != from)
+                .filter_map(ast::TypeDecl::cast)
+                .any(|decl| decl.name().is_some_and(|name| name.text() == first))
+        {
+            return false;
+        }
+        from = node.clone();
+        if let Some(file) = ast::CompilationUnit::cast(node) {
+            return !by_name.on_demand.is_empty()
+                || file
+                    .package()
+                    .and_then(|p| p.name())
+                    .is_some_and(|name| in_lombok(&name.segments()));
+        }
+    }
+    true
+}
+
 fn segments(annotation: &ast::Annotation) -> Vec<SmolStr> {
     annotation.name().map(|n| n.segments()).unwrap_or_default()
 }

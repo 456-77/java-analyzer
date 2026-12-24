@@ -396,6 +396,10 @@ impl Ctx<'_> {
             );
         }
 
+        lombok.class = data.annotations.clone();
+        lombok.retain(|annotation| {
+            crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
+        });
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config) {
             // 用户自己写了一部分的同名成员类型（定制的构建器）：只补缺的成员
