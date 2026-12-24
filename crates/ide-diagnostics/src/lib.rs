@@ -17910,6 +17910,132 @@ class G extends A<String> { @Override void f(String s) { } }
         assert_eq!(clashes, ["f", "f"], "{diags:?}");
     }
 
+    /// name clash 比较声明处的擦除：`Base<T>.put(T)` 擦除成 `put(Object)`，和子类的
+    /// `put(List<Integer>)` 不冲突，哪怕代换后是 `put(List<String>)`；`T` 有 `List` 上界时
+    /// 才冲突。没有覆写的抽象方法照样要报缺少实现。
+    #[test]
+    fn name_clash_compares_declared_erasures() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+class Base<T> { void put(T t) { } void all(T[] t) { } }
+class Overloads extends Base<List<String>> {
+    void put(List<Integer> l) { }
+    void all(List<Integer>[] l) { }
+}
+class Middle<U> extends Base<List<U>> { }
+class Indirect extends Middle<String> { void put(List<Integer> l) { } }
+
+class Bounded<T extends List<?>> { void put(T t) { } }
+class Clash extends Bounded<List<String>> { void put(List<Integer> l) { } }
+class Overrider extends Base<List<String>> { @Override void put(List<String> l) { } }
+class Below extends Overrider { void put(List<Integer> l) { } }
+
+interface Sink<T> { void put(T t); }
+abstract class Partial implements Sink<List<String>> { public void put(List<Integer> l) { } }
+class Missing implements Sink<List<String>> { public void put(List<Integer> l) { } }
+class Both implements Sink<List<String>> {
+    public void put(List<Integer> l) { }
+    public void put(List<String> l) { }
+}
+class Raw implements Sink<List<String>> { public void put(List l) { } }
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code != DiagnosticCode::RawType)
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::NameClash, "put"),
+                (DiagnosticCode::NameClash, "put"),
+                (DiagnosticCode::MissingImplementation, "Missing"),
+                (DiagnosticCode::NameClash, "put"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 声明的方法覆写的方法也参与 name clash：`put(List<String>)` 覆写 `First<T>.put(T)`，
+    /// `Second<U>.put(U)` 同样擦除成 `put(Object)`。两个都覆写了就不冲突。
+    #[test]
+    fn overridden_method_clashes_with_another_supertype() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+interface First<T> { void put(T t); }
+interface Second<U> { void put(U u); }
+abstract class Different implements First<List<String>>, Second<List<Integer>> { public void put(List<String> l) { } }
+class Same implements First<String>, Second<String> { public void put(String s) { } }
+class Erased implements First<List<String>>, Second<List<Integer>> { public void put(List l) { } }
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code != DiagnosticCode::RawType)
+            .collect();
+        assert_eq!(
+            errors,
+            [&(DiagnosticCode::NameClash, "put".to_string())],
+            "{diags:?}"
+        );
+    }
+
+    /// 父类里只是擦除后相同的重载不算实现，真正的实现访问级别更窄时照常报在类上；没有继承到的
+    /// 私有方法、重新声明成抽象的方法不算。
+    #[test]
+    fn inherited_overload_is_not_an_implementation() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+interface Sink<T> { void put(T t); }
+abstract class Partial implements Sink<List<String>> { public void put(List<Integer> l) { } }
+class Missing extends Partial { }
+
+abstract class Generic<U> implements Sink<U> { public void put(List<String> l) { } }
+class Implemented extends Generic<List<String>> { }
+
+class Narrow<T> { void put(T t) { } }
+class Weaker extends Narrow<List<String>> implements Sink<List<String>> {
+    public void put(List<Integer> l) { }
+}
+class Hidden<T> { private void put(T t) { } }
+abstract class NotInherited extends Hidden<List<String>> implements Sink<List<String>> {
+    public void put(List<Integer> l) { }
+}
+class Unrelated { void put(List<Integer> l) { } }
+abstract class Widened extends Unrelated implements Sink<List<String>> {
+    @Override public void put(List<Integer> l) { }
+}
+
+class Values { List<String> values() { return null; } }
+abstract class Redeclared extends Values { @Override abstract java.util.ArrayList<String> values(); }
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                !matches!(
+                    code,
+                    DiagnosticCode::UnusedPrivateMember | DiagnosticCode::UnusedParameter
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::MissingImplementation, "Missing".to_string()),
+                (DiagnosticCode::InvalidOverride, "Weaker".to_string()),
+            ],
+        );
+    }
+
     /// #527：类型参数只能由 lambda / 方法引用的形参类型推断、又没有函数式接口上界时，
     /// javac 推断失败；有目标类型或显式类型实参时是合法的，lambda 的类型也不能是 `?`。
     #[test]

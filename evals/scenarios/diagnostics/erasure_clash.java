@@ -33,9 +33,33 @@ class ReturnTypes {
     List<Integer> /*@returns*/f(List<Integer> l) { return null; }
 }
 
+class Box<T> {
+    void put(T t) {}
+}
+
+// 比较声明处的擦除：Box.put 擦除成 put(Object)，和 put(List<Integer>) 只是重载
+class Overload extends Box<List<String>> {
+    void put(List<Integer> l) {}
+}
+
+class ObjectClash extends Box<List<String>> {
+    void /*@object*/put(Object o) {}
+}
+
+interface Sink<T> {
+    void put(T t);
+}
+
+// 重载没有实现接口的方法
+class /*@missing*/NotImplemented implements Sink<List<String>> {
+    public void put(List<Integer> l) {}
+}
+
 //? diag name-clash same
 //? diag name-clash raw
 //? diag name-clash inherited
 //? diag name-clash static
 //? diag name-clash returns
+//? diag name-clash object
+//? diag missing-implementation missing
 //? diag exact

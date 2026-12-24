@@ -3793,6 +3793,14 @@ fn method_clashes(
             {
                 continue;
             }
+            // javac 比较的是声明处的擦除：`A<T>.f(T)` 擦除成 `f(Object)`，在 `A<List<String>>`
+            // 的子类里和 `f(List<Integer>)` 只是重载。声明的方法覆写了的方法也要比较
+            if !same_declared_erasure(db, a.id, b.id)
+                && !(declared_a && overridden_clashes(db, a, b))
+                && !(declared_b && overridden_clashes(db, b, a))
+            {
+                continue;
+            }
             // 同一个类里形参完全相同是重复定义（[`duplicate_methods`]），不是 name clash
             if declared_a && declared_b && a.params == b.params {
                 continue;
@@ -3820,6 +3828,47 @@ fn method_clashes(
             ));
         }
     }
+}
+
+/// 两个方法的形参在声明处擦除后相同，类和方法自己的类型参数都擦除成上界。
+fn same_declared_erasure(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
+    let erased = |method: MethodId| {
+        let platform = hir::Platform::of_class(db, method.class);
+        method_sig(db, method)
+            .params
+            .iter()
+            .map(|param| param.erasure(db, platform).display_qualified(db))
+            .collect::<Vec<_>>()
+    };
+    erased(a) == erased(b)
+}
+
+/// `own` 覆写的某个方法和 `other` 在声明处擦除后相同：`C implements A<List<String>>,
+/// B<List<Integer>>` 的 `put(List<String>)` 覆写 `A<T>.put(T)`，它和 `B<U>.put(U)` 都擦除成
+/// `put(Object)`。
+fn overridden_clashes(db: &dyn Db, own: &InheritedMethod, other: &InheritedMethod) -> bool {
+    !own.flags.is_static()
+        && overridden_methods(db, own.id)
+            .methods
+            .iter()
+            .any(|o| same_declared_erasure(db, o.method, other.id))
+}
+
+/// `concrete` 只是代换之后再擦除才和 `abstract_method` 相同，并没有实现它：
+/// `put(List<Integer>)` 对 `I<List<String>>` 的 `put(T)`。[`method_clashes`] 不报这样的一对。
+/// 除了 `class` 自己的方法，只看继承了抽象方法的非泛型父类里的。
+fn is_unrelated_overload(
+    db: &dyn Db,
+    class: ClassId,
+    concrete: &InheritedMethod,
+    abstract_method: &InheritedMethod,
+) -> bool {
+    let owner = concrete.owner;
+    (owner == class
+        || (class_header(db, owner).is_some_and(|data| data.type_params.is_empty())
+            && hir::all_supers(db, owner).contains(&abstract_method.owner)))
+        && !same_declared_erasure(db, concrete.id, abstract_method.id)
+        && certainly_not_overriding(db, concrete.id, abstract_method.id)
 }
 
 /// 父类里的具体方法在它自己的类里已经覆写了抽象方法（javac `MethodSymbol.overrides` 的
@@ -3939,6 +3988,7 @@ fn unimplemented_abstract_methods(
                         && !c.owner_is_interface
                         && is_inherited(db, class, c)
                         && inherited_implements(db, platform, c, m)
+                        && !is_unrelated_overload(db, class, c, m)
                 })
                 && !implemented_in_superclass(db, platform, class, methods, m)
         })
@@ -4132,13 +4182,25 @@ fn inherited_implementation_problem(
         {
             continue;
         }
-        let Some(implementation) = methods.iter().find(|m| {
+        let mut candidates = methods.iter().filter(|m| {
             !m.owner_is_interface
                 && m.name == abstract_method.name
                 && m.keys == abstract_method.keys
-        }) else {
+        });
+        let Some(mut implementation) = candidates.next() else {
             continue;
         };
+        // 类自己的重载挡不住父类里真正的实现
+        if implementation.owner == class
+            && is_unrelated_overload(db, class, implementation, abstract_method)
+        {
+            let Some(inherited) = candidates.find(|m| {
+                is_inherited(db, class, m) && m.same_params(db, platform, abstract_method)
+            }) else {
+                continue;
+            };
+            implementation = inherited;
+        }
         if implementation.owner == class || implementation.is_abstract() {
             continue;
         }
