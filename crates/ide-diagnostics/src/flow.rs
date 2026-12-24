@@ -568,9 +568,7 @@ fn first_line_range(node: &SyntaxNode) -> TextRange {
 fn check_callable(node: &SyntaxNode, constants: &BoolConstants, out: &mut Vec<Diagnostic>) {
     let (body, needs_value, name_range) = if let Some(method) = ast::MethodDecl::cast(node.clone())
     {
-        let returns_value = method
-            .return_type()
-            .is_some_and(|ty| ty.syntax().text().to_string().trim() != "void");
+        let returns_value = method.return_type().is_some_and(|ty| !ty.is_void());
         (
             method.body(),
             returns_value,

@@ -217,9 +217,27 @@ pub(super) fn member_rest(p: &mut Parser<'_>, m: Marker, has_modifiers: bool) {
         return;
     }
 
-    if p.at(T![void]) {
+    // `<T> @A void m()`：类型参数后面的注解也可以接 void
+    let skipped = types::skip_annotations(p, 0);
+    if p.nth(skipped) == T![void] {
+        let void = p.pos() + skipped;
         let t = p.start();
-        p.bump(T![void]);
+        while p.at(T![@]) {
+            annotation(p);
+        }
+        // 前瞻只配对括号；注解实参有语法错误时，注解会在 `)` 之前结束。剩下的实参不是成员，跳过
+        if p.pos() < void {
+            let rest = p.start();
+            while p.pos() < void {
+                p.bump_any();
+            }
+            rest.complete(p, ERROR);
+        }
+        if !p.expect(T![void]) {
+            t.abandon(p);
+            m.complete(p, ERROR);
+            return;
+        }
         t.complete(p, PRIMITIVE_TYPE);
     } else if types::at_type_start(p) {
         types::type_(p);

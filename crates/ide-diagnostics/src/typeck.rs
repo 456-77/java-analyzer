@@ -2929,7 +2929,7 @@ fn return_values(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     continue;
                 }
                 match method.return_type() {
-                    Some(ty) => ty.syntax().text() != "void",
+                    Some(ty) => !ty.is_void(),
                     None => continue,
                 }
             }
@@ -7843,7 +7843,8 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if matches!(
             node.kind(),
             SyntaxKind::MODIFIER_LIST | SyntaxKind::ENUM_CONSTANT | SyntaxKind::TYPE_PARAM
-        ) {
+        ) || ast::Type::cast(node.clone()).is_some_and(|ty| ty.is_void())
+        {
             repeated_annotation_checks(db, sema, file, &node, out);
         }
         if let Some(field) = ast::FieldDecl::cast(node.clone()) {

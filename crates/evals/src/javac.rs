@@ -521,7 +521,7 @@ fn to_void(root: &SyntaxNode, _: &str) -> Vec<(TextRange, String)> {
         .filter_map(ast::MethodDecl::cast)
         .filter(|method| method.body().is_some())
         .filter_map(|method| method.return_type())
-        .filter(|ty| ty.syntax().text() != "void")
+        .filter(|ty| !ty.is_void())
         .map(|ty| (ty.syntax().text_range(), "void".to_owned()))
         .collect()
 }

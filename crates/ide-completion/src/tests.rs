@@ -1159,6 +1159,14 @@ fn javadoc_block_tags_follow_the_declaration() {
         "{shown:?}"
     );
     assert!(!shown.contains(&"return"), "{shown:?}");
+    let items = complete(
+        "class Main {\n    /**\n     * @$0\n     */\n    <T> @Deprecated void f(T a) {}\n}\n",
+    );
+    let shown = labels(&items);
+    assert!(
+        shown.contains(&"param") && !shown.contains(&"return"),
+        "{shown:?}"
+    );
 
     let items =
         complete("class Main {\n    /**\n     * @$0\n     */\n    int f() { return 0; }\n}\n");

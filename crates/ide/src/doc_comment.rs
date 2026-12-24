@@ -33,10 +33,7 @@ fn tags_for(decl: &syntax::SyntaxNode) -> Vec<String> {
             }
             tags.extend(type_params);
             if let Some(method) = ast::MethodDecl::cast(decl.clone()) {
-                if method
-                    .return_type()
-                    .is_some_and(|t| t.syntax().text() != "void")
-                {
+                if method.return_type().is_some_and(|t| !t.is_void()) {
                     tags.push("@return".to_owned());
                 }
             }

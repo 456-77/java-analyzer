@@ -561,6 +561,13 @@ impl PrimitiveType {
     }
 }
 
+impl Type {
+    /// 返回类型 `void`，前面可以有注解：`<T> @A void m()`。
+    pub fn is_void(&self) -> bool {
+        matches!(self, Type::PrimitiveType(it) if it.keyword().is_some_and(|t| t.kind() == SyntaxKind::VOID_KW))
+    }
+}
+
 impl ClassType {
     pub fn qualifier(&self) -> Option<ClassType> {
         support::child(&self.syntax)

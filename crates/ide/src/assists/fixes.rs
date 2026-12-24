@@ -106,7 +106,13 @@ pub(super) fn expected_type_text(ctx: &AssistCtx<'_>, expr: &SyntaxNode) -> Opti
                 }
                 ast::MethodDecl::cast(a).map(Some)
             })??;
-            Some(method.return_type()?.syntax().text().to_string())
+            let ty = method.return_type()?;
+            // `<T> @A void m()` 的注解也在类型节点里
+            Some(if ty.is_void() {
+                "void".to_owned()
+            } else {
+                ty.syntax().text().to_string()
+            })
         }
         SyntaxKind::IF_STMT | SyntaxKind::WHILE_STMT | SyntaxKind::DO_WHILE_STMT => {
             Some("boolean".to_owned())

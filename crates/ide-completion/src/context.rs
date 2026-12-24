@@ -1743,7 +1743,7 @@ fn doc_owner(node: &SyntaxNode) -> DocOwner {
             let returns_void = node
                 .children()
                 .find_map(ast::Type::cast)
-                .is_some_and(|ty| ty.syntax().text().to_string().trim() == "void");
+                .is_some_and(|ty| ty.is_void());
             DocOwner::Method {
                 returns_value: !returns_void,
             }

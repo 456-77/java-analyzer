@@ -168,9 +168,7 @@ fn decl_lines(text: &str) -> Vec<DeclLines> {
     for node in unit.syntax().descendants() {
         let (name, body, returns_nothing, header) =
             if let Some(method) = ast::MethodDecl::cast(node.clone()) {
-                let void = method
-                    .return_type()
-                    .is_some_and(|ty| ty.syntax().to_string().trim() == "void");
+                let void = method.return_type().is_some_and(|ty| ty.is_void());
                 (method.name(), method.body(), void, None)
             } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
                 let header = ctor.name().map(|n| n.syntax().text_range().start());

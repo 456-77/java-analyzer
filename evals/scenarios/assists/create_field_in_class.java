@@ -13,6 +13,10 @@ class Main {
         System.out.println(max + tag + n);
         System.out.println(repo./*@f5*/size);
     }
+
+    <T> @Deprecated void tagged(Repo repo) {
+        return repo./*@f6*/last;
+    }
 }
 
 //- /app/Repo.java
@@ -38,3 +42,4 @@ public class Helper {
 //? assist create_field_in_class f3 ; has "    public static String prefix;"
 //? assist create_field_in_class f4 ; has "interface Limits {\n\n    int DEFAULT = 0;\n}"
 //? assist create_field_in_class f5 ; has "    Object size;"
+//? assist create_field_in_class f6 ; has "    Object last;"

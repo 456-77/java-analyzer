@@ -530,6 +530,20 @@ class A {
         assert_eq!(methods, ["first:true", "annotated:true", "after:false"]);
     }
 
+    /// 注解实参有语法错误时，剩下的实参不能变成字段（否则重命名会改到注解里）。
+    #[test]
+    fn broken_annotation_before_void_keeps_the_method() {
+        let parse = CompilationUnit::parse("class A { <T> @B(a = 1 b = 2) void f() {} int b; }");
+        assert!(!parse.errors().is_empty());
+        let names: Vec<_> = parse
+            .syntax_node()
+            .descendants()
+            .filter_map(ast::Name::cast)
+            .map(|name| name.syntax().text().to_string())
+            .collect();
+        assert_eq!(names, ["A", "T", "f", "b"]);
+    }
+
     #[test]
     fn module_info() {
         check_ok(
@@ -651,6 +665,9 @@ class A {
             "class A { int @B([) [] x; }",
             "class A { Object x = new int @B(#) [1]; }",
             "class A { List<@B(#) ?> x; }",
+            "class A { <T> @B(a = 1 b = 2) void f() {} }",
+            "class A { <T> @B([) void f() {} }",
+            "class A { <T> @B(new C() { ) void f() {} } }",
         ] {
             check_lossless(text);
         }
