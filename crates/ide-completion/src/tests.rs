@@ -1316,6 +1316,30 @@ class Main {
     assert!(alpine < alpha);
 }
 
+/// 生成的构建器也叫 `Builder` 时，`@Builder.` 后面补的仍然是注解的成员类型。
+#[test]
+fn annotation_qualifier_ignores_generated_builder() {
+    let items = complete(
+        r#"
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {
+    String builderClassName() default "";
+    @interface Default {}
+}
+//- /app/Team.java
+package app;
+import lombok.Builder;
+@lombok.Builder(builderClassName = "Builder")
+class Team {
+    @Builder.$0
+    int size = 1;
+}
+"#,
+    );
+    assert!(labels(&items).contains(&"Default"), "{:?}", labels(&items));
+}
+
 /// 注解参数位置补元素名（`@Transactional(|` 要给 `rollbackFor`，不是类里的方法）。
 #[test]
 fn annotation_arg_element_names() {

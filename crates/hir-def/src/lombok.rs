@@ -440,6 +440,12 @@ pub struct LombokConfig {
     pub log_field_name: Option<String>,
     /// `lombok.log.custom.declaration`（`@CustomLog` 的日志器）：`[日志器类型 ]工厂类型.方法(参数)`
     pub log_custom_declaration: Option<String>,
+    /// `lombok.builder.className`：构建器类名的模板，`*` 换成被构建的类型名
+    pub builder_class_name: Option<String>,
+    /// `lombok.fieldNameConstants.innerTypeName`
+    pub constants_type_name: Option<String>,
+    /// `lombok.fieldNameConstants.uppercase`：`firstName` 的常量叫 `FIRST_NAME`
+    pub uppercase_constants: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
 }
@@ -470,6 +476,9 @@ impl LombokConfig {
                     "lombok.getter.noisprefix" => self.no_is_prefix = false,
                     "lombok.log.fieldname" => self.log_field_name = None,
                     "lombok.log.custom.declaration" => self.log_custom_declaration = None,
+                    "lombok.builder.classname" => self.builder_class_name = None,
+                    "lombok.fieldnameconstants.innertypename" => self.constants_type_name = None,
+                    "lombok.fieldnameconstants.uppercase" => self.uppercase_constants = false,
                     _ => {}
                 }
                 continue;
@@ -483,6 +492,7 @@ impl LombokConfig {
             } else {
                 continue;
             };
+            let raw = value;
             let value = value.trim_matches('"');
             let flag = value.eq_ignore_ascii_case("true");
             match (config_key(key).as_str(), op) {
@@ -502,10 +512,32 @@ impl LombokConfig {
                 ("lombok.log.custom.declaration", '=') if !value.is_empty() => {
                     self.log_custom_declaration = Some(value.to_owned())
                 }
+                // 空值等于没有配置；不是标识符的 `innerTypeName`（带引号的也是）Lombok 忽略这一行
+                ("lombok.builder.classname", '=') => {
+                    self.builder_class_name = (!value.is_empty()).then(|| value.to_owned())
+                }
+                ("lombok.fieldnameconstants.innertypename", '=')
+                    if raw.is_empty() || is_identifier(raw) =>
+                {
+                    self.constants_type_name = (!raw.is_empty()).then(|| raw.to_owned())
+                }
+                ("lombok.fieldnameconstants.uppercase", '=') => self.uppercase_constants = flag,
                 _ => {}
             }
         }
     }
+
+    fn builder_template(&self) -> &str {
+        self.builder_class_name.as_deref().unwrap_or("*Builder")
+    }
+}
+
+fn is_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        && syntax::SyntaxKind::from_keyword(name).is_none()
 }
 
 /// 把配置键转成小写再比较，和 Lombok 查键用的 `String.CASE_INSENSITIVE_ORDER` 一致：键都是 ASCII，
@@ -908,10 +940,13 @@ fn singular_of(annotations: &[SmolStr], plural: &str) -> Option<Option<String>> 
     Some(explicit.or_else(|| singularize(plural)))
 }
 
-/// 构建器在哪个注解上、默认叫什么、`build()` 返回什么。
+/// 构建器在哪个注解上、类名怎么来、`build()` 返回什么。
 struct BuilderSpec<'a> {
     annotations: &'a [SmolStr],
-    default_name: String,
+    /// 类名模板，注解上没写 `builderClassName` 时用
+    template: &'a str,
+    /// 模板里的 `*` 换成的类型名
+    type_name: String,
     /// 构建器类的类型参数：类上的 `@Builder` 是类的类型参数，静态方法上的是方法的类型参数
     type_params: Vec<TypeParamData>,
     build_ret: TypeRef,
@@ -1092,8 +1127,8 @@ fn add_builder(
     const KIND: &str = "Builder";
     let ann = spec.annotations;
     let class_name = text_option(ann, KIND, "builderClassName")
-        .map(str::to_owned)
-        .unwrap_or(spec.default_name);
+        .unwrap_or(spec.template)
+        .replace('*', &spec.type_name);
     let access = level(ann, KIND, "access")
         .and_then(Level::bits)
         .unwrap_or(Modifiers::PUBLIC);
@@ -1155,7 +1190,13 @@ fn fresh_type_param(base: &str, taken: &[TypeParamData]) -> Name {
 /// `@SuperBuilder` 的子类构建器继承的父类构建器：`extends Parent<String>` 时是
 /// `Parent.ParentBuilder<String, C, B>`。和 Lombok 一样只看 `extends` 子句的写法，
 /// 不看父类有没有 `@SuperBuilder`（没有时 Lombok 生成的代码本身就编译不过）。
-fn parent_builder(superclass: Option<&TypeRef>, c: &Name, b: &Name) -> Option<TypeRef> {
+/// 父类构建器的类名也按子类看到的 `lombok.config` 算。
+fn parent_builder(
+    superclass: Option<&TypeRef>,
+    template: &str,
+    c: &Name,
+    b: &Name,
+) -> Option<TypeRef> {
     let TypeRef::Path(segments) = superclass? else {
         return None;
     };
@@ -1169,7 +1210,7 @@ fn parent_builder(superclass: Option<&TypeRef>, c: &Name, b: &Name) -> Option<Ty
     args.push(type_var(c));
     args.push(type_var(b));
     path.push(crate::data::PathSegment {
-        name: Name::new(format!("{}Builder", last.name)),
+        name: Name::new(template.replace('*', &last.name)),
         args,
     });
     Some(TypeRef::Path(path))
@@ -1194,11 +1235,12 @@ fn parent_builder(superclass: Option<&TypeRef>, c: &Name, b: &Name) -> Option<Ty
 fn add_super_builder(
     data: &mut ClassData,
     ann: &[SmolStr],
+    template: &str,
     params: Vec<BuilderParam>,
     out: &mut Vec<ClassData>,
 ) {
     const KIND: &str = "SuperBuilder";
-    let class_name = format!("{}Builder", data.name);
+    let class_name = template.replace('*', &data.name);
     let own = data.type_params.clone();
     let c = fresh_type_param("C", &own);
     let b = fresh_type_param("B", &own);
@@ -1223,7 +1265,7 @@ fn add_super_builder(
         type_params,
         data.decl,
     );
-    if let Some(parent) = parent_builder(data.superclass.as_ref(), &c, &b) {
+    if let Some(parent) = parent_builder(data.superclass.as_ref(), template, &c, &b) {
         builder.superclass = Some(parent);
     }
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
@@ -1294,13 +1336,36 @@ fn add_super_builder(
     out.push(builder);
 }
 
+/// Lombok 的 `camelCaseToConstant`：第一个之后的每个大写字母前都加 `_`（`aURL` 是 `A_U_R_L`），
+/// 逐字符转大写（`ß` 这样会变成多个字符的保持原样）。
+fn constant_name(field: &str) -> String {
+    let mut res = String::with_capacity(field.len() + 4);
+    for (i, c) in field.chars().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            res.push('_');
+        }
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(single), None) => res.push(single),
+            _ => res.push(c),
+        }
+    }
+    res
+}
+
 /// `@FieldNameConstants`：内部类 `Fields`，每个符合条件的字段一个同名的字符串常量（`asEnum` 时是枚举）。
-fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassData> {
+fn field_name_constants(
+    data: &ClassData,
+    input: &LombokInput,
+    config: &LombokConfig,
+) -> Option<ClassData> {
     let ann = &input.class;
     let bits = level(ann, "FieldNameConstants", "level")
         .unwrap_or(Level::Public)
         .bits()?;
-    let inner = text_option(ann, "FieldNameConstants", "innerTypeName").unwrap_or("Fields");
+    let inner = text_option(ann, "FieldNameConstants", "innerTypeName")
+        .or(config.constants_type_name.as_deref())
+        .unwrap_or("Fields");
     let as_enum = flag(ann, "FieldNameConstants", "asEnum");
     let only_included = flag(ann, "FieldNameConstants", "onlyExplicitlyIncluded");
     let binary: SmolStr = format!("{}${}", data.binary_name, inner).into();
@@ -1329,7 +1394,11 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
     let fields = names
         .iter()
         .map(|f| FieldData {
-            name: f.name.clone(),
+            name: if config.uppercase_constants {
+                Name::new(constant_name(&f.name))
+            } else {
+                f.name.clone()
+            },
             ty: if as_enum {
                 self_ty.clone()
             } else {
@@ -1337,11 +1406,8 @@ fn field_name_constants(data: &ClassData, input: &LombokInput) -> Option<ClassDa
             },
             flags: Modifiers(
                 constant_flags
-                    | if as_enum {
-                        Modifiers::ENUM_CONSTANT
-                    } else {
-                        Modifiers::SYNTHETIC
-                    },
+                    | Modifiers::SYNTHETIC
+                    | if as_enum { Modifiers::ENUM_CONSTANT } else { 0 },
             ),
             decl: f.decl,
             constant: (!as_enum).then(|| FieldConstant::Str(f.name.clone())),
@@ -1780,7 +1846,7 @@ pub(crate) fn apply(
 
     // `@FieldNameConstants`
     if has(&class_ann, "FieldNameConstants") {
-        generated.extend(field_name_constants(data, input));
+        generated.extend(field_name_constants(data, input, config));
     }
 
     // 构建器
@@ -1801,7 +1867,8 @@ pub(crate) fn apply(
         if class_builder {
             let spec = BuilderSpec {
                 annotations: &class_ann,
-                default_name: format!("{}Builder", data.name),
+                template: config.builder_template(),
+                type_name: data.name.to_string(),
                 type_params: data.type_params.clone(),
                 build_ret: generic.clone(),
                 decl: data.decl,
@@ -1809,7 +1876,13 @@ pub(crate) fn apply(
             };
             add_builder(data, spec, field_params(), &mut generated);
         } else if super_builder && data.kind == ClassKind::Class {
-            add_super_builder(data, &class_ann, field_params(), &mut generated);
+            add_super_builder(
+                data,
+                &class_ann,
+                config.builder_template(),
+                field_params(),
+                &mut generated,
+            );
         }
     }
     // 构造器 / 静态方法上的 `@Builder`
@@ -1817,9 +1890,9 @@ pub(crate) fn apply(
         let Some(m) = data.methods.get(info.idx).cloned() else {
             continue;
         };
-        let (default_name, build_ret, type_params) = if m.is_constructor {
+        let (type_name, build_ret, type_params) = if m.is_constructor {
             (
-                format!("{}Builder", data.name),
+                data.name.to_string(),
                 generic_self(data),
                 data.type_params.clone(),
             )
@@ -1831,11 +1904,7 @@ pub(crate) fn apply(
                     None => continue,
                 },
             };
-            (
-                format!("{}Builder", capitalize(name)),
-                m.ret.clone(),
-                m.type_params.clone(),
-            )
+            (capitalize(name), m.ret.clone(), m.type_params.clone())
         } else {
             continue;
         };
@@ -1858,7 +1927,8 @@ pub(crate) fn apply(
             .collect();
         let spec = BuilderSpec {
             annotations: &info.annotations,
-            default_name,
+            template: config.builder_template(),
+            type_name,
             type_params,
             build_ret,
             decl: m.decl,
@@ -1910,6 +1980,62 @@ mod tests {
         );
         config.apply_file("clear lombok.log.custom.declaration\n");
         assert_eq!(config.log_custom_declaration, None);
+    }
+
+    #[test]
+    fn lombok_config_names_of_generated_types() {
+        let mut config = super::LombokConfig::default();
+        assert_eq!(config.builder_template(), "*Builder");
+        config.apply_file(
+            "lombok.builder.className = Make*\n\
+             lombok.fieldNameConstants.innerTypeName = Columns\n\
+             lombok.fieldNameConstants.uppercase = TRUE\n",
+        );
+        assert_eq!(config.builder_template(), "Make*");
+        assert_eq!(config.constants_type_name.as_deref(), Some("Columns"));
+        assert!(config.uppercase_constants);
+        // Lombok 不认的值（不是标识符）不改变已有的配置
+        for value in ["my-Fields", "\"Cols\"", "class", "1st"] {
+            let before = config.clone();
+            config.apply_file(&format!(
+                "lombok.fieldNameConstants.innerTypeName = {value}\n"
+            ));
+            assert_eq!(config, before, "{value}");
+        }
+        // 空值和 `clear` 都回到默认的名字
+        let mut cleared = config.clone();
+        cleared.apply_file(
+            "lombok.builder.className =\n\
+             lombok.fieldNameConstants.innerTypeName =\n\
+             lombok.fieldNameConstants.uppercase = false\n",
+        );
+        assert_eq!(cleared, super::LombokConfig::default());
+        config.apply_file(
+            "clear lombok.builder.className\n\
+             clear lombok.fieldNameConstants.innerTypeName\n\
+             clear lombok.fieldNameConstants.uppercase\n",
+        );
+        assert_eq!(config, super::LombokConfig::default());
+    }
+
+    #[test]
+    fn upper_case_constant_names() {
+        use super::constant_name;
+        let cases = [
+            ("firstName", "FIRST_NAME"),
+            ("x1", "X1"),
+            ("aURLValue", "A_U_R_L_VALUE"),
+            ("URL", "U_R_L"),
+            ("snake_case", "SNAKE_CASE"),
+            ("a_B", "A__B"),
+            ("_lead", "_LEAD"),
+            ("a1B2", "A1_B2"),
+            ("éCole", "É_COLE"),
+            ("straße", "STRAßE"),
+        ];
+        for (field, constant) in cases {
+            assert_eq!(constant_name(field), constant, "{field}");
+        }
     }
 
     /// Lombok 按不分大小写的方式查配置键（`ConfigurationKey` 的 `CASE_INSENSITIVE_ORDER`）；

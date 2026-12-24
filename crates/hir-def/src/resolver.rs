@@ -37,6 +37,9 @@ pub struct TypeScope {
     /// 名字出现的位置对应到声明下标的界限（不含）：局部类的声明下标小于它时可见
     /// （JLS §6.3，局部类只在声明之后可见）。`None` 表示不限制。
     pub decl_limit: Option<DeclIdx>,
+    /// 解析的是注解的名字：看不到 Lombok 生成的成员类型。Lombok 处理注解时它们还不存在，
+    /// 构建器叫 `Builder` 时类体里的 `@Builder.Default` 仍然是 import 进来的注解。
+    pub annotation_name: bool,
 }
 
 impl TypeScope {
@@ -47,6 +50,7 @@ impl TypeScope {
             method: None,
             in_class_header: false,
             decl_limit: None,
+            annotation_name: false,
         }
     }
 
@@ -57,6 +61,7 @@ impl TypeScope {
             method: None,
             in_class_header: false,
             decl_limit: None,
+            annotation_name: false,
         }
     }
 
@@ -295,7 +300,12 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
         }
         let skip_members = scope.in_class_header && Some(class) == scope.class;
         if !skip_members {
-            if let Some(found) = member_type(db, class, name) {
+            let hidden = |found: ClassId| {
+                scope.annotation_name
+                    && class_header(db, found)
+                        .is_some_and(|data| data.flags.contains(crate::Modifiers::SYNTHETIC))
+            };
+            if let Some(found) = member_type(db, class, name).filter(|found| !hidden(*found)) {
                 return Some(TypeNs::Class(found));
             }
         }

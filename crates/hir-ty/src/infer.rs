@@ -3031,6 +3031,7 @@ impl<'a> InferCtx<'a> {
                 method: None,
                 in_class_header: false,
                 decl_limit: Some(self.source.decl_limit(body.syntax().text_range().start())),
+                annotation_name: false,
             };
         }
         self.frames.push(Frame {

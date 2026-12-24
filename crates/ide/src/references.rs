@@ -7,7 +7,7 @@ use syntax::TextRange;
 
 use crate::{
     navigation::{definition_at, position_file},
-    rename::{accessor_origin, field_accessors},
+    rename::{accessor_origin, builder_fields, field_accessors},
     FileId, FilePosition,
 };
 
@@ -262,6 +262,11 @@ fn accessor_group(db: &dyn Db, def: &Definition) -> Vec<(Definition, UsageKind)>
             )
         })
         .collect();
+    res.extend(
+        builder_fields(db, field)
+            .into_iter()
+            .map(|(builder_field, _)| (Definition::Field(builder_field), UsageKind::Field)),
+    );
     // 字段排在最后：记录的访问器调用 `r.x()` 同时算对字段和访问器的引用，
     // 去重时保留更具体的访问器。
     res.push((Definition::Field(field), UsageKind::Field));

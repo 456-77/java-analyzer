@@ -171,6 +171,7 @@ fn add_delegates(db: &dyn Db, id: ClassId, data: &mut ClassData) {
         method: None,
         in_class_header: false,
         decl_limit: None,
+        annotation_name: false,
     };
     let own_scope = Absolutizer {
         db,

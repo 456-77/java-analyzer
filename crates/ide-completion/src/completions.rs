@@ -5,6 +5,7 @@ use hir::{
     is_accessible_via, item_tree, lookup_field, lookup_methods, member_type, package_classes,
     package_exists, resolve_qualified_class, resolve_type_path, subpackages, this_ty, ClassId,
     Definition, FieldCandidate, LocalData, LocalKind, MethodCandidate, Modifiers, Ty, TypeNs,
+    TypeScope,
 };
 use ide_db::{
     imports::{import_action, importable_name, insert_import, insert_static_import, ImportAction},
@@ -975,7 +976,11 @@ pub(crate) fn complete_qualified_type(
     location: TypeLocation,
 ) {
     let db = ctx.db;
-    match resolve_type_path(db, &ctx.scope, qualifier) {
+    let scope = TypeScope {
+        annotation_name: location == TypeLocation::Annotation,
+        ..ctx.scope
+    };
+    match resolve_type_path(db, &scope, qualifier) {
         Some(TypeNs::Class(class)) => nested_classes(acc, ctx, class, location, score::MEMBER),
         Some(TypeNs::TypeParam(_)) => {}
         None => {

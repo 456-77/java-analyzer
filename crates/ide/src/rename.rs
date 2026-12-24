@@ -248,6 +248,12 @@ fn check_renameable(db: &dyn Db, def: &Definition) -> Result<(), String> {
             // 合成成员的声明位置指向触发它的字段或类：只有能归到某个字段的访问器
             // 可以重命名（实际改的是字段），其余的（`builder()`、`build()`、日志器字段 …）不行
             match def {
+                Definition::Class(class)
+                    if class_data(db, *class)
+                        .is_some_and(|d| d.flags.contains(Modifiers::SYNTHETIC)) =>
+                {
+                    return Err(generated());
+                }
                 Definition::Method(method)
                     if is_synthetic_method(db, *method) && !is_constructor(db, *method) =>
                 {
@@ -323,11 +329,12 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
         return Vec::new();
     };
     let mut classes = vec![field.class];
-    classes.extend(hir::nested_class(
-        db,
-        field.class,
-        &format!("{}Builder", data.name),
-    ));
+    // 构建器的类名可以由 `lombok.config` 或 `builderClassName` 改掉，不按名字找
+    classes.extend(
+        data.nested
+            .iter()
+            .filter_map(|name| hir::nested_class(db, field.class, name)),
+    );
     let mut res = Vec::new();
     for class in classes {
         let Some(class_data) = class_data(db, class) else {
@@ -349,6 +356,45 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
                     },
                     kind,
                 ));
+            }
+        }
+    }
+    res
+}
+
+/// 手写的构建器里 Lombok 为字段 `field` 补的私有字段，以及它的名字比字段名多出的后缀
+/// （`@Singular` 映射的 `$key` / `$value`，`@Builder.Default` 的 `$value` / `$set`）。
+pub(crate) fn builder_fields(db: &dyn Db, field: FieldId) -> Vec<(FieldId, String)> {
+    let Some(data) = class_data(db, field.class) else {
+        return Vec::new();
+    };
+    let Some(field_data) = data.fields.get(field.idx as usize) else {
+        return Vec::new();
+    };
+    let mut res = Vec::new();
+    for class in data
+        .nested
+        .iter()
+        .filter_map(|name| hir::nested_class(db, field.class, name))
+    {
+        let Some(class_data) = class_data(db, class) else {
+            continue;
+        };
+        for (idx, f) in class_data.fields.iter().enumerate() {
+            // 静态的是 `@FieldNameConstants` 的常量
+            if f.decl.is_none()
+                || f.decl != field_data.decl
+                || !f.flags.contains(Modifiers::SYNTHETIC)
+                || f.flags.is_static()
+            {
+                continue;
+            }
+            if let Some(suffix) = f.name.strip_prefix(field_data.name.as_str()) {
+                let id = FieldId {
+                    class,
+                    idx: idx as u32,
+                };
+                res.push((id, suffix.to_owned()));
             }
         }
     }
@@ -825,6 +871,13 @@ pub(crate) fn rename(
                 for (accessor, kind) in field_accessors(db, *field) {
                     let accessor_name = kind.name_for(&renamed);
                     add_references_as(&Definition::Method(accessor), &accessor_name, &mut items);
+                }
+                for (builder_field, suffix) in builder_fields(db, *field) {
+                    add_references_as(
+                        &Definition::Field(builder_field),
+                        &format!("{new_name}{suffix}"),
+                        &mut items,
+                    );
                 }
             }
             // 记录组件的访问器与组件同名

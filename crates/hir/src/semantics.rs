@@ -448,6 +448,15 @@ impl<'db> Semantics<'db> {
         if let Some(limit) = limit {
             scope.decl_limit = Some(limit);
         }
+        scope.annotation_name = node
+            .ancestors()
+            .take_while(|n| {
+                matches!(
+                    n.kind(),
+                    SyntaxKind::NAME_REF | SyntaxKind::QUALIFIED_NAME | SyntaxKind::ANNOTATION
+                )
+            })
+            .any(|n| n.kind() == SyntaxKind::ANNOTATION);
         scope
     }
 
