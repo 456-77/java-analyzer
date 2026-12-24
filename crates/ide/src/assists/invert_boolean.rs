@@ -89,6 +89,17 @@ pub(crate) fn invert_boolean_edit(
     };
     for (file_id, edits) in &renamed.edits {
         for edit in edits {
+            if edit
+                .new_text
+                .strip_suffix(new_name)
+                .is_some_and(|qualifier| qualifier.ends_with('.'))
+            {
+                inv.problems.push(error(base_db::tr!(
+                    "已有的 `{new_name}` 会和新名字混淆，换一个名字",
+                    "`{new_name}` already names something else where the symbol is used; choose another name"
+                )));
+                continue;
+            }
             if edit.new_text != new_name {
                 // Lombok 访问器的调用点改成了别的访问器名
                 inv.problems.push(error(base_db::tr!(

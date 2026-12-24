@@ -137,7 +137,9 @@ returns edits for the requested document or range.
 
 - **Rename** in `ide/src/rename.rs` resolves the override chain and reuses reference search.
   Class renames update constructors and the matching Java file. Record component renames
-  include their accessors. Name conflicts and library declarations can block the operation.
+  include their accessors. A simple name that would resolve to another declaration after a
+  field or local rename is qualified (`this.n`, `Outer.this.n`, `Type.n`) by
+  `ide/src/rename/capture.rs`. Name conflicts and library declarations can block the operation.
 - **Assists** in `ide/src/assists.rs` and its submodules evaluate applicability at the cursor
   or selection and compute the edits. Diagnostic quick fixes share the same infrastructure.
 - **Formatting** in `ide/src/formatting.rs` handles indentation, spacing, blank lines, brace

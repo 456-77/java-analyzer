@@ -1608,6 +1608,53 @@ fn rename_local_variable() {
 }
 
 #[test]
+fn rename_field_qualifies_captured_references_in_other_files() {
+    let fx = fixture(
+        r#"
+//- /base/Base.java
+package base;
+public class Base {
+    protected static int co$0unt;
+    protected int size;
+}
+//- /app/Imported.java
+package app;
+import static base.Base.count;
+class Imported { int f(int n) { return count + n; } int g() { return count; } }
+//- /app/Sub.java
+package app;
+class Sub extends base.Base { int f(int n) { return count + n; } int g() { return count; } }
+"#,
+    );
+    let change = crate::rename::rename(&fx.db, position(&fx), "n").unwrap();
+    let files = apply_change(&fx, &change);
+    assert!(
+        files[0].1.contains("import static base.Base.n;"),
+        "{files:?}"
+    );
+    assert!(files[0]
+        .1
+        .contains("{ return base.Base.n + n; } int g() { return n; }"));
+    assert!(files[1]
+        .1
+        .contains("{ return Sub.n + n; } int g() { return n; }"));
+}
+
+#[test]
+fn rename_field_rejects_capture_it_cannot_qualify() {
+    // `Mid.n` hides the renamed field in `Sub`: neither `this.n` nor `super.n` reaches it
+    let fx = fixture(
+        r#"
+class Base { int co$0unt; }
+class Mid extends Base { int n; }
+class Sub extends Mid { int f() { return count + n; } }
+"#,
+    );
+    assert!(crate::rename::rename(&fx.db, position(&fx), "n").is_err());
+    assert!(crate::rename::rename(&fx.db, position(&fx), "m").is_ok());
+}
+
+#[test]
 fn rename_method_updates_overrides_and_callers() {
     let fx = fixture(
         r#"

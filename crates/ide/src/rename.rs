@@ -7,8 +7,13 @@
 //! - 字段：Lombok 生成的 getter / setter / wither / 构建器方法的调用，换成按新字段名生成的名字。
 //!   反过来，在这些生成的访问器上重命名等于重命名字段（`getName` → `getTitle` 把字段改成 `title`）。
 //!
+//! 改名后简单名会被局部变量、内层类的字段捕获的引用，加上 `this.`、`Outer.this.` 或类名限定
+//! （[`capture`]）。
+//!
 //! 冲突检查是保守的：只拦截确定会出错的情况（名字不合法、同一作用域里已有同名符号、
 //! 同一个类里已有参数类型擦除后相同的同名方法、目标在依赖库里）。
+
+mod capture;
 
 use base_db::Db;
 use hir::{
@@ -783,6 +788,8 @@ pub(crate) fn rename(
     };
 
     let mut file_renames = Vec::new();
+    // 改名后简单名会指向别的声明的引用，换成带限定的写法
+    let mut qualified = Vec::new();
     match &def {
         Definition::Method(method) => {
             check_overridden_renameable(db, *method)?;
@@ -860,6 +867,7 @@ pub(crate) fn rename(
         Definition::Field(field) => {
             add_declaration(&def, &mut items);
             add_references(&def, &mut items);
+            qualified = capture::field_rename(db, *field, &old_name, new_name)?;
             // Lombok 生成的访问器：调用点换成按新字段名生成的访问器名
             if let Some(field_data) =
                 class_data(db, field.class).and_then(|d| d.fields.get(field.idx as usize).cloned())
@@ -908,6 +916,9 @@ pub(crate) fn rename(
         Definition::Local(_) | Definition::TypeParam(_) => {
             add_declaration(&def, &mut items);
             add_references(&def, &mut items);
+            if let Definition::Local(local) = &def {
+                qualified = capture::local_rename(db, *local, new_name)?;
+            }
         }
         Definition::Package(_) => {
             return Err(base_db::tr!(
@@ -917,6 +928,8 @@ pub(crate) fn rename(
         }
     }
 
+    items.retain(|(file, range, _)| !qualified.iter().any(|(f, r, _)| f == file && r == range));
+    items.extend(qualified);
     let mut change = SourceChange::from_replacements(items);
     change.file_renames = file_renames;
     Ok(change)

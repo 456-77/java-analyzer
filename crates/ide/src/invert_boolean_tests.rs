@@ -516,3 +516,18 @@ class A {
 "#
     );
 }
+
+#[test]
+fn refuses_names_that_need_a_qualifier() {
+    let messages = problems(
+        r#"
+class A {
+    boolean notReady;
+    boolean f(boolean re$0ady) { return ready && notReady; }
+}
+"#,
+        "notReady",
+    );
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(!messages[0].contains("Lombok"), "{messages:?}");
+}
