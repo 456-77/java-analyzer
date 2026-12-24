@@ -297,6 +297,7 @@ impl Ctx<'_> {
             },
             decl: Some(decl_idx),
             is_source: true,
+            extend_origins: Vec::new(),
         };
 
         let extends: Vec<TypeRef> = decl
@@ -523,6 +524,7 @@ impl Ctx<'_> {
             targets: None,
             decl: Some(decl_idx),
             is_source: true,
+            extend_origins: Vec::new(),
         };
         let mut lombok = crate::lombok::LombokInput::default();
         let members = cu.syntax().children().filter_map(ast::Member::cast);
@@ -630,6 +632,7 @@ impl Ctx<'_> {
             targets: None,
             decl: Some(decl_idx),
             is_source: true,
+            extend_origins: Vec::new(),
         };
         let mut lombok = crate::lombok::LombokInput::default();
         self.lower_members(

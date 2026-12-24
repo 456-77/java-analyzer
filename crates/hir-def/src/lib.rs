@@ -6,6 +6,7 @@
 mod binary;
 mod binary_nullness;
 mod data;
+mod extend_pojo;
 mod index;
 mod library_decls;
 mod library_source;

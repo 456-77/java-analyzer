@@ -80,6 +80,7 @@ impl PartialEq for ClassHeader {
             targets,
             decl: _,
             is_source,
+            extend_origins: _,
         } = a;
         *name == b.name
             && *binary_name == b.binary_name

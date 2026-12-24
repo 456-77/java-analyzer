@@ -46,9 +46,18 @@ fn name_range(node: &SyntaxNode) -> Option<TextRange> {
         .map(|n| n.syntax().text_range())
 }
 
-fn decl_source(db: &dyn Db, class: ClassId, decl: Option<u32>) -> Option<DeclSource> {
-    // 依赖库的类在对应的库源码文件打开时也有声明位置
-    let file = class_decl_file(db, class)?;
+fn decl_source(
+    db: &dyn Db,
+    class: ClassId,
+    decl: Option<u32>,
+    origin: Option<(ClassId, u32)>,
+) -> Option<DeclSource> {
+    // `@ExtendPOJO` 织入的成员声明在扩展类里；依赖库的类在对应的库源码文件打开时也有声明位置
+    let (owner, decl) = match origin {
+        Some((owner, decl)) => (owner, Some(decl)),
+        None => (class, decl),
+    };
+    let file = class_decl_file(db, owner)?;
     let ptr = source_map(db, file).get(decl?)?;
     let root = base_db::parse(db, file).syntax_node();
     let node = ptr.try_to_node(&root)?;
@@ -95,17 +104,25 @@ impl Definition {
     /// 源码里的声明位置；二进制类的成员、合成成员和包没有。
     pub fn source(&self, db: &dyn Db) -> Option<DeclSource> {
         match self {
-            Definition::Class(class) => decl_source(db, *class, class_data(db, *class)?.decl),
+            Definition::Class(class) => decl_source(db, *class, class_data(db, *class)?.decl, None),
             Definition::Field(field) => {
                 let data = class_data(db, field.class)?;
-                decl_source(db, field.class, data.fields.get(field.idx as usize)?.decl)
+                let origin = data.extend_origin(false, field.idx);
+                decl_source(
+                    db,
+                    field.class,
+                    data.fields.get(field.idx as usize)?.decl,
+                    origin,
+                )
             }
             Definition::Method(method) => {
                 let data = class_data(db, method.class)?;
+                let origin = data.extend_origin(true, method.idx);
                 decl_source(
                     db,
                     method.class,
                     data.methods.get(method.idx as usize)?.decl,
+                    origin,
                 )
             }
             Definition::Local(local) => {

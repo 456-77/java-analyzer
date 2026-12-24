@@ -254,6 +254,7 @@ pub fn lower_class_file(class: &ClassFile) -> ClassData {
             .map(|names| AnnotationTargets::from_names(names.iter().map(String::as_str))),
         decl: None,
         is_source: false,
+        extend_origins: Vec::new(),
     }
 }
 

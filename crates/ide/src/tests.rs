@@ -4698,6 +4698,54 @@ class Main {
     assert_eq!(slice(&fx, &nav.file, nav.focus_range), "staticKey");
 }
 
+/// `@ExtendPOJO` 把扩展类的实例字段和生成的 getter/setter 织入基础类：
+/// 调用能解析，跳转落在扩展类的字段声明上。
+#[test]
+fn extend_pojo_weaves_fields_into_base_class() {
+    let fx = fixture(
+        r#"
+//- /org/hcom/customize/dynamic/pojo/ExtendPOJO.java
+package org.hcom.customize.dynamic.pojo;
+public @interface ExtendPOJO {}
+//- /app/BaseEntity.java
+package app;
+public class BaseEntity {
+    protected Long id;
+}
+//- /app/ExtendedEntity.java
+package app;
+import org.hcom.customize.dynamic.pojo.ExtendPOJO;
+@ExtendPOJO
+public class ExtendedEntity extends BaseEntity {
+    private Long checkCount;
+    private static Long ignoredStatic;
+    private final Long ignoredFinal = 0L;
+}
+//- /app/Main.java
+package app;
+class Main {
+    void f(BaseEntity db) {
+        db.$0setCheckCount(0L);
+        Long n = db.getCheckCount();
+    }
+}
+"#,
+    );
+    let main = fx.file_by_path("/app/Main.java").source;
+    let errors: Vec<String> =
+        ide_diagnostics::diagnostics(&fx.db, main, &ide_diagnostics::DiagnosticsConfig::default())
+            .into_iter()
+            .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+            .map(|d| d.message)
+            .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let result = navigation::goto_definition(&fx.db, position(&fx)).expect("没有跳转目标");
+    let nav = &result.info[0];
+    assert_eq!(nav.kind, SymbolKind::Method);
+    assert_eq!(slice(&fx, &nav.file, nav.focus_range), "checkCount");
+}
+
 /// 光标处调用跳到的方法 / 构造器声明的开头。
 fn constructor_target(text: &str) -> String {
     let fx = fixture(text);

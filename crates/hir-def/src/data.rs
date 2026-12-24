@@ -605,9 +605,32 @@ pub struct ClassData {
     pub targets: Option<AnnotationTargets>,
     pub decl: Option<DeclIdx>,
     pub is_source: bool,
+    /// 由 `@ExtendPOJO` 织入的成员：声明位置在扩展类的字段上（见 `crate::extend_pojo`）
+    pub extend_origins: Vec<ExtendOrigin>,
+}
+
+/// 织入到本类的成员在扩展类里的声明位置。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ExtendOrigin {
+    /// 成员是方法（`false` 是字段）
+    pub is_method: bool,
+    /// 本类 `fields` 或 `methods` 里的下标
+    pub member: u32,
+    /// 声明字段的扩展类
+    pub class: ClassId,
+    /// 扩展类文件里的字段声明下标
+    pub decl: DeclIdx,
 }
 
 impl ClassData {
+    /// 织入成员的原始声明：`(扩展类, 字段声明下标)`；不是织入成员时返回 `None`。
+    pub fn extend_origin(&self, is_method: bool, member: u32) -> Option<(ClassId, DeclIdx)> {
+        self.extend_origins
+            .iter()
+            .find(|origin| origin.is_method == is_method && origin.member == member)
+            .map(|origin| (origin.class, origin.decl))
+    }
+
     pub fn is_interface(&self) -> bool {
         matches!(self.kind, ClassKind::Interface | ClassKind::Annotation)
     }

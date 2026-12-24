@@ -1001,6 +1001,7 @@ fn member_class(
         targets: None,
         decl,
         is_source: true,
+        extend_origins: Vec::new(),
     }
 }
 
@@ -1459,6 +1460,7 @@ fn field_name_constants(
         targets: None,
         decl: data.decl,
         is_source: true,
+        extend_origins: Vec::new(),
     })
 }
 

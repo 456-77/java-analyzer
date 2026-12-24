@@ -812,14 +812,21 @@ fn class_data_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Opti
                 .get(file.file_id(db))
                 .is_some_and(|entry| matches!(entry.kind, base_db::FileKind::Library { .. }));
             if is_library {
-                Some(Arc::new(library_only_class(&data)))
-            } else if crate::lombok_expand::needs_expansion(&data) {
-                let mut data = (*data).clone();
-                crate::lombok_expand::expand(db, id, &mut data);
-                Some(Arc::new(data))
-            } else {
-                Some(data)
+                return Some(Arc::new(library_only_class(&data)));
             }
+            let needs_expansion = crate::lombok_expand::needs_expansion(&data);
+            let needs_extend = crate::extend_pojo::has_extensions(db, id, &data.binary_name);
+            if !needs_expansion && !needs_extend {
+                return Some(data);
+            }
+            let mut data = (*data).clone();
+            if needs_expansion {
+                crate::lombok_expand::expand(db, id, &mut data);
+            }
+            if needs_extend {
+                crate::extend_pojo::apply(db, id, &mut data);
+            }
+            Some(Arc::new(data))
         }
         ClassOrigin::Binary { container } => {
             let name = id.binary_name(db);
@@ -829,6 +836,9 @@ fn class_data_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Opti
                 if let Some(source) = item_tree(db, file).classes.get(idx as usize) {
                     merge_library_source(&mut data, source);
                 }
+            }
+            if crate::extend_pojo::has_extensions(db, id, &data.binary_name) {
+                crate::extend_pojo::apply(db, id, &mut data);
             }
             Some(Arc::new(data))
         }
