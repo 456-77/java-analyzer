@@ -800,7 +800,7 @@ mod tests {
             format!("<settings><activeProfiles>{ids}</activeProfiles></settings>")
         };
         let user = "home/.m2/settings.xml";
-        let plain = settings(&["\n a \n", "", "b,c", "!d"]);
+        let plain = settings(&["\n a \n", "", "\u{a0}", "b,c", "!d"]);
         write(user, &plain);
         write("maven/conf/settings.xml", &settings(&["global"]));
         let wrapper = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };

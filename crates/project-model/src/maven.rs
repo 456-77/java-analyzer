@@ -61,6 +61,8 @@ struct RawDep {
     exclusions: Vec<Coord>,
     /// `system` scope 的 `<systemPath>`
     system_path: Option<String>,
+    /// 有一项的值和 Maven 读到的不一样，见 [`XmlNode::odd_space`]
+    odd_space: bool,
 }
 
 impl RawDep {
@@ -118,6 +120,8 @@ struct RawPom {
     /// Maven 4 的 `<subprojects>`：读完 profile 后非空就取代 `modules`
     subprojects: Vec<String>,
     deps: Vec<RawDep>,
+    /// 激活的 profile 里也声明了依赖，已经并进 `deps`
+    profile_deps: bool,
     managed: Vec<RawDep>,
     source_dir: Option<String>,
     test_source_dir: Option<String>,
@@ -173,6 +177,7 @@ fn read_dep(node: &XmlNode) -> Option<RawDep> {
         classifier: node.child("classifier").map(|n| n.text.clone()),
         optional: text(node, "optional"),
         system_path: text(node, "systemPath"),
+        odd_space: node.children.iter().any(|n| n.odd_space),
         exclusions: node
             .child("exclusions")
             .map(|e| {
@@ -744,6 +749,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
         for profile in active {
             read_common(profile, &mut pom);
         }
+        pom.profile_deps = pom.deps.len() > deps;
         merge_profile_deps(&mut pom.deps, deps);
         merge_profile_deps(&mut pom.managed, managed);
     }
@@ -784,19 +790,77 @@ fn merge_profile_deps(deps: &mut Vec<RawDep>, start: usize) {
     }
 }
 
+/// `deps[..own]` 是依赖库自己的 POM 里的声明，后面是继承来的，`raw` 是它们没插值的原文。同一个依赖
+/// 声明了几次时和 Maven 一样只留最后一次，放在第一次的位置。继承来的重复 Maven 3 和 Maven 4
+/// 取的不同，照旧取第一个；可能还有别的声明是同一个依赖时（见 [`merge_profile_deps`]）、
+/// 或者有一次声明的值和 Maven 读到的不一样时也是。
+fn keep_last_declarations(deps: &mut Vec<RawDep>, raw: &[RawDep], own: usize) {
+    let keys: Vec<ManagedKey> = raw.iter().map(RawDep::raw_key).collect();
+    let mut first = FxHashMap::default();
+    let mut repeated: Vec<(usize, usize)> = Vec::new();
+    for (position, key) in keys[..own].iter().enumerate() {
+        let first = *first.entry(key).or_insert(position);
+        if first != position {
+            repeated.push((first, position));
+        }
+    }
+    if repeated.is_empty() {
+        return;
+    }
+    // 看不清的坐标按哪几项看不清分组，只比其余几项：逐个调用 `may_be_same_dependency` 在很大的 POM 里太慢
+    let known_parts = |key, unclear: [bool; 4]| {
+        let parts = key_parts(key);
+        std::array::from_fn::<_, 4, _>(|i| parts[i].filter(|_| !unclear[i]))
+    };
+    let mut unclear: FxHashMap<[bool; 4], FxHashSet<[Option<&str>; 4]>> = FxHashMap::default();
+    for key in &keys {
+        let parts = key_parts(key).map(|part| part.is_some_and(is_unclear));
+        if parts.contains(&true) {
+            unclear
+                .entry(parts)
+                .or_default()
+                .insert(known_parts(key, parts));
+        }
+    }
+    let odd: FxHashSet<&ManagedKey> = raw
+        .iter()
+        .zip(&keys)
+        .filter_map(|(dep, key)| dep.odd_space.then_some(key))
+        .collect();
+    repeated.retain(|(first, _)| {
+        let key = &keys[*first];
+        !odd.contains(key)
+            && !unclear
+                .iter()
+                .any(|(parts, known)| known.contains(&known_parts(key, *parts)))
+    });
+    for &(first, position) in &repeated {
+        deps.swap(first, position);
+    }
+    let dropped: FxHashSet<usize> = repeated.into_iter().map(|(_, position)| position).collect();
+    let mut position = 0;
+    deps.retain(|_| {
+        position += 1;
+        !dropped.contains(&(position - 1))
+    });
+}
+
 /// `other` 里有属性或者写了空的 type、classifier，因此看不出和 `key` 是不是同一个依赖。
 fn may_be_same_dependency(other: &ManagedKey, key: &ManagedKey) -> bool {
-    let unclear = |part: &str| part.is_empty() || part.contains("${");
-    let parts = [
-        (Some(other.0.as_str()), Some(key.0.as_str())),
-        (Some(other.1.as_str()), Some(key.1.as_str())),
-        (Some(other.2.as_str()), Some(key.2.as_str())),
-        (other.3.as_deref(), key.3.as_deref()),
-    ];
-    parts.iter().any(|(part, _)| part.is_some_and(unclear))
+    let parts = key_parts(other);
+    parts.iter().any(|part| part.is_some_and(is_unclear))
         && parts
             .iter()
-            .all(|(part, of)| part == of || part.is_some_and(unclear))
+            .zip(key_parts(key))
+            .all(|(part, of)| *part == of || part.is_some_and(is_unclear))
+}
+
+fn key_parts(key: &ManagedKey) -> [Option<&str>; 4] {
+    [Some(&key.0), Some(&key.1), Some(&key.2), key.3.as_deref()]
+}
+
+fn is_unclear(part: &str) -> bool {
+    part.is_empty() || part.contains("${")
 }
 
 thread_local! {
@@ -1359,6 +1423,7 @@ fn interpolate_dep(dep: &RawDep, properties: &FxHashMap<String, String>) -> RawD
         // 和 Maven 一样把空的 classifier（常见于默认值为空的属性）当作没有 classifier
         classifier: dep.classifier.as_ref().map(i).filter(|c| !c.is_empty()),
         optional: dep.optional.as_ref().map(i),
+        odd_space: dep.odd_space,
         exclusions: dep
             .exclusions
             .iter()
@@ -2119,6 +2184,10 @@ impl Resolver {
             .iter()
             .map(|dep| interpolate_dep(dep, &eff.properties))
             .collect();
+        // Maven 也是先去掉重复的声明，再检查 POM 是否有效
+        if role == PomRole::Descriptor && !raw.profile_deps {
+            keep_last_declarations(&mut eff.deps, &eff.raw_deps, raw.deps.len());
+        }
         // 工程自己的 POM 无效时 Maven 直接失败，这里照常尽量解析；只看本地仓库里的
         if pom_path.starts_with(&self.repo) {
             if let Some(reason) = invalid_bom.or_else(|| invalid_reason(&eff)) {
@@ -3508,6 +3577,147 @@ fn import_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Maven keeps such a dependency off the main class path too, so it must not become `compile`
+    #[test]
+    fn test_scope_followed_by_no_break_space() {
+        let dir = temp_dir("scope-space");
+        let jar = dir.join("repo/g/a/1/a-1.jar");
+        write(&jar, "");
+        write(
+            &jar.with_extension("pom"),
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>",
+        );
+        let pom = dir.join("app/pom.xml");
+        write(
+            &pom,
+            "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>\
+             <version>1</version><scope>test&#160;</scope></dependency></dependencies></project>",
+        );
+        let setup = ResolvedSetup {
+            repo: dir.join("repo"),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let import = import_with(&pom, false, None, &setup).unwrap();
+        let scopes: Vec<Scope> = import.modules[0]
+            .dependencies
+            .iter()
+            .map(|dep| dep.scope)
+            .collect();
+        assert_eq!(scopes, [Scope::Test]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Class paths of small projects compared with what Maven resolved for them. The table explains
+    /// its format; the script next to it fills in the answers.
+    #[test]
+    fn class_paths_match_maven() {
+        let dir = temp_dir("class-paths");
+        let repo = dir.join("repo");
+        // Maven options found above the projects would apply to them
+        std::fs::create_dir_all(dir.join(".mvn")).unwrap();
+        let project = |artifact: &str, version: &str, body: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+                 <artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"
+            )
+        };
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let class_path = |app: &Path| {
+            let import = import_with(app, false, None, &setup).unwrap();
+            let entries: Vec<String> = import.modules[0]
+                .dependencies
+                .iter()
+                .filter_map(|dep| {
+                    let DependencyTarget::Library(id) = dep.target else {
+                        return None;
+                    };
+                    let jar = &import.libraries[id.0 as usize].jar;
+                    let name = jar.file_stem()?.to_str()?;
+                    Some(match dep.scope {
+                        Scope::Compile => name.to_owned(),
+                        Scope::Provided => format!("{name}:provided"),
+                        Scope::Runtime => format!("{name}:runtime"),
+                        Scope::Test => format!("{name}:test"),
+                    })
+                })
+                .collect();
+            entries.join(" ")
+        };
+
+        let table = include_str!("../test_data/maven_class_paths.txt").replace('\r', "");
+        let mut cases = 0;
+        let mut wrong = Vec::new();
+        for entry in table.split("\n\n") {
+            let Some((header, rest)) = entry.trim().split_once('\n').or(Some((entry.trim(), "")))
+            else {
+                continue;
+            };
+            if let Some(library) = header.strip_prefix("library ") {
+                let (artifact, version) = library.rsplit_once('-').unwrap();
+                let base = repo.join("g").join(artifact).join(version);
+                write(
+                    &base.join(format!("{library}.pom")),
+                    &project(artifact, version, rest),
+                );
+                write(&base.join(format!("{library}.jar")), "");
+                continue;
+            }
+            let Some(name) = header.strip_prefix("case ") else {
+                continue;
+            };
+            cases += 1;
+            let (mut parent, mut app, mut in_app) = (None, String::new(), false);
+            let (mut known, mut expected) = (false, None);
+            for line in rest.lines() {
+                if line == "parent" {
+                    parent = Some(String::new());
+                } else if line == "app" {
+                    in_app = true;
+                } else if line.starts_with("known ") {
+                    known = true;
+                } else if let Some(answer) = line.strip_prefix("maven3: ") {
+                    expected = Some(answer);
+                } else if line.starts_with("maven4: ") {
+                    continue;
+                } else if in_app {
+                    app.push_str(line);
+                } else {
+                    parent.as_mut().unwrap().push_str(line);
+                }
+            }
+            let root = dir.join(name);
+            if let Some(parent) = parent {
+                let body = format!("<packaging>pom</packaging>{parent}");
+                write(&root.join("pom.xml"), &project("parent", "1", &body));
+                app.insert_str(
+                    0,
+                    "<parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version></parent>",
+                );
+            }
+            let app_pom = root.join("app/pom.xml");
+            write(&app_pom, &project("app", "1", &app));
+            let expected = expected.unwrap();
+            let actual = class_path(&app_pom);
+            if known {
+                assert_ne!(actual, expected, "{name} is fixed: remove its `known` line");
+            } else if actual != expected {
+                wrong.push(format!(
+                    "{name}\n  expected {expected:?}\n  actual   {actual:?}"
+                ));
+            }
+        }
+        assert!(cases > 30, "{cases}");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn interpolation() {

@@ -11,6 +11,8 @@ pub struct XmlNode {
     pub name: String,
     /// 直接文本内容（已去除首尾空白）
     pub text: String,
+    /// `text` 去掉的空白里有 Java 的 `String.trim` 会留下的（不换行空格之类），Maven 读到的值不一样
+    pub odd_space: bool,
     /// 属性（名字去掉命名空间前缀，值已解码实体）
     pub attrs: Vec<(String, String)>,
     pub children: Vec<XmlNode>,
@@ -234,6 +236,7 @@ impl<'a> Parser<'a> {
             }
         }
         node.text = text.trim().to_owned();
+        node.odd_space = text.trim_matches(|c| c <= ' ') != node.text;
         Some(node)
     }
 }
