@@ -859,10 +859,11 @@ impl GlobalState {
     }
 
     fn answer_project_classpath(&mut self, request: Request) {
-        let response = match project_classpath::handle(&self.project, request.params) {
-            Ok(result) => Response::new_ok(request.id, result),
-            Err((code, message)) => Response::new_err(request.id, code as i32, message),
-        };
+        let response =
+            match project_classpath::handle(&self.project, &self.class_path, request.params) {
+                Ok(result) => Response::new_ok(request.id, result),
+                Err((code, message)) => Response::new_err(request.id, code as i32, message),
+            };
         self.respond(response);
     }
 

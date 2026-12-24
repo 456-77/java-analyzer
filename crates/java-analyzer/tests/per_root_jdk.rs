@@ -1306,3 +1306,61 @@ fn groups_do_not_depend_on_the_order_of_the_roots() {
         }
     }
 }
+
+/// `java-analyzer/projectClasspath` gives the JDK the module is analysed with, not the newest one in
+/// the workspace.
+#[test]
+fn project_classpath_reports_each_roots_jdk() {
+    let ws = workspace("classpath");
+    three_roots(&ws, "class NAME {}");
+    // Java 14 isn't installed: the lowest version above it
+    ws.root("r14", 14, &[], "class r14 {}");
+    maven_root(
+        &ws.dir.join("app"),
+        "app",
+        9,
+        Some("lib"),
+        "package demo;\nclass app {}\n",
+    );
+    maven_root(
+        &ws.dir.join("lib"),
+        "lib",
+        15,
+        None,
+        "package demo;\npublic class lib {}\n",
+    );
+    let jdk = |server: &mut Server, path: &Path| {
+        let result = server.request("java-analyzer/projectClasspath", json!({"uri": uri(path)}));
+        let version = result["jdkVersion"].as_u64().unwrap();
+        let home = ws.dir.join(format!("home/.jdks/fake-{version}"));
+        assert_eq!(result["jdkHome"], home.to_str().unwrap(), "{result}");
+        assert_eq!(result["jdkWarning"], Value::Null, "{result}");
+        version
+    };
+    for order in ALL {
+        let mut server = Server::start(&ws, order);
+        for (root, version) in [("r9", 9), ("r15", 15), ("r19", 19)] {
+            assert_eq!(jdk(&mut server, &ws.source(root)), version, "{order:?}");
+            assert_eq!(jdk(&mut server, &ws.dir.join(root)), version, "{order:?}");
+        }
+        server.change_folders(&["r14"], &["r9", "r15"]);
+        assert_eq!(jdk(&mut server, &ws.source("r14")), 15);
+        assert_eq!(jdk(&mut server, &ws.source("r19")), 19);
+        server.change_folders(&[], &["r19"]);
+        assert_eq!(jdk(&mut server, &ws.source("r14")), 15);
+        // Roots that depend on each other share the highest JDK they request
+        server.change_folders(&["app", "lib", "r19"], &["r14"]);
+        assert_eq!(jdk(&mut server, &ws.dir.join("app")), 15);
+        assert_eq!(jdk(&mut server, &ws.dir.join("lib")), 15);
+        assert_eq!(jdk(&mut server, &ws.source("r19")), 19);
+    }
+    // A configured JDK is used for every root
+    let config = ws.dir.join("r9/java-analyzer.toml");
+    let modules = std::fs::read_to_string(&config).unwrap();
+    let home = ws.dir.join("home/.jdks/fake-19");
+    write(&config, format!("[jdk]\nhome = {home:?}\n{modules}"));
+    let mut server = Server::start(&ws, ALL[0]);
+    for root in ALL[0] {
+        assert_eq!(jdk(&mut server, &ws.source(root)), 19, "{root}");
+    }
+}

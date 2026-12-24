@@ -1,12 +1,12 @@
 //! 扩展请求 `java-analyzer/projectClasspath`：模块运行 / 测试时的类路径和 JDK，
-//! 客户端拼 `java` 命令时用。和调试器 `launch` 不给 `classPaths` 时算的一样
-//! （都用 [`project_model::runtime_class_path`]）。
+//! 客户端拼 `java` 命令时用。类路径和调试器 `launch` 不给 `classPaths` 时算的一样
+//! （都用 [`project_model::runtime_class_path`]）；JDK 是分析这个模块用的那个。
 //!
 //! 请求要用到导入好的工程模型：导入还没完成时由主循环先存起来，导入完再回复。
 
 use std::path::Path;
 
-use base_db::{ModuleId, ProjectGraph, SourceRootKind};
+use base_db::{ClassPaths, ModuleId, ProjectGraph, SourceRootKind};
 use lsp_server::ErrorCode;
 use lsp_types::Url;
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,7 @@ fn module_at(graph: &ProjectGraph, path: &Path) -> Option<(ModuleId, bool)> {
 /// 处理请求。出错时返回错误码和给用户看的消息。
 pub fn handle(
     graph: &ProjectGraph,
+    class_paths: &ClassPaths,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, (ErrorCode, String)> {
     let params: Params =
@@ -110,9 +111,9 @@ pub fn handle(
 
     let class_path = project_model::runtime_class_path(graph, module, test);
     let data = graph.module(module);
-    let jdk = graph
-        .jdk
-        .clone()
+    let jdk = class_paths
+        .jdk(graph, class_paths.plan().module_platform(module))
+        .cloned()
         .or_else(|| project_model::discover_jdk(None));
     let level = if test {
         data.test_language_level.or(data.language_level)
@@ -261,9 +262,10 @@ mod tests {
                 src_zip: None,
             }),
         };
+        let class_paths = ClassPaths::default();
         let request = |relative: &str, scope: Option<&str>| {
             let uri = Url::from_file_path(dir.join(relative)).unwrap();
-            handle(&graph, json!({ "uri": uri, "scope": scope })).unwrap()
+            handle(&graph, &class_paths, json!({ "uri": uri, "scope": scope })).unwrap()
         };
         let strings =
             |paths: Vec<PathBuf>| -> Vec<String> { paths.iter().map(|p| path_string(p)).collect() };
@@ -323,7 +325,7 @@ mod tests {
         let mut old_jdk = graph.clone();
         old_jdk.jdk.as_mut().unwrap().version = 11;
         let uri = Url::from_file_path(dir.join("app")).unwrap();
-        let warned = handle(&old_jdk, json!({ "uri": uri })).unwrap();
+        let warned = handle(&old_jdk, &class_paths, json!({ "uri": uri })).unwrap();
         assert_eq!(warned["jdkVersion"], 11);
         let warning = warned["jdkWarning"].as_str().unwrap();
         assert!(
@@ -331,11 +333,19 @@ mod tests {
             "{warning}"
         );
 
-        let err = handle(&graph, json!({ "uri": uri, "scope": "debug" })).unwrap_err();
+        let err = handle(
+            &graph,
+            &class_paths,
+            json!({ "uri": uri, "scope": "debug" }),
+        )
+        .unwrap_err();
         assert_eq!(err.0 as i32, ErrorCode::InvalidParams as i32);
-        let uri = Url::from_file_path(std::env::temp_dir().join("elsewhere")).unwrap();
-        let err = handle(&graph, json!({ "uri": uri })).unwrap_err();
-        assert_eq!(err.0 as i32, ErrorCode::RequestFailed as i32);
+        // 模块外面的路径，包括只是装着几个模块的工作区目录
+        for outside in [std::env::temp_dir().join("elsewhere"), dir.clone()] {
+            let uri = Url::from_file_path(outside).unwrap();
+            let err = handle(&graph, &class_paths, json!({ "uri": uri })).unwrap_err();
+            assert_eq!(err.0 as i32, ErrorCode::RequestFailed as i32);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

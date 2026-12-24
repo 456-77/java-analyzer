@@ -207,14 +207,14 @@ folders.
 
 Without an explicit JDK, each folder uses the JDK it would get when opened alone (see
 [JDK selection](#jdk-selection)), so a Java 8 project next to a Java 21 project gets Java 8
-diagnostics, completion and navigation. Folders that belong together share one JDK, the one
-for the highest version any of them requests: a module of one depends on a module of the other
-(including links by coordinates, below), or both import the same module or source directory.
+diagnostics, completion, navigation and `projectClasspath` results. Folders that belong
+together share one JDK, the one for the highest version any of them requests: a module of one
+depends on a module of the other (including links by coordinates, below), or both import the
+same module or source directory.
 
 Find Usages, Go to Implementation and the type hierarchy of a JDK or library class cover all
 folders, whichever JDK they use. Each additional JDK costs the memory and indexing time of its
-classes. The language server's `projectClasspath` result and debugging use the JDK selected for
-the highest version in the whole workspace.
+classes. Debugging uses the JDK selected for the highest version in the whole workspace.
 
 A dependency on a module in another workspace folder points to that module's sources.
 The dependency can be unpublished or unresolved in the local repository, and the target
