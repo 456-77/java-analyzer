@@ -21149,4 +21149,94 @@ class Main {
             "{diags:?}"
         );
     }
+    /// A generic method invocation argument whose own type variable is pinned by its own
+    /// arguments (`newListWith(-1)` gives `E = Integer`) still must not pin the outer call's
+    /// type parameter: it is a poly expression and javac infers it together with the call
+    /// (JLS 18.5.1), so `E` takes the value the outer bound requires (`Object` when another
+    /// argument forced `T = Object`). The first pass pinned `R = List<Integer>` and reported
+    /// a false argument-mismatch. Real shapes that must adapt: a varargs factory argument
+    /// next to an `Object[]` array, and a poly argument of `into(R)` on a receiver whose own
+    /// type parameter stays free. Shapes javac rejects must stay reported: an argument whose
+    /// type is written out (`new ArrayList<Integer>()`), an inner call whose type parameter
+    /// cannot take the required value (`E extends Number` vs `Object`), and an expected type
+    /// that pins `R` to a type no solution satisfies.
+    #[test]
+    fn inapplicable_call_adapts_a_generic_invocation_argument_to_the_formal_bound() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.Collection;
+import java.util.List;
+import java.util.ArrayList;
+
+class Arrays2 {
+    static <T> List<T> asList(T... xs) { return null; }
+    static <E extends Number> List<E> nums(E... es) { return null; }
+}
+
+class Lists2 {
+    static <E> List<E> with(E... es) { return null; }
+}
+
+interface Repo<T> {
+    <R extends Collection<T>> R into(R target);
+}
+
+final class EmptyRepo<T> implements Repo<T> {
+    private EmptyRepo() { }
+    static <T> Repo<T> getInstance() { return null; }
+    public <R extends Collection<T>> R into(R target) { return target; }
+}
+
+class Drop {
+    static <T, R extends Collection<T>> R drop(T[] array, int count, R target) { return target; }
+}
+
+class Main {
+    static Object[] objs() { return null; }
+    Object ok1() {
+        Integer[] ints = { 1 };
+        return Drop.drop(ints, 5, Lists2.with(-1));
+    }
+    Object ok2() {
+        return Drop.drop(objs(), 5, Lists2.with(-1));
+    }
+    Object ok3() {
+        return EmptyRepo.getInstance().into(Lists2.with(-1));
+    }
+    Object bad1() {
+        return Drop.drop(objs(), 5, new ArrayList<Integer>());
+    }
+    Object bad2() {
+        return Drop.drop(objs(), 5, Arrays2.nums(1));
+    }
+    List<Integer> bad3() {
+        return Drop.drop(objs(), 5, Lists2.with(-1));
+    }
+    void run() {
+        System.out.println("" + ok1() + ok2() + ok3() + bad1() + bad2() + bad3());
+    }
+}
+"#,
+        );
+        let bad: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert_eq!(bad.len(), 3, "{diags:?}");
+        assert!(
+            bad.iter()
+                .all(|(code, _)| *code == DiagnosticCode::ArgumentMismatch),
+            "{diags:?}"
+        );
+        assert!(
+            bad.iter().all(|(_, text)| text.contains("drop")),
+            "{diags:?}"
+        );
+    }
 }

@@ -3892,6 +3892,142 @@ impl InferCtx<'_> {
                 }
             }
         }
+        // When this call is inapplicable, a generic method invocation argument still gets
+        // one more try: it is a poly expression, javac infers it together with this call
+        // (JLS 18.5.1), and its own type arguments are not pinned by the standalone result.
+        // When the formal is one of this call's type parameters, the other type parameters
+        // are already pinned by other arguments, and the formal's declared bound substituted
+        // with those is a concrete type, the argument adapts its own type arguments to that
+        // bound (`FastList<Integer>` adapts to `Collection<Object>` as `FastList<Object>`)
+        // and the call is resolved again with the adapted arguments; the adaptation is
+        // adopted only when the re-resolution makes this call applicable, otherwise the
+        // first-pass report stands.
+        let mut repair: Option<Vec<Arg>> = None;
+        if let Some(call) = &resolved {
+            if !call.applicable && call.sig.n_type_params > 0 {
+                let mut refined = args.clone();
+                let mut changed = false;
+                for (idx, arg) in arg_exprs.iter().enumerate() {
+                    // Only adapt generic method invocations without written type arguments:
+                    // a call with explicit type arguments and a `new` expression have their
+                    // types fixed, adapting them to the bound would rewrite types javac
+                    // also accepts
+                    let ast::Expr::MethodCall(inner) = arg else {
+                        continue;
+                    };
+                    if inner.type_arg_list().is_some() || !is_retargetable(arg) {
+                        continue;
+                    }
+                    let formal = call.formal_param_ty(idx);
+                    let Ty::TypeParam(param) = &formal else {
+                        continue;
+                    };
+                    if param.owner != GenericOwner::Method(call.method)
+                        || call.inference.fixed.contains(param)
+                    {
+                        continue;
+                    }
+                    // The formal's declared bound is the adaptation target; back off when it
+                    // still mentions a type parameter of this call that nothing pins
+                    let bounds = type_param_bounds(db, *param);
+                    let [bound] = bounds.as_slice() else {
+                        continue;
+                    };
+                    let target = bound
+                        .subst(&call.receiver_subst)
+                        .subst(&call.inference.bindings);
+                    if target.contains_unknown()
+                        || target.mentions_params_of(GenericOwner::Method(call.method))
+                    {
+                        continue;
+                    }
+                    let Arg::Ty(first) = &args[idx] else {
+                        continue;
+                    };
+                    if first.contains_unknown() || is_subtype(db, self.platform, first, &target) {
+                        continue;
+                    }
+                    let Some(subst) = self.poly_call_adapt(arg, first, &target, 0) else {
+                        continue;
+                    };
+                    // The adapted argument type is its own return type substituted with the
+                    // re-aim: unsatisfied positions take the value the target requires, the
+                    // other positions keep their first-pass values (they are not in the
+                    // substitution). Back off when the result still has a type parameter
+                    // left (javac could not infer it either)
+                    let Some(Resolution::Method(method)) = inner
+                        .name_ref()
+                        .and_then(|name| self.result.resolution(name.syntax().text_range()))
+                    else {
+                        continue;
+                    };
+                    let method = *method;
+                    let sig = method_sig(db, method);
+                    let mut subst = subst;
+                    if let Ty::Class(ret_class, ret_args) = &sig.ret {
+                        if let Some(Ty::Class(_, first_args)) =
+                            crate::subtype::find_super(db, self.platform, first, *ret_class)
+                        {
+                            if ret_args.len() == first_args.len() {
+                                for (arg, first_arg) in ret_args.iter().zip(first_args.iter()) {
+                                    if let Ty::TypeParam(param) = arg {
+                                        if !subst.contains(*param) {
+                                            subst.insert(*param, (*first_arg).clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let refined_ty = sig.ret.subst(&subst);
+                    if refined_ty == *first
+                        || refined_ty.contains_unknown()
+                        || refined_ty.mentions_params_where(&|_| true)
+                    {
+                        continue;
+                    }
+                    refined[idx] = Arg::Ty(refined_ty);
+                    changed = true;
+                }
+                if changed {
+                    repair = Some(refined);
+                }
+            }
+        }
+        if let Some(refined) = repair {
+            if let Some(mut new_call) = resolve_call(
+                db,
+                self.platform,
+                &candidates,
+                &refined,
+                explicit_type_args,
+                extra_owners,
+            ) {
+                if new_call.applicable && new_call.ambiguous.is_none() {
+                    // The adapted return type must still be deliverable to the expected type
+                    // at the call site: when it cannot be, javac rejects the call too (other
+                    // arguments pin `T`, the expected type pins `R`, and `R extends
+                    // Collection<T>` has no solution) — keep the first-pass report
+                    let refined_ret = new_call.return_ty(db, self.platform, None);
+                    let expected_ok = expected.is_none_or(|exp| {
+                        exp.contains_unknown() || is_subtype(db, self.platform, &refined_ret, exp)
+                    });
+                    if expected_ok {
+                        // The adaptation is adopted: these arguments record their adapted types
+                        for (idx, arg) in arg_exprs.iter().enumerate() {
+                            let Arg::Ty(ty) = &refined[idx] else {
+                                continue;
+                            };
+                            if matches!(&args[idx], Arg::Ty(first) if first != ty) {
+                                self.record_arg_ty(arg, ty.clone());
+                            }
+                        }
+                        args = refined;
+                        resolved = Some(new_call);
+                    }
+                }
+            }
+        }
         // 候选完整、参数个数合得上的只有选中的这一个（选择不可能取决于 lambda 的形状）：
         // 实参 lambda 的函数式接口是确定的
         let lambda_shapes_certain = report_inapplicable.is_some()
@@ -4873,45 +5009,51 @@ impl InferCtx<'_> {
         Some(target)
     }
 
-    /// 泛型方法调用 `expr`（类型 `ty`）能否按目标类型 `target` 调整类型实参：`ty` 投影到
-    /// `target` 的类上之后，每一位不满足的类型实参在返回类型里都是这个方法自己的类型参数 `T`，
-    /// `T` 声明的上界接受目标那一位，以每个 `T`（或可变参数 `T...`）为形参的实参也都能传给
-    /// 目标那一位（装箱之后是子类型，或者本身又是能这样调整的泛型调用）。拿不准时返回 `false`。
-    fn poly_call_adapts(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> bool {
+    /// Whether the generic method invocation `expr` (typed `ty`) can adapt its type arguments
+    /// to the target type `target`: after projecting `ty` onto `target`'s class, every
+    /// unsatisfied type argument is, in the return type, one of the method's own type
+    /// parameters `T`, the declared bounds of `T` accept the target's value at that
+    /// position, and every argument whose declared parameter is `T` (or varargs `T...`)
+    /// can also be passed to that value (boxed it is a subtype, or it is itself a generic
+    /// invocation that adapts the same way). When it can adapt, returns the substitution
+    /// `T → the target's value at that position` (only the unsatisfied positions are
+    /// recorded); `None` when it cannot.
+    fn poly_call_adapt(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> Option<Subst> {
         let db = self.db;
         if is_subtype(db, self.platform, &ty.boxed(db, self.platform), target) {
-            return true;
+            return Some(Subst::empty());
         }
         if depth >= MAX_POLY_ADAPT_DEPTH {
-            return false;
+            return None;
         }
         let ast::Expr::MethodCall(call) = expr else {
-            return false;
+            return None;
         };
         let (Some(name), Some(args)) = (call.name_ref(), call.arg_list()) else {
-            return false;
+            return None;
         };
         let Some(Resolution::Method(method)) = self.result.resolution(name.syntax().text_range())
         else {
-            return false;
+            return None;
         };
         let method = *method;
         let sig = method_sig(db, method);
         let owner = GenericOwner::Method(method);
         let Ty::Class(target_class, target_args) = target else {
-            return false;
+            return None;
         };
         let (Some(Ty::Class(_, actual)), Some(Ty::Class(_, formal))) = (
             crate::subtype::find_super(db, self.platform, ty, *target_class),
             crate::subtype::find_super(db, self.platform, &sig.ret, *target_class),
         ) else {
-            return false;
+            return None;
         };
         if actual.len() != target_args.len() || formal.len() != target_args.len() {
-            return false;
+            return None;
         }
         let args: Vec<ast::Expr> = args.args().collect();
         let n_params = sig.params.len();
+        let mut subst = Subst::empty();
         for ((actual, formal), wanted) in actual.iter().zip(formal.iter()).zip(target_args.iter()) {
             let wanted = match wanted {
                 Ty::Wildcard(Wildcard::Extends(bound)) => {
@@ -4926,10 +5068,10 @@ impl InferCtx<'_> {
                 exact => exact,
             };
             let Ty::TypeParam(param) = formal else {
-                return false;
+                return None;
             };
             if param.owner != owner || wanted.contains_unknown() {
-                return false;
+                return None;
             }
             let param = *param;
             let within_bounds = type_param_bounds(db, param).iter().all(|bound| {
@@ -4937,34 +5079,42 @@ impl InferCtx<'_> {
                     && is_subtype(db, self.platform, wanted, bound)
             });
             if !within_bounds {
-                return false;
+                return None;
             }
             for (idx, arg) in args.iter().enumerate() {
-                let Some(arg_ty) = self.result.type_of(arg.syntax().text_range()) else {
-                    return false;
-                };
+                let arg_ty = self.result.type_of(arg.syntax().text_range())?;
                 let declared =
                     if sig.varargs && idx + 1 >= n_params && !matches!(arg_ty, Ty::Array(_)) {
-                        match sig.params.last() {
-                            Some(Ty::Array(element)) => (**element).clone(),
-                            _ => return false,
-                        }
+                        let Some(Ty::Array(element)) = sig.params.last() else {
+                            return None;
+                        };
+                        (**element).clone()
                     } else {
-                        match sig.params.get(idx) {
-                            Some(declared) => declared.clone(),
-                            None => return false,
-                        }
+                        sig.params.get(idx)?.clone()
                     };
                 if declared == Ty::TypeParam(param) {
-                    if !self.poly_call_adapts(arg, arg_ty, wanted, depth + 1) {
-                        return false;
-                    }
+                    self.poly_call_adapt(arg, arg_ty, wanted, depth + 1)?;
                 } else if declared.mentions_params_where(&|p| p == param) {
-                    return false;
+                    return None;
                 }
             }
+            // When the same type parameter is unsatisfied at several positions, the values
+            // the target requires must agree
+            if let Some(existing) = subst.get(param) {
+                if existing != wanted {
+                    return None;
+                }
+            } else {
+                subst.insert(param, wanted.clone());
+            }
         }
-        true
+        Some(subst)
+    }
+
+    /// Whether the generic method invocation `expr` (typed `ty`) can adapt its type
+    /// arguments to the target type `target` (see [`Self::poly_call_adapt`]).
+    fn poly_call_adapts(&self, expr: &ast::Expr, ty: &Ty, target: &Ty, depth: u32) -> bool {
+        self.poly_call_adapt(expr, ty, target, depth).is_some()
     }
 
     /// 在推断 lambda / 方法引用之前，先确定它们的函数类型的形参里还没推出来的类型参数。
