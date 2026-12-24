@@ -2888,6 +2888,26 @@ class Circle imp$0lements Shape {
     assert!(text.contains("public List<Point> points()"), "{text}");
 }
 
+/// 泛型方法在父类里已经实现：两边的类型参数不是同一个，签名仍然相同；上界不同的才是另一个方法。
+#[test]
+fn assist_implement_methods_knows_inherited_generic_implementations() {
+    let service = "import java.util.function.Function;\ninterface Repo<T> { <V> V getObj(T key, Function<? super Object, V> mapper); }\nabstract class Base<T> implements Repo<T> {\n    public <V> V getObj(T key, Function<? super Object, V> mapper) { return null; }\n}\ninterface Service extends Repo<String> {}\n";
+    let fx = fixture(&format!(
+        "{service}class Impl$0 extends Base<String> implements Service {{}}\n"
+    ));
+    assert_eq!(assist(&fx, "implement_methods"), None);
+    assert_eq!(assist(&fx, "make_class_abstract"), None);
+
+    let fx = fixture(
+        "interface A { <V extends Number> void put(V value); }\nabstract class Base { public <V extends String> void put(V value) {} }\nclass Impl$0 extends Base implements A {}\n",
+    );
+    let text = assist(&fx, "implement_methods").unwrap();
+    assert!(
+        text.contains("<V extends Number> void put(V value)"),
+        "{text}"
+    );
+}
+
 #[test]
 fn assist_implement_methods_and_add_override() {
     let fx = fixture(

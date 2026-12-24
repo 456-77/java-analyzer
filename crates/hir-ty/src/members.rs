@@ -216,64 +216,9 @@ pub fn lookup_methods(
                 raw: raw_receiver_class && !method.flags.is_static(),
             };
             let params = candidate.param_tys(db, platform);
-            let n_type_params = method_sig(db, id).n_type_params;
-            let same_signature = |(seen_params, at): &&(Vec<Ty>, usize)| {
-                if *seen_params == params {
-                    return true;
-                }
-                // 泛型方法的签名相同要先把类型参数对应起来，上界也相同（JLS §8.4.4）：`Container`
-                // 的 `<S> S getSPI(Class<S>)` 覆写接口里的同一个方法，两边的 `S` 是不同的类型参数。
-                // 同一个类里的是重载，不是覆写
-                let other = res[*at].id;
-                if n_type_params == 0
-                    || other.class == id.class
-                    || method_sig(db, other).n_type_params != n_type_params
-                {
-                    return false;
-                }
-                let mut renamed = Subst::empty();
-                for idx in 0..n_type_params {
-                    renamed.insert(
-                        TypeParamId {
-                            owner: GenericOwner::Method(id),
-                            idx,
-                        },
-                        Ty::TypeParam(TypeParamId {
-                            owner: GenericOwner::Method(other),
-                            idx,
-                        }),
-                    );
-                }
-                // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
-                // 两个方法的上界各在自己的声明里解析，和各自那里的 `Object` 比
-                let id_platform = hir_def::Platform::of_class(db, id.class);
-                let other_platform = hir_def::Platform::of_class(db, other.class);
-                let id_object = Ty::object(db, id_platform);
-                let other_object = if other_platform == id_platform {
-                    id_object.clone()
-                } else {
-                    Ty::object(db, other_platform)
-                };
-                let bounds = |method: MethodId, object: &Ty, idx: u32| -> Vec<Ty> {
-                    let param = TypeParamId {
-                        owner: GenericOwner::Method(method),
-                        idx,
-                    };
-                    type_param_bounds(db, param)
-                        .iter()
-                        .filter(|b| *b != object)
-                        .map(|b| b.subst(&renamed))
-                        .collect()
-                };
-                let bounds_match = (0..n_type_params)
-                    .all(|idx| bounds(id, &id_object, idx) == bounds(other, &other_object, idx));
-                bounds_match
-                    && params
-                        .iter()
-                        .map(|p| p.subst(&renamed))
-                        .eq(seen_params.iter().cloned())
-            };
-            if let Some(&(_, at)) = seen.iter().find(same_signature) {
+            if let Some(&(_, at)) = seen.iter().find(|(seen_params, at)| {
+                same_signature(db, (res[*at].id, seen_params), (id, &params))
+            }) {
                 if inherited_wins(db, platform, &res[at], &candidate) {
                     res[at] = candidate;
                 }
@@ -284,6 +229,67 @@ pub fn lookup_methods(
         }
     }
     res
+}
+
+/// 两个方法（形参已按接收者代换）的签名是否相同。
+///
+/// 泛型方法要先把类型参数对应起来，上界也相同（JLS §8.4.4）：`Container` 的 `<S> S getSPI(Class<S>)`
+/// 覆写接口里的同一个方法，两边的 `S` 是不同的类型参数。同一个类里的是重载，不是覆写。
+fn same_signature(
+    db: &dyn Db,
+    (other, other_params): (MethodId, &[Ty]),
+    (id, params): (MethodId, &[Ty]),
+) -> bool {
+    if other_params == params {
+        return true;
+    }
+    let n_type_params = method_sig(db, id).n_type_params;
+    if n_type_params == 0
+        || other_params.len() != params.len()
+        || other.class == id.class
+        || method_sig(db, other).n_type_params != n_type_params
+    {
+        return false;
+    }
+    let mut renamed = Subst::empty();
+    for idx in 0..n_type_params {
+        renamed.insert(
+            TypeParamId {
+                owner: GenericOwner::Method(id),
+                idx,
+            },
+            Ty::TypeParam(TypeParamId {
+                owner: GenericOwner::Method(other),
+                idx,
+            }),
+        );
+    }
+    // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
+    // 两个方法的上界各在自己的声明里解析，和各自那里的 `Object` 比
+    let id_platform = hir_def::Platform::of_class(db, id.class);
+    let other_platform = hir_def::Platform::of_class(db, other.class);
+    let id_object = Ty::object(db, id_platform);
+    let other_object = if other_platform == id_platform {
+        id_object.clone()
+    } else {
+        Ty::object(db, other_platform)
+    };
+    let bounds = |method: MethodId, object: &Ty, idx: u32| -> Vec<Ty> {
+        let param = TypeParamId {
+            owner: GenericOwner::Method(method),
+            idx,
+        };
+        type_param_bounds(db, param)
+            .iter()
+            .filter(|b| *b != object)
+            .map(|b| b.subst(&renamed))
+            .collect()
+    };
+    (0..n_type_params).all(|idx| bounds(id, &id_object, idx) == bounds(other, &other_object, idx))
+        && params
+            .iter()
+            .map(|p| p.subst(&renamed))
+            .eq(other_params.iter().cloned())
 }
 
 /// 接口的静态方法不会被实现类或子接口继承（JLS §8.4.8、§9.4.1）：只有接收者就是这个接口
@@ -501,14 +507,17 @@ pub fn all_methods_matching(
                 subst: subst.clone(),
                 raw: raw_receiver_class && !method.flags.is_static(),
             };
-            let key = (method.name.clone(), candidate.param_tys(db, platform));
-            if let Some((_, at)) = seen.iter().find(|(k, _)| *k == key) {
+            let params = candidate.param_tys(db, platform);
+            if let Some((_, at)) = seen.iter().find(|((name, seen_params), at)| {
+                *name == method.name
+                    && same_signature(db, (res[*at].id, seen_params), (candidate.id, &params))
+            }) {
                 if inherited_wins(db, platform, &res[*at], &candidate) {
                     res[*at] = candidate;
                 }
                 continue;
             }
-            seen.push((key, res.len()));
+            seen.push(((method.name.clone(), params), res.len()));
             res.push(candidate);
         }
     }

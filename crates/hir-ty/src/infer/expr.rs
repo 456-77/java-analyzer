@@ -1045,6 +1045,66 @@ fn class_may_have_lombok_static_members(db: &dyn base_db::Db, class: ClassId) ->
     })
 }
 
+/// 生成构造器（以及 `staticName` 这样的静态工厂方法）的 Lombok 注解。
+const LOMBOK_CONSTRUCTORS: &[&str] = &[
+    "Data",
+    "Value",
+    "NoArgsConstructor",
+    "AllArgsConstructor",
+    "RequiredArgsConstructor",
+];
+
+/// `getName` / `setName` / `isName` / `withName` 里的 `Name`；不是访问器的写法返回 `None`。
+fn accessor_property(name: &str) -> Option<&str> {
+    ["get", "set", "is", "with"].iter().find_map(|prefix| {
+        name.strip_prefix(prefix)
+            .filter(|rest| rest.starts_with(|c: char| !c.is_lowercase()))
+    })
+}
+
+/// 类带 Lombok 注解，但能确定它没有生成名为 `name` 的方法：注解都认得，也没有哪个字段的访问器
+/// 可能叫这个名字（前缀、大小写、`is` 的处理受 `lombok.config` 影响，名字接近的都不算确定）。
+fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
+    let Some(data) = class_data(db, class) else {
+        return false;
+    };
+    if data.flags.contains(Modifiers::SYNTHETIC)
+        || data
+            .fields
+            .iter()
+            .any(|field| field.flags.contains(Modifiers::LOMBOK_DELEGATE))
+    {
+        return false;
+    }
+    let property = accessor_property(name);
+    let known = data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+    if class_may_have_lombok_static_members(db, class) {
+        // `@Builder`、日志注解等加的成员只有在整个类都认得时才算得准
+        let outer_is_plain = hir_def::outer_class(db, class)
+            .is_none_or(|outer| !class_may_have_lombok_static_members(db, outer));
+        if !known || !outer_is_plain {
+            return false;
+        }
+    }
+    // 静态工厂方法的名字可能取不出来（写成了常量）
+    if property.is_none()
+        && !known
+        && LOMBOK_CONSTRUCTORS
+            .iter()
+            .any(|annotation| has_lombok_annotation(db, class, Some(annotation)))
+    {
+        return false;
+    }
+    let property = property.unwrap_or(name).to_lowercase();
+    !data.fields.iter().any(|field| {
+        field
+            .name
+            .to_lowercase()
+            .strip_suffix(property.as_str())
+            .is_some_and(|prefix| prefix.chars().count() <= 2)
+    })
+}
+
 /// 类及其所有祖先的声明父类型是否都解析成功。
 /// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 读它）。
 #[salsa::tracked]
@@ -2459,6 +2519,28 @@ impl InferCtx<'_> {
         }
     }
 
+    /// 找不到名为 `name` 的方法时能否报错。比 [`Self::can_report_missing_member`] 宽松：带 Lombok
+    /// 注解的类，能确定没有生成这个方法时也报。
+    fn can_report_missing_method(&self, receiver: &Ty, name: &str) -> bool {
+        if self.can_report_missing_member(receiver) {
+            return true;
+        }
+        let Ty::Class(class, _) = receiver else {
+            return false;
+        };
+        let db = self.db;
+        !self.suppress_unresolved
+            && !self.extension_methods
+            && !receiver.contains_unknown()
+            && self.hierarchy_is_resolved(*class)
+            && std::iter::once(*class)
+                .chain(all_supers(db, *class).iter().copied())
+                .all(|class| {
+                    !class_may_have_lombok_members(db, class)
+                        || lombok_surely_lacks_method(db, class, name)
+                })
+    }
+
     /// `Type.name`、`value.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`]
     /// 宽松：只生成方法的 Lombok 注解（`@Getter`、`@Data`）不影响字段和枚举常量的查找。
     fn can_report_missing_field(&self, class: ClassId, name: &str) -> bool {
@@ -2795,7 +2877,7 @@ impl InferCtx<'_> {
             self.infer_args_untargeted(&args);
             let can_report = match &receiver_ty {
                 Some(ty) if self.in_local_class_with_this(ty) => false,
-                Some(ty) => self.can_report_missing_member(ty),
+                Some(ty) => self.can_report_missing_method(ty, &name),
                 None => self.can_report_unqualified(true),
             };
             if can_report {
@@ -8333,7 +8415,7 @@ impl InferCtx<'_> {
                             .receiver_expr()
                             .is_some_and(|e| self.type_is_certain(&e) && !is_anonymous_new(&e)))
                 && !self.in_local_class_with_this(&receiver)
-                && self.can_report_missing_member(&receiver)
+                && self.can_report_missing_method(&receiver, &name_ref.text())
                 && !self.result.diagnostics.iter().any(|d| d.range == range)
             {
                 self.diagnostic(
