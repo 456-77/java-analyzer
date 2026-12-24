@@ -2,7 +2,7 @@
   "name": "java-analyzer",
   "displayName": "java-analyzer",
   "description": "Java language support through the java-analyzer language server",
-  "version": "0.3.34",
+  "version": "0.3.35",
   "publisher": "l0ng-ai",
   "license": "MIT",
   "repository": {
